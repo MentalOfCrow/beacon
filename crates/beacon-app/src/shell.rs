@@ -8,7 +8,7 @@ use crate::{
     theme::Theme,
 };
 use beacon_pty::{Pty, SpawnOptions};
-use beacon_render::{Font, Instance, PaneDraw, PaneSurface, Painter, Renderer};
+use beacon_render::{CursorInputs, Font, Instance, PaneDraw, PaneSurface, Painter, Renderer};
 use beacon_ui::{self as ui, El, Frame, Id, TextInput};
 use beacon_vt::{KeyAction, KeyEncoder, KeyInput, MouseAction, MouseButton, MouseEncoder, MouseGeometry, MouseInput, RenderState, SelectGeometry, SelectPoint, Terminal, mods, sys};
 use std::{
@@ -173,11 +173,13 @@ struct PaneState {
     clear: [f32; 3],
     /// Whether `instances` holds a frame to show.
     drawn: bool,
+    /// Cursor position and movement, for custom shaders.
+    cursor: CursorInputs,
 }
 
 impl PaneState {
     fn new(session: Session) -> Self {
-        PaneState { session, surface: None, instances: Vec::new(), clear: [0.0; 3], drawn: false }
+        PaneState { session, surface: None, instances: Vec::new(), clear: [0.0; 3], drawn: false, cursor: CursorInputs::default() }
     }
 }
 
@@ -864,7 +866,7 @@ impl Shell {
         let pad = (self.padding * s).round();
         let m = self.painter.glyphs.metrics;
         let chrome = [self.theme.chrome[0], self.theme.chrome[1], self.theme.chrome[2]];
-        let (thumb_color, line_color) = (self.theme.text_dim, self.theme.panel_border);
+        let (thumb_color, line_color, cursor_color) = (self.theme.text_dim, self.theme.panel_border, self.theme.text);
         let solid = |r: ui::Rect, color: ui::Color| Instance { pos: [r.x, r.y], size: [r.w, r.h], uv_pos: [0.0; 2], uv_size: [0.0; 2], color, kind: beacon_render::KIND_SOLID };
         if let Some(tab) = self.tabs.get_mut(self.active) {
             tab.tree.layout(area, s.round().max(1.0));
@@ -886,6 +888,12 @@ impl Shell {
                     std::mem::swap(&mut pane.instances, &mut self.painter.instances);
                     pane.clear = bg;
                     pane.drawn = true;
+                    if let Ok(Some((col, row))) = pane.session.frame.cursor() {
+                        let at = [pad + col as f32 * m.w, rect.h - (pad + row as f32 * m.h), m.w, m.h];
+                        if at != pane.cursor.current {
+                            pane.cursor = CursorInputs { previous: pane.cursor.current, current: at, color: cursor_color, changed_at: time };
+                        }
+                    }
                 }
                 // Scrollbar thumb, shown while there is scrollback to move through.
                 if let Some(sb) = pane.session.term.scrollbar()
@@ -932,7 +940,7 @@ impl Shell {
                 if pane.drawn
                     && let Some(surface) = &pane.surface
                 {
-                    draws.push(PaneDraw { surface, rect: [rect.x, rect.y, rect.w, rect.h], shader: self.shader_on });
+                    draws.push(PaneDraw { surface, rect: [rect.x, rect.y, rect.w, rect.h], shader: self.shader_on, cursor: pane.cursor });
                 }
             }
         }

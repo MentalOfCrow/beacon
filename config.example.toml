@@ -24,6 +24,10 @@ tab-opacity = 1.0
 backdrop = "none"
 # Post-process shader effect on the terminal.
 shader = false
+# A GLSL file to use as that effect instead of the built-in one, in the
+# format Ghostty and Shadertoy use (a mainImage function; iChannel0 is the
+# terminal). Relative paths start at this file's directory.
+# shader-file = "shaders/glow.glsl"
 # Space between the pane's edge and the terminal grid.
 padding = 10.0
 

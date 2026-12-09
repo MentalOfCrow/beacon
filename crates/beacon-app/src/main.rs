@@ -54,6 +54,16 @@ async fn device(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>) 
     (adapter, device, queue)
 }
 
+/// Compile the configured shader file, if any. Problems are reported and
+/// the built-in effect stays in place.
+fn load_shader(config: &Config, device: &wgpu::Device, renderer: &mut Renderer) {
+    let Some(path) = config.shader_path() else { return };
+    let result = std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|source| renderer.set_custom_shader(device, Some(&source)));
+    if let Err(e) = result {
+        eprintln!("beacon: shader {}: {e}\nbeacon: using the built-in effect", path.display());
+    }
+}
+
 // ---------------------------------------------------------------- headless
 
 struct SnapshotArgs {
@@ -82,6 +92,7 @@ fn snapshot(a: SnapshotArgs) {
     let (adapter, device, queue) = pollster::block_on(device(&instance, None));
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let mut renderer = Renderer::new(&device, format);
+    load_shader(&a.config, &device, &mut renderer);
     let mut shell = Shell::new(&a.config, 1.0, Arc::new(|| {}));
     shell.hints = Keymap::new(&a.config.keys).0.hints();
     shell.new_tab(None);
@@ -368,7 +379,7 @@ impl ApplicationHandler<()> for App {
         if self.gfx.is_some() {
             return;
         }
-        let look = self.config.window;
+        let look = self.config.window.clone();
         let mut attrs = Window::default_attributes().with_title("Beacon").with_decorations(false).with_transparent(look.translucent()).with_inner_size(winit::dpi::LogicalSize::new(1100.0, 700.0));
         if let Some((x, y)) = self.position {
             attrs = attrs.with_position(winit::dpi::PhysicalPosition::new(x, y));
@@ -422,7 +433,8 @@ impl ApplicationHandler<()> for App {
         }
         surface.configure(&device, &config);
 
-        let renderer = Renderer::new(&device, format);
+        let mut renderer = Renderer::new(&device, format);
+        load_shader(&self.config, &device, &mut renderer);
         let proxy = self.proxy.clone();
         let mut shell = Shell::new(
             &self.config,

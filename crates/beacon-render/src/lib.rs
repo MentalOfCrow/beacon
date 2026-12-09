@@ -9,7 +9,7 @@ mod gpu;
 mod sprites;
 
 pub use glyphs::{CellMetrics, Font, Fonts, Glyphs};
-pub use gpu::{PaneDraw, PaneSurface, Renderer};
+pub use gpu::{CursorInputs, PaneDraw, PaneSurface, Renderer};
 
 use beacon_vt::{CellStyle, RenderState, Rgb, Underline};
 use bytemuck::{Pod, Zeroable};

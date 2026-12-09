@@ -31,6 +31,9 @@ pub struct Config {
     pub theme: ThemeConfig,
     /// Shortcut changes: key combination to action name, or "none".
     pub keys: std::collections::BTreeMap<String, String>,
+    /// Directory of the file this was read from, for relative paths.
+    #[serde(skip)]
+    pub dir: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -42,7 +45,7 @@ pub struct FontConfig {
     pub size: f32,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct WindowConfig {
     /// Opacity of the window and terminal background, 0.0 to 1.0.
@@ -52,6 +55,9 @@ pub struct WindowConfig {
     pub backdrop: Backdrop,
     /// Post-process shader effect on the terminal.
     pub shader: bool,
+    /// A Ghostty / Shadertoy style GLSL file to use as that effect
+    /// instead of the built-in one.
+    pub shader_file: Option<PathBuf>,
     /// Space between the pane's edge and the terminal grid, logical pixels.
     pub padding: f32,
 }
@@ -77,7 +83,7 @@ fn default_shell() -> String {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { shell: default_shell(), font: FontConfig::default(), window: WindowConfig::default(), theme: ThemeConfig::default(), keys: Default::default() }
+        Config { shell: default_shell(), font: FontConfig::default(), window: WindowConfig::default(), theme: ThemeConfig::default(), keys: Default::default(), dir: None }
     }
 }
 
@@ -89,7 +95,7 @@ impl Default for FontConfig {
 
 impl Default for WindowConfig {
     fn default() -> Self {
-        WindowConfig { opacity: 1.0, tab_opacity: 1.0, backdrop: Backdrop::None, shader: false, padding: 10.0 }
+        WindowConfig { opacity: 1.0, tab_opacity: 1.0, backdrop: Backdrop::None, shader: false, shader_file: None, padding: 10.0 }
     }
 }
 
@@ -139,9 +145,26 @@ impl Config {
                 return Config::default();
             }
         };
-        Self::parse(&text).unwrap_or_else(|e| {
+        let mut config = Self::parse(&text).unwrap_or_else(|e| {
             eprintln!("beacon: {}: {e}\nbeacon: using defaults", path.display());
             Config::default()
+        });
+        config.dir = path.parent().map(Path::to_path_buf);
+        config
+    }
+
+    /// The custom shader file, with `~` expanded and relative paths taken
+    /// from the config file's directory.
+    pub fn shader_path(&self) -> Option<PathBuf> {
+        let file = self.window.shader_file.as_ref()?;
+        if let Ok(rest) = file.strip_prefix("~")
+            && let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
+        {
+            return Some(PathBuf::from(home).join(rest));
+        }
+        Some(match (&self.dir, file.is_relative()) {
+            (Some(dir), true) => dir.join(file),
+            _ => file.clone(),
         })
     }
 
@@ -203,6 +226,14 @@ mod tests {
         assert!(c.window.translucent());
         assert_eq!(c.theme().accent, rgb(0xff8800));
         assert_eq!(c.fonts().mono, "Consolas");
+    }
+
+    #[test]
+    fn shader_paths_resolve_against_the_config_directory() {
+        let mut c = Config::parse("[window]\nshader-file = \"shaders/glow.glsl\"\n").unwrap();
+        c.dir = Some(PathBuf::from("base"));
+        assert_eq!(c.shader_path(), Some(PathBuf::from("base").join("shaders/glow.glsl")));
+        assert_eq!(Config::default().shader_path(), None);
     }
 
     #[test]

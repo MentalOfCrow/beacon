@@ -28,6 +28,73 @@ struct PostUniform {
     mode: f32,
 }
 
+/// Uniforms of a custom (Ghostty / Shadertoy style) shader, in std140 layout.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct CustomUniform {
+    resolution: [f32; 3],
+    time: f32,
+    time_delta: f32,
+    frame_rate: f32,
+    frame: i32,
+    _pad: f32,
+    mouse: [f32; 4],
+    date: [f32; 4],
+    cursor: [f32; 4],
+    prev_cursor: [f32; 4],
+    cursor_color: [f32; 4],
+    prev_cursor_color: [f32; 4],
+    time_cursor_change: f32,
+    _pad2: [f32; 3],
+}
+
+/// Wrapped around a user's shader: declares what Ghostty's shaders expect
+/// and calls their `mainImage`. Coordinates follow the Shadertoy
+/// convention (origin at the bottom-left), so `texture` is redirected
+/// through a helper that flips the pane, which we store top-down.
+const GLSL_PRELUDE: &str = "#version 450
+layout(set = 0, binding = 0, std140) uniform BeaconGlobals {
+    vec3 iResolution;
+    float iTime;
+    float iTimeDelta;
+    float iFrameRate;
+    int iFrame;
+    vec4 iMouse;
+    vec4 iDate;
+    vec4 iCurrentCursor;
+    vec4 iPreviousCursor;
+    vec4 iCurrentCursorColor;
+    vec4 iPreviousCursorColor;
+    float iTimeCursorChange;
+};
+layout(set = 0, binding = 1) uniform texture2D beacon_tex;
+layout(set = 0, binding = 2) uniform sampler beacon_smp;
+layout(location = 0) in vec2 beacon_uv;
+layout(location = 0) out vec4 beacon_out;
+vec4 beacon_sample(vec2 uv) {
+    return textureLod(sampler2D(beacon_tex, beacon_smp), vec2(uv.x, 1.0 - uv.y), 0.0);
+}
+#define iChannel0 sampler2D(beacon_tex, beacon_smp)
+#define texture(channel, uv) beacon_sample(uv)
+";
+const GLSL_POSTLUDE: &str = "
+void main() {
+    mainImage(beacon_out, vec2(beacon_uv.x, 1.0 - beacon_uv.y) * iResolution.xy);
+}
+";
+
+/// What a custom shader is told about the pane's cursor. Rectangles are
+/// x, y of the top-left corner (y measured up from the pane's bottom),
+/// width and height, in pixels.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CursorInputs {
+    pub current: [f32; 4],
+    pub previous: [f32; 4],
+    pub color: [f32; 4],
+    /// Time, on the same clock as `compose`'s `time`, of the last move.
+    pub changed_at: f32,
+}
+
 /// A growable instance buffer with its own screen-size uniform.
 struct Layer {
     globals: wgpu::Buffer,
@@ -102,6 +169,7 @@ pub struct PaneDraw<'a> {
     /// Destination rectangle in window pixels: x, y, w, h.
     pub rect: [f32; 4],
     pub shader: bool,
+    pub cursor: CursorInputs,
 }
 
 pub struct Renderer {
@@ -110,6 +178,13 @@ pub struct Renderer {
     cell_layout: wgpu::BindGroupLayout,
     post_pipeline: wgpu::RenderPipeline,
     post_layout: wgpu::BindGroupLayout,
+    post_shader: wgpu::ShaderModule,
+    post_pl: wgpu::PipelineLayout,
+    window_format: wgpu::TextureFormat,
+    /// The user's shader, used in place of the built-in effect when set.
+    custom: Option<wgpu::RenderPipeline>,
+    last_time: f32,
+    frame: i32,
     atlas: wgpu::Texture,
     atlas_view: wgpu::TextureView,
     sampler: wgpu::Sampler,
@@ -256,7 +331,64 @@ impl Renderer {
         });
 
         let ui = Layer::new(device, &cell_layout, &atlas_view, &sampler);
-        Renderer { cell_pane, cell_window, cell_layout, post_pipeline, post_layout, atlas, atlas_view, sampler, ui }
+        Renderer { cell_pane, cell_window, cell_layout, post_pipeline, post_layout, post_shader, post_pl, window_format, custom: None, last_time: 0.0, frame: 0, atlas, atlas_view, sampler, ui }
+    }
+
+    /// Use a Ghostty / Shadertoy style GLSL shader (a `mainImage`
+    /// function) as the pane effect, or go back to the built-in one with
+    /// `None`. On a compile error the previous shader stays in place.
+    pub fn set_custom_shader(&mut self, device: &wgpu::Device, source: Option<&str>) -> Result<(), String> {
+        let Some(source) = source else {
+            self.custom = None;
+            return Ok(());
+        };
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("custom shader"),
+            source: wgpu::ShaderSource::Glsl { shader: format!("{GLSL_PRELUDE}{source}{GLSL_POSTLUDE}").into(), stage: wgpu::naga::ShaderStage::Fragment, defines: &[] },
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("custom shader"),
+            layout: Some(&self.post_pl),
+            vertex: wgpu::VertexState { module: &self.post_shader, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format: self.window_format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let info = pollster::block_on(module.get_compilation_info());
+        let error = pollster::block_on(scope.pop());
+        // Prefer the compiler's own messages; line numbers are shifted back
+        // past the wrapper so they match the user's file.
+        let prelude_lines = GLSL_PRELUDE.lines().count() as u32;
+        let messages: Vec<String> = info
+            .messages
+            .iter()
+            .filter(|m| m.message_type == wgpu::CompilationMessageType::Error)
+            .map(|m| match &m.location {
+                Some(at) if at.line_number > prelude_lines => format!("line {}: {}", at.line_number - prelude_lines, m.message),
+                _ => m.message.clone(),
+            })
+            .collect();
+        if !messages.is_empty() {
+            return Err(messages.join("\n"));
+        }
+        if let Some(error) = error {
+            return Err(error.to_string());
+        }
+        self.custom = Some(pipeline);
+        Ok(())
+    }
+
+    pub fn has_custom_shader(&self) -> bool {
+        self.custom.is_some()
     }
 
     fn pane_target(&self, device: &wgpu::Device, post_uniform: &wgpu::Buffer, size: (u32, u32)) -> (wgpu::TextureView, wgpu::BindGroup) {
@@ -288,7 +420,7 @@ impl Renderer {
     pub fn create_pane(&self, device: &wgpu::Device, size: (u32, u32)) -> PaneSurface {
         let post_uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("post uniform"),
-            size: std::mem::size_of::<PostUniform>() as u64,
+            size: std::mem::size_of::<CustomUniform>() as u64, // large enough for either shader kind
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -355,9 +487,32 @@ impl Renderer {
         time: f32,
     ) {
         self.ui.upload(device, queue, target_size, &[ui, overlay]);
+        let delta = (time - self.last_time).max(0.0);
+        self.last_time = time;
+        self.frame = self.frame.wrapping_add(1);
         for p in panes {
-            let (w, h) = p.surface.size;
-            queue.write_buffer(&p.surface.post_uniform, 0, bytemuck::bytes_of(&PostUniform { resolution: [w as f32, h as f32], time, mode: if p.shader { 1.0 } else { 0.0 } }));
+            let (w, h) = (p.surface.size.0 as f32, p.surface.size.1 as f32);
+            if p.shader && self.custom.is_some() {
+                let u = CustomUniform {
+                    resolution: [w, h, 1.0],
+                    time,
+                    time_delta: delta,
+                    frame_rate: if delta > 0.0 { 1.0 / delta } else { 60.0 },
+                    frame: self.frame,
+                    _pad: 0.0,
+                    mouse: [0.0; 4],
+                    date: [0.0; 4],
+                    cursor: p.cursor.current,
+                    prev_cursor: p.cursor.previous,
+                    cursor_color: p.cursor.color,
+                    prev_cursor_color: p.cursor.color,
+                    time_cursor_change: p.cursor.changed_at,
+                    _pad2: [0.0; 3],
+                };
+                queue.write_buffer(&p.surface.post_uniform, 0, bytemuck::bytes_of(&u));
+            } else {
+                queue.write_buffer(&p.surface.post_uniform, 0, bytemuck::bytes_of(&PostUniform { resolution: [w, h], time, mode: if p.shader { 1.0 } else { 0.0 } }));
+            }
         }
         let (tw, th) = (target_size.0 as f32, target_size.1 as f32);
         let mut enc = device.create_command_encoder(&Default::default());
@@ -372,8 +527,11 @@ impl Renderer {
             pass.set_vertex_buffer(0, self.ui.instances.slice(..));
             pass.draw(0..4, 0..ui.len() as u32);
 
-            pass.set_pipeline(&self.post_pipeline);
             for p in panes {
+                pass.set_pipeline(match &self.custom {
+                    Some(custom) if p.shader => custom,
+                    _ => &self.post_pipeline,
+                });
                 let x = p.rect[0].clamp(0.0, tw);
                 let y = p.rect[1].clamp(0.0, th);
                 let w = p.rect[2].min(tw - x);
