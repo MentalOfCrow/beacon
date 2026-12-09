@@ -5,6 +5,7 @@
 //!     [--cmd "<command line>"] [--wait-ms N] [--size WxH] [--tabs N] [--active N]
 //!     [--hover X,Y] [--shader on|off] [--feed file] [--palette "query"] [--settings page] [--scroll rows] [--select c1,r1,c2,r2] [--split rdhjkl] [--scale N]
 //!
+//!   beacon --settings <page>       open the settings with the window, on that page (appearance, colours, ...)
 //!   beacon --session <name>        a window on the session of that name, made if there is none
 //!   beacon --profile <name>        a window with the settings of that profile (see profiles.rs)
 //!   beacon --daemon [--pipe name]  the session daemon (normally started by a window)
@@ -347,11 +348,29 @@ struct Gfx {
     /// room to spare is not remade. Only the composition swap chain
     /// shows a surface at its own size whatever the window's.
     roomy: bool,
+    /// Kept for the settings window, whose surface they make.
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
     device: wgpu::Device,
     queue: wgpu::Queue,
     renderer: Renderer,
     shell: Shell,
+    /// The window the settings dialog is in, while it is open.
+    settings: Option<SettingsWindow>,
 }
+
+/// The settings dialog's own window. It keeps its size whatever the
+/// terminal window's, and is drawn by the terminal window's renderer.
+struct SettingsWindow {
+    window: Arc<Window>,
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    size: (u32, u32),
+}
+
+/// The size the settings window opens at, and the least it can be made.
+const SETTINGS_SIZE: (f64, f64) = (940.0, 680.0);
+const SETTINGS_LEAST: (f64, f64) = (640.0, 420.0);
 
 struct App {
     args: Vec<String>,
@@ -509,6 +528,10 @@ impl App {
             g.shell.hints = self.keymap.hints();
             g.shell.bindings = self.keymap.bindings();
             g.window.request_redraw();
+            // The dialog shows the settings, and wears the theme.
+            if let Some(w) = &g.settings {
+                w.window.request_redraw();
+            }
         }
         *self.watched.lock().unwrap() = watched_files(&config, &self.args);
         self.config = config;
@@ -665,7 +688,11 @@ impl App {
             Action::Minimize => g.window.set_minimized(true),
             Action::ToggleMaximize => g.window.set_maximized(!g.window.is_maximized()),
             Action::CloseWindow => el.exit(),
-            Action::ToggleSettings => g.shell.toggle_settings(),
+            // Asked for again while it is open, the dialog comes to the front.
+            Action::ToggleSettings => match &g.settings {
+                Some(w) => w.window.focus_window(),
+                None => g.shell.toggle_settings(),
+            },
             Action::NewAgent => g.shell.prompt_agent(),
             Action::StartAgent => {
                 if let Some(name) = typed {
@@ -821,6 +848,7 @@ impl ApplicationHandler<()> for App {
             }),
         );
         shell.opacity = opacity;
+        shell.settings_apart = true;
         shell.hints = self.keymap.hints();
         shell.bindings = self.keymap.bindings();
         shell.config_file = self.config_path().map(|p| p.display().to_string()).unwrap_or_default();
@@ -829,14 +857,19 @@ impl ApplicationHandler<()> for App {
             eprintln!("beacon: {problem}");
             shell.notify(&problem, true);
         }
-        self.gfx = Some(Gfx { window, surface, config, size: (size.width.max(1), size.height.max(1)), roomy, device, queue, renderer, shell });
+        self.gfx = Some(Gfx { window, surface, config, size: (size.width.max(1), size.height.max(1)), roomy, instance, adapter, device, queue, renderer, shell, settings: None });
         // The window was created hidden: draw its first frame, then show
         // it, so it never appears as an empty white rectangle.
         self.draw();
-        if let Some(g) = &self.gfx {
+        if let Some(g) = &mut self.gfx {
             g.window.set_visible(true);
             g.window.request_redraw();
+            // `--settings <page>` opens the settings with the window.
+            if let Some(page) = flag(&self.args, "--settings") {
+                g.shell.show_settings(&page);
+            }
         }
+        self.sync_settings(el);
     }
 
     fn user_event(&mut self, el: &ActiveEventLoop, _: ()) {
@@ -865,9 +898,22 @@ impl ApplicationHandler<()> for App {
         if g.shell.tabs.is_empty() {
             el.exit();
         }
+        self.sync_settings(el);
     }
 
-    fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if self.gfx.as_ref().is_some_and(|g| g.settings.as_ref().is_some_and(|w| w.window.id() == id)) {
+            self.settings_event(event);
+        } else {
+            self.terminal_event(el, event);
+        }
+        self.sync_settings(el);
+    }
+}
+
+impl App {
+    /// An event of the terminal window.
+    fn terminal_event(&mut self, el: &ActiveEventLoop, event: WindowEvent) {
         let Some(g) = &mut self.gfx else { return };
         match event {
             WindowEvent::CloseRequested => el.exit(),
@@ -911,8 +957,6 @@ impl ApplicationHandler<()> for App {
                 let over_link = g.shell.over_link().then_some(CursorIcon::Pointer);
                 g.window.set_cursor(dir.map(resize_cursor).or(over_divider).or(over_link).unwrap_or(CursorIcon::Default));
                 g.window.request_redraw();
-                let edits = g.shell.settings_drag();
-                self.apply_edits(edits);
             }
             WindowEvent::CursorLeft { .. } => {
                 g.shell.pointer = None;
@@ -929,21 +973,12 @@ impl ApplicationHandler<()> for App {
                 }
                 if let Some(action) = g.shell.action_at(pos.0, pos.1) {
                     self.perform(el, action);
-                } else if g.shell.settings.is_some() {
-                    let edits = g.shell.settings_press();
-                    g.window.request_redraw();
-                    self.apply_edits(edits);
                 } else {
                     g.shell.mouse(beacon_vt::MouseAction::Press, Some(beacon_vt::MouseButton::Left), mod_bits(self.modifiers));
                     g.window.request_redraw();
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
-                if g.shell.settings.is_some() {
-                    g.shell.settings_release();
-                    g.window.request_redraw();
-                    return;
-                }
                 let button = match button {
                     MouseButton::Left => beacon_vt::MouseButton::Left,
                     MouseButton::Right => beacon_vt::MouseButton::Right,
@@ -968,15 +1003,7 @@ impl ApplicationHandler<()> for App {
                     MouseScrollDelta::LineDelta(_, y) => y * 3.0,
                     MouseScrollDelta::PixelDelta(p) => p.y as f32 / g.shell.painter.glyphs.metrics.h,
                 };
-                if g.shell.settings.is_some() {
-                    let lines = match delta {
-                        MouseScrollDelta::LineDelta(_, y) => y,
-                        MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
-                    };
-                    g.shell.settings_wheel(lines);
-                } else {
-                    g.shell.wheel(rows, mod_bits(self.modifiers));
-                }
+                g.shell.wheel(rows, mod_bits(self.modifiers));
                 g.window.request_redraw();
             }
             WindowEvent::Ime(Ime::Commit(text)) => {
@@ -986,9 +1013,6 @@ impl ApplicationHandler<()> for App {
             WindowEvent::Focused(focused) => {
                 // The cursor is an outline while the window is in the background.
                 g.shell.window_focused = focused;
-                if !focused {
-                    g.shell.settings_release();
-                }
                 g.window.request_redraw();
             }
             WindowEvent::Ime(Ime::Preedit(text, _)) => {
@@ -1000,34 +1024,8 @@ impl ApplicationHandler<()> for App {
                     PhysicalKey::Code(code) if event.state == ElementState::Pressed => self.keymap.get(code, self.modifiers),
                     _ => None,
                 };
-                let recording = g.shell.settings_recording();
-                if bound == Some(Action::TogglePalette) && !recording {
+                if bound == Some(Action::TogglePalette) {
                     self.perform(el, Action::TogglePalette);
-                    return;
-                }
-                if g.shell.settings.is_some() && g.shell.palette.is_none() {
-                    // The dialog has keyboard focus; nothing reaches the terminal.
-                    if event.state != ElementState::Pressed {
-                        return;
-                    }
-                    let code = match event.physical_key {
-                        PhysicalKey::Code(code) => Some(code),
-                        _ => None,
-                    };
-                    let plain_paste = code == Some(KeyCode::KeyV) && self.modifiers == ModifiersState::CONTROL;
-                    if !recording && (bound == Some(Action::Paste) || plain_paste) {
-                        if let Some(text) = clipboard_text() {
-                            g.shell.paste(&text);
-                        }
-                    } else if !recording && bound == Some(Action::ToggleSettings) {
-                        g.shell.toggle_settings();
-                    } else {
-                        let edits = g.shell.settings_key(code, self.modifiers, edit_key(&event.logical_key), event.text.as_deref());
-                        g.window.request_redraw();
-                        self.apply_edits(edits);
-                        return;
-                    }
-                    g.window.request_redraw();
                     return;
                 }
                 if g.shell.palette.is_some() {
@@ -1076,6 +1074,177 @@ impl ApplicationHandler<()> for App {
             _ => {}
         }
     }
+
+    /// Have the settings window there while the dialog is open, and gone
+    /// when it is not: the dialog is opened and closed in many places.
+    fn sync_settings(&mut self, el: &ActiveEventLoop) {
+        let Some(g) = &mut self.gfx else { return };
+        match (g.shell.settings.is_some(), g.settings.is_some()) {
+            (true, false) => match settings_window(el, g) {
+                Ok(window) => {
+                    g.settings = Some(window);
+                    // Made hidden, and shown with its first frame in it.
+                    self.draw_settings();
+                    if let Some(w) = self.gfx.as_ref().and_then(|g| g.settings.as_ref()) {
+                        if std::env::var_os("BEACON_DEBUG_GPU").is_some() {
+                            eprintln!("settings window: {}x{}  scale {}  alpha mode {:?}", w.size.0, w.size.1, w.window.scale_factor(), w.config.alpha_mode);
+                        }
+                        w.window.set_visible(true);
+                        w.window.focus_window();
+                    }
+                }
+                Err(e) => {
+                    g.shell.close_settings();
+                    self.report(&format!("Could not open the settings window: {e}"), true);
+                }
+            },
+            (false, true) => {
+                g.settings = None;
+                g.window.focus_window();
+            }
+            _ => {}
+        }
+    }
+
+    fn draw_settings(&mut self) {
+        let Some(g) = &mut self.gfx else { return };
+        let Some(w) = &g.settings else { return };
+        let frame = match w.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
+            _ => {
+                w.surface.configure(&g.device, &w.config);
+                w.window.request_redraw();
+                return;
+            }
+        };
+        let view = frame.texture.create_view(&Default::default());
+        g.shell.render_settings(&g.device, &g.queue, &mut g.renderer, &view, w.size);
+        w.window.pre_present_notify();
+        g.queue.present(frame);
+    }
+
+    /// An event of the settings window. The dialog has the keyboard and
+    /// the mouse there; nothing of it reaches a terminal.
+    fn settings_event(&mut self, event: WindowEvent) {
+        let Some(g) = &mut self.gfx else { return };
+        let Some(w) = &mut g.settings else { return };
+        let mut edits = Vec::new();
+        match event {
+            WindowEvent::RedrawRequested => return self.draw_settings(),
+            WindowEvent::CloseRequested => g.shell.close_settings(),
+            WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
+            WindowEvent::Resized(size) => {
+                if size.width == 0 || size.height == 0 {
+                    return;
+                }
+                w.size = (size.width, size.height);
+                (w.config.width, w.config.height) = w.size;
+                w.surface.configure(&g.device, &w.config);
+                return self.draw_settings();
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let pos = (position.x as f32, position.y as f32);
+                g.shell.settings_at = Some(pos);
+                let border = 6.0 * w.window.scale_factor() as f32;
+                let dir = if w.window.is_maximized() { None } else { resize_direction(pos, w.size, border) };
+                w.window.set_cursor(dir.map(resize_cursor).unwrap_or(CursorIcon::Default));
+                edits = g.shell.settings_drag();
+            }
+            WindowEvent::CursorLeft { .. } => g.shell.settings_at = None,
+            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
+                let Some(pos) = g.shell.settings_at else { return };
+                let border = 6.0 * w.window.scale_factor() as f32;
+                if !w.window.is_maximized()
+                    && let Some(dir) = resize_direction(pos, w.size, border)
+                {
+                    let _ = w.window.drag_resize_window(dir);
+                    return;
+                }
+                // The band at the top moves the window, as a title bar would.
+                if g.shell.settings_on_header() {
+                    let _ = w.window.drag_window();
+                    return;
+                }
+                edits = g.shell.settings_press();
+            }
+            WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } => g.shell.settings_release(),
+            WindowEvent::MouseWheel { delta, .. } => g.shell.settings_wheel(match delta {
+                MouseScrollDelta::LineDelta(_, y) => y,
+                MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
+            }),
+            WindowEvent::Focused(false) => g.shell.settings_release(),
+            WindowEvent::Ime(Ime::Commit(text)) => edits = g.shell.settings_key(None, Default::default(), None, Some(&text)),
+            WindowEvent::KeyboardInput { event, .. } => {
+                if event.state != ElementState::Pressed {
+                    return;
+                }
+                let code = match event.physical_key {
+                    PhysicalKey::Code(code) => Some(code),
+                    _ => None,
+                };
+                let bound = code.and_then(|code| self.keymap.get(code, self.modifiers));
+                // While a shortcut is being recorded, every key is for it.
+                let recording = g.shell.settings_recording();
+                let plain_paste = code == Some(KeyCode::KeyV) && self.modifiers == ModifiersState::CONTROL;
+                if !recording && (bound == Some(Action::Paste) || plain_paste) {
+                    if let Some(text) = clipboard_text() {
+                        edits = g.shell.settings_key(None, Default::default(), None, Some(&text.replace(['\r', '\n'], " ")));
+                    }
+                } else if !recording && bound == Some(Action::ToggleSettings) {
+                    g.shell.close_settings();
+                } else {
+                    edits = g.shell.settings_key(code, self.modifiers, edit_key(&event.logical_key), event.text.as_deref());
+                }
+            }
+            _ => return,
+        }
+        w.window.request_redraw();
+        self.apply_edits(edits);
+    }
+}
+
+/// Make the window the settings dialog is shown in, hidden for now. It
+/// has no frame of the system's, like the terminal window: the dialog's
+/// top band moves it, its edges resize it and its own button closes it.
+fn settings_window(el: &ActiveEventLoop, g: &Gfx) -> Result<SettingsWindow, String> {
+    let mut attrs = Window::default_attributes()
+        .with_title("Beacon Settings")
+        .with_visible(false)
+        .with_decorations(false)
+        .with_inner_size(winit::dpi::LogicalSize::new(SETTINGS_SIZE.0, SETTINGS_SIZE.1))
+        .with_min_inner_size(winit::dpi::LogicalSize::new(SETTINGS_LEAST.0, SETTINGS_LEAST.1));
+    #[cfg(windows)]
+    {
+        use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
+        let icon = |px: u32| winit::window::Icon::from_resource(1, Some(winit::dpi::PhysicalSize::new(px, px))).ok();
+        // Made as the terminal window is, since the swap chain is of the
+        // same kind: see where that one is made.
+        attrs = attrs.with_undecorated_shadow(true).with_no_redirection_bitmap(true).with_window_icon(icon(32)).with_taskbar_icon(icon(256));
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        use winit::platform::wayland::WindowAttributesExtWayland;
+        attrs = attrs.with_name("beacon", "beacon");
+    }
+    let window = Arc::new(el.create_window(attrs).map_err(|e| e.to_string())?);
+    window.set_ime_allowed(true);
+    let surface = g.instance.create_surface(window.clone()).map_err(|e| e.to_string())?;
+    let caps = surface.get_capabilities(&g.adapter);
+    // One renderer draws both windows, in the format of the first.
+    if !caps.formats.contains(&g.config.format) {
+        return Err(format!("its surface has no {:?} format", g.config.format));
+    }
+    let size = window.inner_size();
+    let size = (size.width.max(1), size.height.max(1));
+    let mut config = surface.get_default_config(&g.adapter, size.0, size.1).ok_or("the graphics adapter cannot draw to it")?;
+    config.format = g.config.format;
+    config.present_mode = wgpu::PresentMode::AutoVsync;
+    // The dialog is solid, whatever the terminal window is.
+    if caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::Opaque) {
+        config.alpha_mode = wgpu::CompositeAlphaMode::Opaque;
+    }
+    surface.configure(&g.device, &config);
+    Ok(SettingsWindow { window, surface, config, size })
 }
 
 fn flag(args: &[String], name: &str) -> Option<String> {

@@ -157,7 +157,7 @@ pub enum Action {
 /// What the settings dialog needs to know, from the shell's own fields.
 macro_rules! settings_cx {
     ($s:ident) => {
-        settings::Cx { s: $s.scale, theme: &$s.theme, config: &$s.config, window: ($s.size.0 as f32, $s.size.1 as f32), bindings: &$s.bindings, mono_fonts: &$s.font_lists.0, all_fonts: &$s.font_lists.1, fonts: &$s.fonts, shells: &$s.shells, shaders: &$s.shaders, profiles: &$s.profiles, file: &$s.config_file }
+        settings::Cx { s: $s.scale, theme: &$s.theme, config: &$s.config, window: if $s.settings_apart { ($s.settings_size.0 as f32, $s.settings_size.1 as f32) } else { ($s.size.0 as f32, $s.size.1 as f32) }, bindings: &$s.bindings, mono_fonts: &$s.font_lists.0, all_fonts: &$s.font_lists.1, fonts: &$s.fonts, shells: &$s.shells, shaders: &$s.shaders, profiles: &$s.profiles, file: &$s.config_file }
     };
 }
 
@@ -526,6 +526,13 @@ pub struct Shell {
     /// The settings dialog, when open, and where it was last drawn.
     pub settings: Option<Settings>,
     settings_frame: Frame,
+    /// Whether the dialog is shown in a window of its own, as it is but
+    /// in a snapshot; the size of that window, where the pointer is in
+    /// it, and what was last drawn there.
+    pub settings_apart: bool,
+    pub settings_size: (u32, u32),
+    pub settings_at: Option<(f32, f32)>,
+    settings_quads: Vec<Instance>,
     /// What the settings dialog shows: the settings in effect, the
     /// shortcuts, the file they are saved to, and the installed fonts
     /// (fixed-width, all), listed when the dialog first opens.
@@ -627,6 +634,10 @@ impl Shell {
             palette: None,
             settings: None,
             settings_frame: Frame::default(),
+            settings_apart: false,
+            settings_size: (0, 0),
+            settings_at: None,
+            settings_quads: Vec::new(),
             config: config.clone(),
             bindings: Vec::new(),
             config_file: String::new(),
@@ -914,7 +925,7 @@ impl Shell {
     /// Show the list of sessions.
     pub fn prompt_sessions(&mut self) {
         if self.refresh_sessions() {
-            self.settings = None;
+            self.close_settings_inside();
             self.palette = Some(Palette { mode: Mode::Sessions, ..Palette::default() });
         }
     }
@@ -922,7 +933,7 @@ impl Shell {
     /// Ask for a new name for this window's session.
     pub fn prompt_rename(&mut self) {
         if self.refresh_sessions() {
-            self.settings = None;
+            self.close_settings_inside();
             self.palette = Some(Palette { mode: Mode::Rename, ..Palette::default() });
         }
     }
@@ -1694,7 +1705,7 @@ impl Shell {
         if let Some(p) = &mut self.palette {
             p.input.insert(&text.replace(['\r', '\n'], " "));
             p.selected = 0;
-        } else if self.settings.is_some() {
+        } else if self.settings_inside() {
             // Into the field being edited; the caller saves what results.
             let _ = self.settings_key(None, Default::default(), None, Some(&text.replace(['\r', '\n'], " ")));
         } else if self.finding() {
@@ -1713,7 +1724,48 @@ impl Shell {
 
     /// Whether a panel over the window has the keyboard and the mouse.
     fn modal(&self) -> bool {
-        self.palette.is_some() || self.settings.is_some()
+        self.palette.is_some() || self.settings_inside()
+    }
+
+    /// Whether the settings dialog is open over this window, not in one
+    /// of its own.
+    fn settings_inside(&self) -> bool {
+        self.settings.is_some() && !self.settings_apart
+    }
+
+    /// Where the pointer is for the dialog: in its window, or in this one.
+    fn settings_pointer(&self) -> Option<(f32, f32)> {
+        if self.settings_apart { self.settings_at } else { self.pointer }
+    }
+
+    /// A list over this window takes the place of a dialog over it.
+    fn close_settings_inside(&mut self) {
+        if self.settings_inside() {
+            self.settings = None;
+        }
+    }
+
+    pub fn close_settings(&mut self) {
+        self.settings = None;
+        self.settings_at = None;
+    }
+
+    /// Whether the pointer is where the dialog's window is moved by.
+    pub fn settings_on_header(&self) -> bool {
+        matches!((&self.settings, self.settings_at), (Some(st), Some(at)) if st.on_header(&self.settings_frame, at, self.scale))
+    }
+
+    /// Draw the dialog into a window of its own, `size` pixels large.
+    pub fn render_settings(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, renderer: &mut Renderer, target: &wgpu::TextureView, size: (u32, u32)) {
+        self.settings_size = size;
+        self.settings_quads.clear();
+        self.settings_frame = Frame::default();
+        if let Some(st) = self.settings.as_mut() {
+            let tree = st.tree(&settings_cx!(self));
+            self.settings_frame = ui::render(&tree, (size.0 as f32, size.1 as f32), self.settings_at, &mut self.painter.glyphs, &mut self.settings_quads);
+        }
+        renderer.upload_atlas(queue, &mut self.painter.glyphs);
+        renderer.draw_ui(device, queue, target, size, &self.settings_quads, self.theme.panel);
     }
 
     // ----------------------------------------------------------- settings
@@ -1736,7 +1788,9 @@ impl Shell {
         self.shells = settings::detect_shells();
         self.shaders = settings::list_shaders(self.config.dir.as_deref());
         self.refresh_profiles();
-        self.palette = None;
+        if !self.settings_apart {
+            self.palette = None;
+        }
         self.settings = Some(settings);
     }
 
@@ -1762,21 +1816,23 @@ impl Shell {
             }
         }
         if self.settings.as_ref().is_some_and(|s| s.closed) {
-            self.settings = None;
+            self.close_settings();
         }
     }
 
     /// The left button went down while the dialog is open. Returns the
     /// changes to make to the config file, as do the methods below.
     pub fn settings_press(&mut self) -> Vec<Edit> {
-        let (Some(st), Some(pointer)) = (self.settings.as_mut(), self.pointer) else { return Vec::new() };
+        let pointer = self.settings_pointer();
+        let (Some(st), Some(pointer)) = (self.settings.as_mut(), pointer) else { return Vec::new() };
         let edits = st.press(&self.settings_frame, pointer, &settings_cx!(self));
         self.settings_done();
         edits
     }
 
     pub fn settings_drag(&mut self) -> Vec<Edit> {
-        let (Some(st), Some(pointer)) = (self.settings.as_mut(), self.pointer) else { return Vec::new() };
+        let pointer = self.settings_pointer();
+        let (Some(st), Some(pointer)) = (self.settings.as_mut(), pointer) else { return Vec::new() };
         if !st.dragging() {
             return Vec::new();
         }
@@ -1790,8 +1846,9 @@ impl Shell {
     }
 
     pub fn settings_wheel(&mut self, rows: f32) {
+        let pointer = self.settings_pointer();
         if let Some(st) = self.settings.as_mut() {
-            if let Some(pointer) = self.pointer {
+            if let Some(pointer) = pointer {
                 // The dialog's own layout: the window's knows nothing of the list.
                 st.hover(&self.settings_frame, pointer);
             }
@@ -1814,7 +1871,7 @@ impl Shell {
 
     /// Ask for the name of a new agent.
     pub fn prompt_agent(&mut self) {
-        self.settings = None;
+        self.close_settings_inside();
         self.palette = Some(Palette { mode: Mode::Agent, ..Palette::default() });
     }
 
@@ -1932,7 +1989,7 @@ impl Shell {
         if let Some(p) = &mut self.palette {
             p.input.insert(text);
             p.selected = 0;
-        } else if self.settings.is_some() {
+        } else if self.settings_inside() {
             let _ = self.settings_key(None, Default::default(), None, Some(text));
         } else if self.finding() {
             self.find_text(text);
@@ -1997,7 +2054,7 @@ impl Shell {
                 _ => None,
             };
         }
-        if self.settings.is_some() {
+        if self.settings_inside() {
             return None; // the dialog answers the mouse itself
         }
         match self.find_frame.hit(x, y) {
@@ -2337,10 +2394,14 @@ impl Shell {
             let tree = self.palette_tree(p);
             self.overlay_frame = ui::render(&tree, window, self.pointer, &mut self.painter.glyphs, &mut self.overlay);
         }
-        self.settings_frame = Frame::default();
-        if let Some(st) = self.settings.as_mut() {
-            let tree = st.tree(&settings_cx!(self));
-            self.settings_frame = ui::render(&tree, window, self.pointer, &mut self.painter.glyphs, &mut self.overlay);
+        // The dialog over this window, for a snapshot; otherwise it is
+        // drawn in a window of its own, by `render_settings`.
+        if !self.settings_apart {
+            self.settings_frame = Frame::default();
+            if let Some(st) = self.settings.as_mut() {
+                let tree = st.tree(&settings_cx!(self));
+                self.settings_frame = ui::render(&tree, window, self.pointer, &mut self.painter.glyphs, &mut self.overlay);
+            }
         }
         self.notice_frame = Frame::default();
         if !self.notices.is_empty() {

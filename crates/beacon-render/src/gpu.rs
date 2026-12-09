@@ -519,6 +519,25 @@ impl Renderer {
         queue.submit([enc.finish()]);
     }
 
+    /// Draw `quads` alone, over `clear`: a window with no panes in it.
+    pub fn draw_ui(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, target: &wgpu::TextureView, target_size: (u32, u32), quads: &[Instance], clear: [f32; 4]) {
+        self.ui.upload(device, queue, target_size, self.text, &[quads]);
+        let mut enc = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("dialog"),
+                color_attachments: &[color_attachment(target, clear)],
+                ..Default::default()
+            });
+            pass.set_viewport(0.0, 0.0, target_size.0 as f32, target_size.1 as f32, 0.0, 1.0);
+            pass.set_pipeline(&self.cell_window);
+            pass.set_bind_group(0, &self.ui.bind, &[]);
+            pass.set_vertex_buffer(0, self.ui.instances.slice(..));
+            pass.draw(0..4, 0..quads.len() as u32);
+        }
+        queue.submit([enc.finish()]);
+    }
+
     /// Compose the window: `ui` quads, then panes, then `overlay` quads.
     /// The target starts fully transparent; whatever is drawn decides how
     /// much of the desktop shows through.

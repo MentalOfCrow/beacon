@@ -43,8 +43,10 @@ Version 0.4.0, December 2026.
   screen and is not remade.
 
 ### Settings
-- A Settings dialog that writes the config file as you go: Appearance,
+- Settings in a window of its own, which keeps its size whatever the
+  terminal window's, and writes the config file as you go: Appearance,
   Colours, Text, Terminal, Agents, Profiles, Shortcuts, with search.
+  `beacon --settings <page>` opens it with the window.
 - The config file is reloaded when it changes.
 - Profiles: whole sets of settings saved under a name, loaded, saved over
   and deleted; `beacon --profile <name>`; "Load profile" in the palette.
@@ -63,7 +65,8 @@ Version 0.4.0, December 2026.
   session switching, the find bar, links, shader animation, loading a
   profile in a live window, shell integration with a real PowerShell
   profile, and with zsh and fish inside Beacon; going between prompts,
-  and resizing a window whose shell marks them.
+  and resizing a window whose shell marks them; the settings window,
+  above all on Windows, where it has not been run at all.
 - The effects that draw behind the text, checked on light themes.
 
 ## Later

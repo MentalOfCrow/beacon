@@ -570,7 +570,6 @@ pub fn list_shaders(config_dir: Option<&std::path::Path>) -> Vec<String> {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Ctl {
-    Scrim,
     Panel,
     Close,
     Page(Page),
@@ -793,6 +792,12 @@ impl Settings {
         self.hits.get(id.checked_sub(ID_BASE)? as usize).copied()
     }
 
+    /// Whether `at` is on the top band of the dialog and on none of its
+    /// controls: where the window it is in is moved by.
+    pub fn on_header(&self, frame: &Frame, at: (f32, f32), s: f32) -> bool {
+        at.1 < 64.0 * s && frame.hit(at.0, at.1) == self.id_of(Ctl::Panel)
+    }
+
     fn id_of(&self, ctl: Ctl) -> Option<Id> {
         self.hits.iter().position(|c| *c == ctl).map(|i| ID_BASE + i as Id)
     }
@@ -947,7 +952,7 @@ impl Settings {
             return edits;
         };
         match ctl {
-            Ctl::Scrim | Ctl::Close => self.closed = true,
+            Ctl::Close => self.closed = true,
             Ctl::Panel => {}
             Ctl::Page(page) => {
                 *self = Settings { page, hits: std::mem::take(&mut self.hits), order: std::mem::take(&mut self.order), kb: at.is_none().then_some(ctl), ..Settings::new() };
@@ -1806,10 +1811,10 @@ impl Settings {
     pub fn tree(&mut self, cx: &Cx<'_>) -> El {
         let (s, t) = (cx.s, cx.theme);
         self.hits.clear();
-        let scrim = self.id(Ctl::Scrim);
         let panel_id = self.id(Ctl::Panel);
-        let width = (940.0 * s).min(cx.window.0 - 24.0 * s).max(320.0 * s);
-        let height = (680.0 * s).min(cx.window.1 - 56.0 * s).max(200.0 * s);
+        // The dialog fills what it is given: a window of its own.
+        let width = cx.window.0.max(320.0 * s);
+        let height = cx.window.1.max(200.0 * s);
         let searching = !self.query.trim().is_empty();
 
         // Left: the name, the search box and the pages.
@@ -1902,8 +1907,8 @@ impl Settings {
         let version = ui::row().h(40.0 * s).pad(22.0 * s, 0.0).child(ui::text(concat!("Beacon ", env!("CARGO_PKG_VERSION")), 11.0 * s, t.text_dim));
         let left = ui::col().bg(t.sunken).child(brand).child(side.grow()).child(version);
         let right = ui::col().grow().child(header).child(line().h(1.0)).child(body).child(line().h(1.0)).child(footer);
-        let panel = ui::row().id(panel_id).w(width).h(height).radius(12.0 * s).bg(t.panel).border(1.0, t.panel_border).child(left.fill_h()).child(line().w(1.0).fill_h()).child(right.fill_h());
-        let root = ui::col().id(scrim).align_center().bg(t.scrim).child(El::default().h(44.0 * s)).child(panel);
+        let panel = ui::row().id(panel_id).w(width).h(height).bg(t.panel).border(1.0, t.panel_border).child(left.fill_h()).child(line().w(1.0).fill_h()).child(right.fill_h());
+        let root = ui::col().child(panel);
         match self.kb.and_then(|kb| self.id_of(kb)) {
             Some(id) => root.ring(id, t.accent),
             None => root,
@@ -1933,7 +1938,7 @@ mod tests {
 
     macro_rules! cx {
         ($r:ident) => {
-            Cx { s: 1.0, theme: &$r.theme, config: &$r.config, window: (1200.0, 780.0), bindings: &$r.bindings, mono_fonts: &$r.mono, all_fonts: &$r.all, fonts: &$r.fonts, shells: &$r.shells, shaders: &$r.shaders, profiles: &$r.profiles, file: "config.toml" }
+            Cx { s: 1.0, theme: &$r.theme, config: &$r.config, window: (940.0, 680.0), bindings: &$r.bindings, mono_fonts: &$r.mono, all_fonts: &$r.all, fonts: &$r.fonts, shells: &$r.shells, shaders: &$r.shaders, profiles: &$r.profiles, file: "config.toml" }
         };
     }
 
