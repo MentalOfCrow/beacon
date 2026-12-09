@@ -3,7 +3,7 @@
 //! library so the same code renders on screen and headlessly.
 
 use crate::{
-    config::Config,
+    config::{Config, TerminalConfig},
     panes::{Dir, Move, PaneId, Shape, Tree},
     theme::Theme,
 };
@@ -154,6 +154,20 @@ fn theme_colors(theme: &Theme) -> String {
     text
 }
 
+/// Give a terminal the history length and cursor the settings ask for.
+fn apply_terminal(term: &mut Terminal, opts: &TerminalConfig) {
+    term.set_scrollback(opts.scrollback as usize);
+    let shape = match opts.cursor {
+        crate::config::Cursor::Block => beacon_vt::CursorShape::Block,
+        crate::config::Cursor::Bar => beacon_vt::CursorShape::Bar,
+        crate::config::Cursor::Underline => beacon_vt::CursorShape::Underline,
+    };
+    term.set_default_cursor(shape, opts.cursor_blink);
+}
+
+/// Cursors blink at this pace: on for so long, then off for so long.
+const BLINK: std::time::Duration = std::time::Duration::from_millis(530);
+
 /// One shell: PTY, terminal state and the last captured frame.
 pub struct Session {
     pub term: Terminal,
@@ -196,7 +210,7 @@ struct SavedTab {
 }
 
 impl Session {
-    fn spawn(cmd: &str, cwd: Option<&std::path::Path>, grid: (u16, u16), theme: &Theme, wake: Arc<dyn Fn() + Send + Sync>) -> std::io::Result<Self> {
+    fn spawn(cmd: &str, cwd: Option<&std::path::Path>, grid: (u16, u16), theme: &Theme, opts: &TerminalConfig, wake: Arc<dyn Fn() + Send + Sync>) -> std::io::Result<Self> {
         let mut pty = Pty::spawn(&SpawnOptions {
             command_line: cmd.into(),
             cwd: cwd.map(Into::into),
@@ -216,17 +230,18 @@ impl Session {
                 wake();
             }
         });
-        Self::new(Link::Local { pty, rx }, writer, grid, theme)
+        Self::new(Link::Local { pty, rx }, writer, grid, theme, opts)
     }
 
     /// A session whose shell runs in the daemon. Its screen arrives as a
     /// replay once the daemon answers the attach.
-    fn remote(handle: beacon_mux::PaneHandle, grid: (u16, u16), theme: &Theme) -> std::io::Result<Self> {
-        Self::new(Link::Remote { handle: handle.clone(), exited: false }, Box::new(handle), grid, theme)
+    fn remote(handle: beacon_mux::PaneHandle, grid: (u16, u16), theme: &Theme, opts: &TerminalConfig) -> std::io::Result<Self> {
+        Self::new(Link::Remote { handle: handle.clone(), exited: false }, Box::new(handle), grid, theme, opts)
     }
 
-    fn new(link: Link, writer: Box<dyn Write + Send>, grid: (u16, u16), theme: &Theme) -> std::io::Result<Self> {
+    fn new(link: Link, writer: Box<dyn Write + Send>, grid: (u16, u16), theme: &Theme, opts: &TerminalConfig) -> std::io::Result<Self> {
         let mut term = Terminal::new(grid.0, grid.1).map_err(std::io::Error::other)?;
+        apply_terminal(&mut term, opts);
         term.write(theme_colors(theme).as_bytes());
         Ok(Session { term, frame: RenderState::new().map_err(std::io::Error::other)?, keys: KeyEncoder::new().map_err(std::io::Error::other)?, mouse: MouseEncoder::new().map_err(std::io::Error::other)?, link, writer, grid, tracker: Default::default(), status: Status::Idle, label: String::new() })
     }
@@ -341,11 +356,13 @@ struct PaneState {
     drawn: bool,
     /// Cursor position and movement, for custom shaders.
     cursor: CursorInputs,
+    /// Whether this pane's wait for attention was already announced.
+    rang: bool,
 }
 
 impl PaneState {
     fn new(session: Session) -> Self {
-        PaneState { session, surface: None, instances: Vec::new(), clear: [0.0; 3], drawn: false, cursor: CursorInputs::default() }
+        PaneState { session, surface: None, instances: Vec::new(), clear: [0.0; 3], drawn: false, cursor: CursorInputs::default(), rang: false }
     }
 }
 
@@ -426,6 +443,17 @@ pub struct Shell {
     shaders: Vec<String>,
     /// Whether new shells are started in the session daemon.
     keep_shells: bool,
+    /// Whether the window has the keyboard; set by the application.
+    pub window_focused: bool,
+    /// Panes that began waiting for attention since the last look.
+    rings: u32,
+    /// Blinking cursors: when the blink last started over, whether a
+    /// blinking cursor is on screen, the half of the blink last drawn,
+    /// and whether a wake-up for the next half is on its way.
+    blink_epoch: std::time::Instant,
+    blinking: bool,
+    blink_shown: bool,
+    blink_timer: Arc<std::sync::atomic::AtomicBool>,
     /// Whether the list of agents is shown beside the panes.
     pub sidebar: bool,
     /// Set while a thread is waiting to wake the window for a status change.
@@ -497,6 +525,12 @@ impl Shell {
             shells: Vec::new(),
             shaders: Vec::new(),
             keep_shells: false,
+            window_focused: true,
+            rings: 0,
+            blink_epoch: std::time::Instant::now(),
+            blinking: false,
+            blink_shown: true,
+            blink_timer: Default::default(),
             status_timer: Default::default(),
             sidebar: false,
             notices: Vec::new(),
@@ -536,6 +570,17 @@ impl Shell {
     /// Take up changed settings. `fonts` says whether the fonts changed,
     /// which means measuring and drawing every glyph again.
     pub fn apply_config(&mut self, config: &Config, fonts: bool) {
+        // History length and cursor reach the terminals that are open.
+        if config.terminal != self.config.terminal {
+            for tab in &mut self.tabs {
+                for (_, _, pane) in tab.tree.leaves_mut() {
+                    apply_terminal(&mut pane.session.term, &config.terminal);
+                }
+            }
+            if let Some(mux) = &self.mux {
+                mux.set_scrollback(config.terminal.scrollback);
+            }
+        }
         self.config = config.clone();
         self.theme = config.theme();
         if fonts {
@@ -612,9 +657,9 @@ impl Shell {
         let session = match self.mux.as_mut().filter(|_| self.keep_shells) {
             Some(mux) => mux.spawn_wait_in(cmd, grid.0, grid.1, &cwd.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(), label).and_then(|pane| {
                 mux.attach(pane);
-                Session::remote(mux.handle(pane), grid, &self.theme)
+                Session::remote(mux.handle(pane), grid, &self.theme, &self.config.terminal)
             }),
-            None => Session::spawn(cmd, cwd, grid, &self.theme, self.wake.clone()),
+            None => Session::spawn(cmd, cwd, grid, &self.theme, &self.config.terminal, self.wake.clone()),
         };
         match session {
             Ok(mut session) => {
@@ -636,6 +681,7 @@ impl Shell {
     pub fn connect_sessions(&mut self, pipe: &str, launch: beacon_mux::Launch) {
         match beacon_mux::Client::connect(pipe, Some(launch), self.wake.clone()) {
             Ok(client) => {
+                client.set_scrollback(self.config.terminal.scrollback);
                 self.mux = Some(client);
                 self.keep_shells = true;
             }
@@ -658,7 +704,7 @@ impl Shell {
         // Shells an earlier window left in the daemon get a tab each.
         let Some(mux) = &self.mux else { return };
         for info in mux.panes.clone() {
-            if let Ok(mut session) = Session::remote(mux.handle(info.id), (info.cols, info.rows), &self.theme) {
+            if let Ok(mut session) = Session::remote(mux.handle(info.id), (info.cols, info.rows), &self.theme, &self.config.terminal) {
                 mux.attach(info.id);
                 session.label = info.label.clone();
                 self.tabs.push(Tab { tree: Tree::new(self.next_pane, PaneState::new(session)), focus: self.next_pane, zoomed: false, number: self.next_number });
@@ -675,10 +721,10 @@ impl Shell {
         let Some(mux) = self.mux.take() else { return false };
         let mut alive: Vec<beacon_mux::PaneInfo> = mux.panes.clone();
         let saved: Option<SavedLayout> = serde_json::from_slice(&mux.layout).ok();
-        let (theme, mut next_pane) = (self.theme.clone(), self.next_pane);
+        let (theme, opts, mut next_pane) = (self.theme.clone(), self.config.terminal.clone(), self.next_pane);
         let mut adopt = |remote: u64, alive: &mut Vec<beacon_mux::PaneInfo>| {
             let info = alive.remove(alive.iter().position(|p| p.id == remote)?);
-            let mut session = Session::remote(mux.handle(info.id), (info.cols, info.rows), &theme).ok()?;
+            let mut session = Session::remote(mux.handle(info.id), (info.cols, info.rows), &theme, &opts).ok()?;
             session.label = info.label.clone();
             mux.attach(info.id);
             next_pane += 1;
@@ -743,7 +789,7 @@ impl Shell {
             }
             // A pane started from outside this window gets a tab here.
             if let (Event::Added { pane, cols, rows, label }, Some(mux)) = (&event, &self.mux)
-                && let Ok(mut session) = Session::remote(mux.handle(*pane), (*cols, *rows), &self.theme)
+                && let Ok(mut session) = Session::remote(mux.handle(*pane), (*cols, *rows), &self.theme, &self.config.terminal)
             {
                 mux.attach(*pane);
                 session.label = label.clone();
@@ -962,6 +1008,10 @@ impl Shell {
         for (index, tab) in self.tabs.iter_mut().enumerate() {
             for (id, _, pane) in tab.tree.leaves_mut() {
                 changed |= pane.session.pump();
+                // A pane that starts waiting for attention rings once.
+                let waiting = pane.session.status == Status::Waiting;
+                self.rings += (waiting && !pane.rang) as u32;
+                pane.rang = waiting;
                 if pane.session.exited() {
                     exited.push((index, id));
                 }
@@ -984,8 +1034,32 @@ impl Shell {
                 wake();
             });
         }
+        // A blinking cursor changes with no output at all: come back for
+        // the next half of the blink.
+        if self.blinking && self.window_focused {
+            changed |= self.blink_on() != self.blink_shown;
+            if !self.blink_timer.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                let (armed, wake) = (self.blink_timer.clone(), self.wake.clone());
+                let left = BLINK.as_millis() - self.blink_epoch.elapsed().as_millis() % BLINK.as_millis();
+                thread::spawn(move || {
+                    thread::sleep(std::time::Duration::from_millis(left as u64 + 5));
+                    armed.store(false, std::sync::atomic::Ordering::Relaxed);
+                    wake();
+                });
+            }
+        }
         self.save_layout();
         changed
+    }
+
+    /// Whether a blinking cursor is in the half of its blink that shows.
+    fn blink_on(&self) -> bool {
+        (self.blink_epoch.elapsed().as_millis() / BLINK.as_millis()).is_multiple_of(2)
+    }
+
+    /// Whether a pane began waiting for attention since this was last asked.
+    pub fn take_ring(&mut self) -> bool {
+        std::mem::take(&mut self.rings) > 0
     }
 
     // -------------------------------------------------------------- mouse
@@ -1638,7 +1712,11 @@ impl Shell {
                 self.chrome.push(solid(divider.rect, line_color));
             }
             let (focus, several) = (tab.focus, tab.tree.len() > 1);
+            let (blink_on, mut blinking, mut moved) = ((self.blink_epoch.elapsed().as_millis() / BLINK.as_millis()).is_multiple_of(2), false, false);
+            let cursor = self.theme.cursor;
+            self.painter.cursor = Some(beacon_vt::Rgb { r: (cursor >> 16) as u8, g: (cursor >> 8) as u8, b: cursor as u8 });
             for (id, rect, pane) in tab.tree.leaves_mut() {
+                (self.painter.focused, self.painter.cursor_on) = (id == focus && self.window_focused, blink_on);
                 if rect.w < 1.0 || rect.h < 1.0 {
                     pane.drawn = false; // hidden behind a zoomed pane
                     continue;
@@ -1659,7 +1737,9 @@ impl Shell {
                         let at = [pad + col as f32 * m.w, rect.h - (pad + row as f32 * m.h), m.w, m.h];
                         if at != pane.cursor.current {
                             pane.cursor = CursorInputs { previous: pane.cursor.current, current: at, color: cursor_color, changed_at: time };
+                            moved |= id == focus;
                         }
+                        blinking |= id == focus && pane.session.frame.cursor_look().is_ok_and(|(_, blinks)| blinks);
                     }
                 }
                 // Scrollbar thumb, shown while there is scrollback to move through.
@@ -1685,6 +1765,12 @@ impl Shell {
                     self.overlay.push(solid(rect, [chrome[0], chrome[1], chrome[2], self.config.window.dim_inactive]));
                 }
             }
+            // A cursor that just moved shows steadily for a moment, so
+            // it is never lost while typing.
+            if moved {
+                self.blink_epoch = std::time::Instant::now();
+            }
+            (self.blinking, self.blink_shown) = (blinking, blink_on || moved);
         }
         self.overlay_frame = Frame::default();
         if let Some(p) = &self.palette {

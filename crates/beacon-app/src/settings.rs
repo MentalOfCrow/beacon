@@ -34,6 +34,8 @@ pub struct Edit {
 pub enum Val {
     Text(String),
     Number(f64),
+    /// A count, written without a decimal point.
+    Whole(i64),
     Flag(bool),
 }
 
@@ -66,6 +68,7 @@ impl Val {
         match self {
             Val::Text(v) => v.as_str().into(),
             Val::Number(v) => (*v).into(),
+            Val::Whole(v) => (*v).into(),
             Val::Flag(v) => (*v).into(),
         }
     }
@@ -206,6 +209,7 @@ impl Slider {
 enum Toggle {
     Shader,
     Persist,
+    Blink,
 }
 
 impl Toggle {
@@ -213,6 +217,7 @@ impl Toggle {
         match self {
             Toggle::Shader => ["window", "shader"],
             Toggle::Persist => ["session", "persist"],
+            Toggle::Blink => ["terminal", "cursor-blink"],
         }
     }
 
@@ -220,6 +225,7 @@ impl Toggle {
         match self {
             Toggle::Shader => c.window.shader,
             Toggle::Persist => c.session.persist,
+            Toggle::Blink => c.terminal.cursor_blink,
         }
     }
 }
@@ -232,6 +238,43 @@ enum Field {
     Filter,
     AgentRepo,
     Color(usize),
+}
+
+/// A setting with a handful of values, shown side by side.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Choice {
+    Cursor,
+    Scrollback,
+    Bell,
+}
+
+impl Choice {
+    fn path(self) -> [&'static str; 2] {
+        match self {
+            Choice::Cursor => ["terminal", "cursor"],
+            Choice::Scrollback => ["terminal", "scrollback"],
+            Choice::Bell => ["terminal", "bell"],
+        }
+    }
+
+    /// The values on offer: what each is called, and what the file says.
+    fn options(self) -> Vec<(&'static str, Val)> {
+        let text = |list: &[(&'static str, &str)]| list.iter().map(|(label, value)| (*label, Val::Text(value.to_string()))).collect();
+        match self {
+            Choice::Cursor => text(&[("Block", "block"), ("Bar", "bar"), ("Underline", "underline")]),
+            Choice::Scrollback => [("1,000", 1_000), ("5,000", 5_000), ("10,000", 10_000), ("50,000", 50_000), ("100,000", 100_000)].map(|(label, lines)| (label, Val::Whole(lines))).to_vec(),
+            Choice::Bell => text(&[("Nothing", "none"), ("Sound", "sound"), ("Flash taskbar", "flash"), ("Both", "both")]),
+        }
+    }
+
+    /// The value in effect.
+    fn value(self, c: &Config) -> Val {
+        match self {
+            Choice::Cursor => Val::Text(format!("{:?}", c.terminal.cursor).to_lowercase()),
+            Choice::Scrollback => Val::Whole(c.terminal.scrollback as i64),
+            Choice::Bell => Val::Text(format!("{:?}", c.terminal.bell).to_lowercase()),
+        }
+    }
 }
 
 /// A setting chosen from a drop-down list.
@@ -300,6 +343,7 @@ enum Slot {
     Slider(Slider),
     Toggle(Toggle),
     Backdrop,
+    Choice(Choice),
     Drop(Drop),
     Repo,
     Color(usize),
@@ -311,6 +355,7 @@ impl Slot {
             Slot::Slider(s) => s.path().to_vec(),
             Slot::Toggle(t) => t.path().to_vec(),
             Slot::Backdrop => vec!["window", "backdrop"],
+            Slot::Choice(choice) => choice.path().to_vec(),
             Slot::Drop(d) => d.path().to_vec(),
             Slot::Repo => vec!["agent", "repo"],
             Slot::Color(i) => color_path(i),
@@ -324,6 +369,7 @@ impl Slot {
             Slot::Slider(s) => (s.get(c) - s.get(&d)).abs() > 1e-4,
             Slot::Toggle(t) => t.get(c) != t.get(&d),
             Slot::Backdrop => c.window.backdrop != d.window.backdrop,
+            Slot::Choice(choice) => choice.value(c) != choice.value(&d),
             Slot::Drop(Drop::TerminalFont) => c.font.family.is_some(),
             Slot::Drop(Drop::InterfaceFont) => c.font.ui_family.is_some(),
             Slot::Drop(Drop::Shell) => c.shell != d.shell,
@@ -336,7 +382,7 @@ impl Slot {
 }
 
 /// The colours of the theme: config key, name, and what it colours.
-const COLORS: [(&str, &str, &str); 10] = [
+const COLORS: [(&str, &str, &str); 11] = [
     ("background", "Terminal background", "Behind the text in every pane"),
     ("foreground", "Terminal text", "Text that sets no colour of its own"),
     ("selection", "Selection", "Behind selected terminal text"),
@@ -347,6 +393,7 @@ const COLORS: [(&str, &str, &str); 10] = [
     ("text-dim", "Secondary text", "Hints, descriptions, inactive tabs"),
     ("panel", "Panels", "The command palette, notices, this dialog"),
     ("danger", "Danger", "The close button and errors"),
+    ("cursor", "Cursor", "The cursor in the terminal; the terminal text colour unless set"),
 ];
 
 fn pack(c: Color) -> u32 {
@@ -387,7 +434,8 @@ fn color_now(i: usize, t: &Theme) -> u32 {
         6 => pack(t.text),
         7 => pack(t.text_dim),
         8 => pack(t.panel),
-        _ => pack(t.danger),
+        9 => pack(t.danger),
+        _ => t.cursor,
     }
 }
 
@@ -397,7 +445,7 @@ fn color_set(i: usize, c: &Config) -> bool {
     if let Some(n) = i.checked_sub(TEXT_COLORS) {
         return t.palette.contains_key(PALETTE_NAMES[n]);
     }
-    let all: [Option<Hex>; 10] = [t.background, t.foreground, t.selection, t.accent, t.chrome, t.tab, t.text, t.text_dim, t.panel, t.danger];
+    let all: [Option<Hex>; 11] = [t.background, t.foreground, t.selection, t.accent, t.chrome, t.tab, t.text, t.text_dim, t.panel, t.danger, t.cursor];
     all[i].is_some()
 }
 
@@ -493,6 +541,8 @@ enum Ctl {
     Slider(Slider),
     Step(Slider, i8),
     Backdrop(Backdrop),
+    /// Option number n of a setting shown side by side.
+    Choice(Choice, usize),
     Field(Field),
     Swatch(usize),
     Reset(Slot),
@@ -840,6 +890,7 @@ impl Settings {
                 edits.push(slider.edit(slider.get(cx.config) + step * direction as f32));
             }
             Ctl::Backdrop(backdrop) => edits.push(set(&["window", "backdrop"], format!("{backdrop:?}").to_lowercase())),
+            Ctl::Choice(choice, n) => edits.extend(choice.options().into_iter().nth(n).map(|(_, value)| set(&choice.path(), value))),
             Ctl::Field(field) => self.focus_field(field, cx),
             Ctl::ClearSearch => {
                 self.query.clear();
@@ -1146,6 +1197,31 @@ impl Settings {
         ui::row().id(self.id(ctl)).w(26.0 * s).h(26.0 * s).center().radius(6.0 * s).hover_bg(t.hover_strong).hover_fg(t.text).child(ui::text(glyph, 11.0 * s, t.text_dim).font(Font::Icons))
     }
 
+    /// A setting's values side by side, the one in effect marked.
+    fn choices_of(&mut self, choice: Choice, cx: &Cx<'_>) -> El {
+        let (s, t) = (cx.s, cx.theme);
+        let now = choice.value(cx.config);
+        let mut all = ui::row().pad(2.0 * s, 0.0).h(30.0 * s).gap(2.0 * s).radius(7.0 * s).bg(t.sunken).border(1.0, t.panel_border);
+        for (n, (label, value)) in choice.options().into_iter().enumerate() {
+            let on = value == now;
+            let mut option = ui::row().id(self.id(Ctl::Choice(choice, n))).h(24.0 * s).pad(11.0 * s, 0.0).gap(7.0 * s).radius(5.0 * s);
+            // Cursor shapes are drawn as well as named.
+            if choice == Choice::Cursor {
+                let ink = if on { t.text } else { t.text_dim };
+                let (w, h) = (8.0 * s, 15.0 * s);
+                let shape = match n {
+                    0 => El::default().w(w).h(h).bg(ink),
+                    1 => ui::row().w(w).h(h).child(El::default().w(2.0 * s).h(h).bg(ink)),
+                    _ => ui::col().w(w).h(h).child(ui::spacer()).child(El::default().h(2.0 * s).bg(ink)),
+                };
+                option = option.child(shape);
+            }
+            option = option.child(ui::text(label, 12.0 * s, if on { t.text } else { t.text_dim }));
+            all = all.child(if on { option.bg(t.selected).border(1.0, t.accent) } else { option.hover_bg(t.hover) });
+        }
+        all
+    }
+
     /// The closed form of a drop-down list: the value and a chevron.
     fn dropdown(&mut self, drop: Drop, cx: &Cx<'_>) -> El {
         let (s, t) = (cx.s, cx.theme);
@@ -1423,6 +1499,17 @@ impl Settings {
     fn terminal(&mut self, cx: &Cx<'_>) -> Vec<Row> {
         let mut rows = vec![Self::heading("Shell", cx)];
         self.choice(Drop::Shell, "Shell", "What each new tab and pane starts. Pick one, or type a command", &mut rows, cx);
+        rows.push(Self::heading("Cursor", cx));
+        let control = self.choices_of(Choice::Cursor, cx);
+        rows.push(self.item("Shape", "How the cursor looks until a program asks for another shape", control, Some(Slot::Choice(Choice::Cursor)), cx));
+        let control = self.toggle(Toggle::Blink, cx);
+        rows.push(self.item("Blink", "The cursor blinks while the pane has the keyboard", control, Some(Slot::Toggle(Toggle::Blink)), cx));
+        rows.push(Self::heading("History", cx));
+        let control = self.choices_of(Choice::Scrollback, cx);
+        rows.push(self.item("Scrollback", "Lines each pane keeps to scroll back through", control, Some(Slot::Choice(Choice::Scrollback)), cx));
+        rows.push(Self::heading("Attention", cx));
+        let control = self.choices_of(Choice::Bell, cx);
+        rows.push(self.item("Bell", "When a program rings the bell, or an agent starts waiting for you", control, Some(Slot::Choice(Choice::Bell)), cx));
         rows.push(Self::heading("Sessions", cx));
         let control = self.toggle(Toggle::Persist, cx);
         rows.push(self.item("Keep shells running", "Closing the window leaves shells running; the next window brings them back", control, Some(Slot::Toggle(Toggle::Persist)), cx));
@@ -1571,7 +1658,7 @@ impl Settings {
             order.push(Ctl::ClearSearch);
         }
         for ctl in rows.iter().flat_map(|r| &self.hits[r.ids.0..r.ids.1]) {
-            let stop = matches!(ctl, Ctl::Theme(_) | Ctl::Toggle(_) | Ctl::Slider(_) | Ctl::Backdrop(_) | Ctl::Field(Field::AgentRepo | Field::Color(_)) | Ctl::Swatch(_) | Ctl::Reset(_) | Ctl::DropOpen(_) | Ctl::KeyAdd(_) | Ctl::KeyRemove(_) | Ctl::KeysReset);
+            let stop = matches!(ctl, Ctl::Theme(_) | Ctl::Toggle(_) | Ctl::Slider(_) | Ctl::Backdrop(_) | Ctl::Choice(..) | Ctl::Field(Field::AgentRepo | Field::Color(_)) | Ctl::Swatch(_) | Ctl::Reset(_) | Ctl::DropOpen(_) | Ctl::KeyAdd(_) | Ctl::KeyRemove(_) | Ctl::KeysReset);
             if stop && !order.contains(ctl) {
                 order.push(*ctl);
             }
@@ -2098,6 +2185,26 @@ mod tests {
         assert_eq!(rig.st.press(&rig.frame, over, &cx!(rig)), vec![set(&["shell"], "cmd.exe")]);
         rig.layout();
         assert!(!rig.shown(Ctl::DropPick(0)));
+    }
+
+    #[test]
+    fn terminal_options_are_chosen_side_by_side() {
+        let mut rig = Rig::new();
+        rig.click(Ctl::Page(Page::Terminal));
+        assert_eq!(rig.click(Ctl::Choice(Choice::Cursor, 1)), vec![set(&["terminal", "cursor"], "bar")]);
+        assert_eq!(rig.click(Ctl::Toggle(Toggle::Blink)), vec![set(&["terminal", "cursor-blink"], true)]);
+        assert_eq!(rig.click(Ctl::Choice(Choice::Scrollback, 4)), vec![set(&["terminal", "scrollback"], Val::Whole(100_000))]);
+        assert_eq!(rig.click(Ctl::Choice(Choice::Bell, 3)), vec![set(&["terminal", "bell"], "both")]);
+        // What the dialog writes is what the config reads, and it can be put back.
+        let file = apply("", &[set(&["terminal", "scrollback"], Val::Whole(100_000)), set(&["terminal", "cursor"], "bar"), set(&["terminal", "bell"], "both")]).unwrap();
+        rig.load(&file);
+        assert_eq!((rig.config.terminal.scrollback, rig.config.terminal.cursor, rig.config.terminal.bell), (100_000, crate::config::Cursor::Bar, crate::config::Bell::Both));
+        assert_eq!(rig.click(Ctl::Reset(Slot::Choice(Choice::Scrollback))), vec![unset(&["terminal", "scrollback"])]);
+        assert_eq!(rig.click(Ctl::Reset(Slot::Choice(Choice::Cursor))), vec![unset(&["terminal", "cursor"])]);
+        // Found by what they are about, and the cursor has a colour of its own.
+        rig.type_text("cursor");
+        assert!(rig.shown(Ctl::Choice(Choice::Cursor, 0)) && rig.shown(Ctl::Toggle(Toggle::Blink)) && rig.shown(Ctl::Swatch(10)));
+        assert!(!rig.shown(Ctl::Choice(Choice::Bell, 0)));
     }
 
     #[test]

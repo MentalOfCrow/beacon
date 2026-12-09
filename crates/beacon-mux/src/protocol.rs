@@ -10,7 +10,7 @@ use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Bumped whenever the messages change incompatibly.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 
 /// Largest payload either side accepts.
 const MAX_FRAME: usize = 64 << 20;
@@ -47,6 +47,8 @@ pub enum ClientMsg {
     SetLayout(Vec<u8>),
     /// Ask for a pane's text, scrollback included. `req` comes back in the answer.
     Read { req: u32, pane: PaneId },
+    /// How many lines of history every pane keeps, now and from now on.
+    Scrollback { lines: u32 },
     /// Ask for the current list of panes.
     List { req: u32 },
 }
@@ -186,6 +188,10 @@ impl ClientMsg {
                 p.extend(req.to_le_bytes());
                 8
             }
+            ClientMsg::Scrollback { lines } => {
+                p.extend(lines.to_le_bytes());
+                9
+            }
         };
         (ty, p)
     }
@@ -202,6 +208,7 @@ impl ClientMsg {
             6 => ClientMsg::SetLayout(r.rest()),
             7 => ClientMsg::Read { req: r.u32()?, pane: r.u64()? },
             8 => ClientMsg::List { req: r.u32()? },
+            9 => ClientMsg::Scrollback { lines: r.u32()? },
             other => return Err(unknown(other)),
         })
     }
@@ -329,6 +336,7 @@ mod tests {
             ClientMsg::SetLayout(b"{\"tabs\":[]}".to_vec()),
             ClientMsg::Read { req: 9, pane: 3 },
             ClientMsg::List { req: 10 },
+            ClientMsg::Scrollback { lines: 50_000 },
         ];
         for m in client {
             let (ty, p) = m.encode();

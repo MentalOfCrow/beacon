@@ -618,6 +618,19 @@ fn backdrop_type(backdrop: Backdrop) -> winit::platform::windows::BackdropType {
     }
 }
 
+/// Play the system's sound for something that wants attention.
+fn beep() {
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn MessageBeep(kind: u32) -> i32;
+        }
+        const MB_ICONASTERISK: u32 = 0x40;
+        unsafe { MessageBeep(MB_ICONASTERISK) };
+    }
+}
+
 /// Change what the system draws behind the window, where it can.
 fn set_backdrop(window: &Window, backdrop: Backdrop) {
     #[cfg(windows)]
@@ -727,6 +740,17 @@ impl ApplicationHandler<()> for App {
         if g.shell.pump() {
             g.window.request_redraw();
         }
+        // A pane rang its bell, or an agent began waiting for an answer.
+        if g.shell.take_ring() {
+            use config::Bell;
+            let bell = self.config.terminal.bell;
+            if matches!(bell, Bell::Sound | Bell::Both) {
+                beep();
+            }
+            if matches!(bell, Bell::Flash | Bell::Both) && !g.shell.window_focused {
+                g.window.request_user_attention(Some(winit::window::UserAttentionType::Informational));
+            }
+        }
         if g.shell.tabs.is_empty() {
             el.exit();
         }
@@ -832,7 +856,14 @@ impl ApplicationHandler<()> for App {
                 g.shell.text(&text);
                 g.window.request_redraw();
             }
-            WindowEvent::Focused(false) => g.shell.settings_release(),
+            WindowEvent::Focused(focused) => {
+                // The cursor is an outline while the window is in the background.
+                g.shell.window_focused = focused;
+                if !focused {
+                    g.shell.settings_release();
+                }
+                g.window.request_redraw();
+            }
             WindowEvent::Ime(Ime::Preedit(text, _)) => {
                 g.shell.preedit(&text);
                 g.window.request_redraw();

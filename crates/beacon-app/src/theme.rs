@@ -55,6 +55,8 @@ pub struct Theme {
     /// Terminal default colours, 0xRRGGBB.
     pub term_bg: u32,
     pub term_fg: u32,
+    /// The terminal's cursor.
+    pub cursor: u32,
     /// Background of selected terminal text, 0xRRGGBB.
     pub selection: u32,
     /// The sixteen colours programs name: black, red, green, yellow,
@@ -255,6 +257,7 @@ impl Preset {
             scrim: rgba(0x000000, if self.light { 0.30 } else { 0.45 }),
             sunken: rgba(0x000000, if self.light { 0.06 } else { 0.28 }),
             raised: rgba(ink, 0.035),
+            cursor: self.term_fg,
             term_bg: self.term_bg,
             term_fg: self.term_fg,
             selection: self.selection,

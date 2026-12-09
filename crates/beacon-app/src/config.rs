@@ -29,6 +29,7 @@ pub struct Config {
     pub font: FontConfig,
     pub window: WindowConfig,
     pub theme: ThemeConfig,
+    pub terminal: TerminalConfig,
     pub session: SessionConfig,
     pub agent: AgentConfig,
     /// Shortcut changes: key combination to action name, or "none".
@@ -58,6 +59,45 @@ pub struct SessionConfig {
     /// The daemon's pipe, when not the user's default one.
     #[serde(skip)]
     pub pipe: Option<String>,
+}
+
+/// The shape of the terminal's cursor.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Cursor {
+    #[default]
+    Block,
+    Bar,
+    Underline,
+}
+
+/// What happens when a program rings the bell or asks for attention.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Bell {
+    None,
+    /// The system's sound.
+    Sound,
+    /// The taskbar button flashes while the window is in the background.
+    #[default]
+    Flash,
+    Both,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct TerminalConfig {
+    /// Lines of output each pane keeps to scroll back through.
+    pub scrollback: u32,
+    pub cursor: Cursor,
+    pub cursor_blink: bool,
+    pub bell: Bell,
+}
+
+impl Default for TerminalConfig {
+    fn default() -> Self {
+        TerminalConfig { scrollback: 10_000, cursor: Cursor::Block, cursor_blink: false, bell: Bell::Flash }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -112,6 +152,8 @@ pub struct ThemeConfig {
     pub panel: Option<Hex>,
     pub danger: Option<Hex>,
     pub selection: Option<Hex>,
+    /// The terminal's cursor; the terminal text colour when unset.
+    pub cursor: Option<Hex>,
     /// Single colours of the sixteen that programs ask for by number,
     /// by the names of [`crate::theme::PALETTE_NAMES`].
     pub palette: std::collections::BTreeMap<String, Hex>,
@@ -123,7 +165,7 @@ fn default_shell() -> String {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { shell: default_shell(), font: FontConfig::default(), window: WindowConfig::default(), theme: ThemeConfig::default(), session: SessionConfig::default(), agent: AgentConfig::default(), keys: Default::default(), dir: None }
+        Config { shell: default_shell(), font: FontConfig::default(), window: WindowConfig::default(), theme: ThemeConfig::default(), terminal: TerminalConfig::default(), session: SessionConfig::default(), agent: AgentConfig::default(), keys: Default::default(), dir: None }
     }
 }
 
@@ -173,6 +215,7 @@ impl Config {
         self.font.size = self.font.size.clamp(6.0, 96.0);
         self.font.line_height = self.font.line_height.clamp(1.0, 2.0);
         self.window.dim_inactive = self.window.dim_inactive.clamp(0.0, 0.8);
+        self.terminal.scrollback = self.terminal.scrollback.min(1_000_000);
     }
 
     /// The file settings come from: the one named, or the default one.
@@ -229,7 +272,10 @@ impl Config {
             t.term_bg = v;
         }
         if let Some(Hex(v)) = c.foreground {
-            t.term_fg = v;
+            (t.term_fg, t.cursor) = (v, v);
+        }
+        if let Some(Hex(v)) = c.cursor {
+            t.cursor = v;
         }
         if let Some(Hex(v)) = c.selection {
             t.selection = v;
@@ -258,6 +304,17 @@ mod tests {
         let (theme, ember) = (c.theme(), crate::theme::Preset::find("ember").unwrap().theme());
         assert_eq!((theme.palette[1], theme.palette[15]), (0xff0000, 0xfefefe));
         assert_eq!(theme.palette[2], ember.palette[2], "the rest stays the theme's");
+    }
+
+    #[test]
+    fn terminal_options_are_read() {
+        let c = Config::parse("").unwrap();
+        assert_eq!(c.terminal, TerminalConfig { scrollback: 10_000, cursor: Cursor::Block, cursor_blink: false, bell: Bell::Flash });
+        let c = Config::parse("[terminal]\nscrollback = 99999999\ncursor = \"bar\"\ncursor-blink = true\nbell = \"both\"\n[theme]\nforeground = \"#eeeeee\"\n").unwrap();
+        assert_eq!(c.terminal, TerminalConfig { scrollback: 1_000_000, cursor: Cursor::Bar, cursor_blink: true, bell: Bell::Both });
+        assert_eq!(c.theme().cursor, 0xeeeeee, "the cursor follows the text colour");
+        assert_eq!(Config::parse("[theme]\ncursor = \"#ff8800\"\n").unwrap().theme().cursor, 0xff8800, "until it has one of its own");
+        assert!(Config::parse("[terminal]\ncursor = \"beam\"\n").is_err());
     }
 
     #[test]

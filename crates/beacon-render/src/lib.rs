@@ -66,6 +66,13 @@ pub struct Painter {
     /// Background colour of selected cells.
     pub selection: beacon_vt::Rgb,
     pub instances: Vec<Instance>,
+    /// Whether the pane being painted has the keyboard: without it the
+    /// cursor is an outline and does not blink.
+    pub focused: bool,
+    /// The half of the blink a blinking cursor is in.
+    pub cursor_on: bool,
+    /// The cursor's colour; the text colour when not set.
+    pub cursor: Option<beacon_vt::Rgb>,
     cells: Vec<PaintCell>,
     text: String,
 }
@@ -73,7 +80,7 @@ pub struct Painter {
 impl Painter {
     /// `selection` is the background of selected cells; set it from the theme.
     pub fn new(font_px: f32, fonts: Fonts) -> Self {
-        Painter { glyphs: Glyphs::new(font_px, fonts), selection: beacon_vt::Rgb { r: 0x2c, g: 0x44, b: 0x7a }, instances: Vec::new(), cells: Vec::new(), text: String::new() }
+        Painter { glyphs: Glyphs::new(font_px, fonts), selection: beacon_vt::Rgb { r: 0x2c, g: 0x44, b: 0x7a }, instances: Vec::new(), focused: true, cursor_on: true, cursor: None, cells: Vec::new(), text: String::new() }
     }
 
     /// Rebuild `instances` from `frame`, with the grid's top-left at
@@ -154,9 +161,26 @@ impl Painter {
         }
 
         if let Some((cx, cy)) = frame.cursor()? {
-            let mut color = rgba(default_fg);
-            color[3] = 0.6;
-            self.instances.push(solid(origin[0] + cx as f32 * m.w, origin[1] + cy as f32 * m.h, m.w, m.h, color));
+            let (shape, blinking) = frame.cursor_look()?;
+            let shape = if self.focused { shape } else { beacon_vt::CursorShape::Hollow };
+            let (x, y) = (origin[0] + cx as f32 * m.w, origin[1] + cy as f32 * m.h);
+            let color = |alpha: f32| {
+                let c = rgba(self.cursor.unwrap_or(default_fg));
+                [c[0], c[1], c[2], alpha]
+            };
+            // Thin shapes are a sixth of a cell wide, and never under 2 pixels.
+            let thin = (m.w / 6.0).round().max(2.0);
+            if !blinking || !self.focused || self.cursor_on {
+                match shape {
+                    beacon_vt::CursorShape::Block => self.instances.push(solid(x, y, m.w, m.h, color(0.6))),
+                    beacon_vt::CursorShape::Bar => self.instances.push(solid(x, y, thin, m.h, color(0.9))),
+                    beacon_vt::CursorShape::Underline => self.instances.push(solid(x, y + m.h - thin, m.w, thin, color(0.9))),
+                    beacon_vt::CursorShape::Hollow => {
+                        let t = m.line.max(1.0);
+                        self.instances.extend([solid(x, y, m.w, t, color(0.7)), solid(x, y + m.h - t, m.w, t, color(0.7)), solid(x, y + t, t, m.h - 2.0 * t, color(0.7)), solid(x + m.w - t, y + t, t, m.h - 2.0 * t, color(0.7))]);
+                    }
+                }
+            }
         }
 
         let c = rgba(default_bg);

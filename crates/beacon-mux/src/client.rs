@@ -285,6 +285,11 @@ impl Client {
         })
     }
 
+    /// Have every pane keep this many lines of history, from now on.
+    pub fn set_scrollback(&self, lines: u32) {
+        self.send(ClientMsg::Scrollback { lines });
+    }
+
     /// The panes the daemon has now.
     pub fn list(&mut self) -> io::Result<Vec<PaneInfo>> {
         let req = self.request();

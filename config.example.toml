@@ -47,6 +47,7 @@ name = "midnight"
 # chrome = "#070b17"
 # tab = "#1a2238"
 # accent = "#82aaff"
+# cursor = "#d6deeb"          # the terminal's cursor; the text colour unless set
 # text = "#d6deeb"
 # text-dim = "#7a86a8"
 # panel = "#111829"
@@ -59,6 +60,17 @@ name = "midnight"
 # [theme.palette]
 # red = "#ef6b73"
 # bright-black = "#4a5578"
+
+[terminal]
+# Lines of output each pane keeps to scroll back through (up to 1000000).
+scrollback = 10000
+# The cursor until a program asks for another: "block", "bar" or "underline".
+cursor = "block"
+cursor-blink = false
+# When a program rings the bell, or an agent starts waiting for you:
+# "none", "sound", "flash" (the taskbar button, while the window is in the
+# background) or "both".
+bell = "flash"
 
 [session]
 # Keep shells running in a background process when the window closes, and

@@ -42,6 +42,8 @@ struct Daemon {
     clients: HashMap<ClientId, mpsc::UnboundedSender<ServerMsg>>,
     layout: Vec<u8>,
     next_pane: PaneId,
+    /// Lines of history a pane keeps; the last window to say so decides.
+    scrollback: usize,
     events: mpsc::UnboundedSender<Event>,
 }
 
@@ -63,7 +65,8 @@ impl Daemon {
         })?;
         let mut reader = pty.take_reader().ok_or_else(|| io::Error::other("no pty reader"))?;
         let input = pty.take_writer().ok_or_else(|| io::Error::other("no pty writer"))?;
-        let term = Terminal::new(cols, rows).map_err(io::Error::other)?;
+        let mut term = Terminal::new(cols, rows).map_err(io::Error::other)?;
+        term.set_scrollback(self.scrollback);
         let id = self.next_pane;
         self.next_pane += 1;
         let events = self.events.clone();
@@ -104,6 +107,12 @@ impl Daemon {
         match msg {
             ClientMsg::Hello { .. } => self.send(client, ServerMsg::Hello { version: VERSION, layout: self.layout.clone(), panes: self.list() }),
             ClientMsg::List { req } => self.send(client, ServerMsg::Panes { req, panes: self.list() }),
+            ClientMsg::Scrollback { lines } => {
+                self.scrollback = lines as usize;
+                for pane in self.panes.values_mut() {
+                    pane.term.set_scrollback(lines as usize);
+                }
+            }
             ClientMsg::Read { req, pane } => {
                 let answer = match self.panes.get(&pane) {
                     Some(p) => ServerMsg::Text { req, text: p.term.plain_text().unwrap_or_default() },
@@ -198,7 +207,7 @@ impl Daemon {
 pub async fn serve(pipe: &str) -> io::Result<()> {
     let mut server = ServerOptions::new().first_pipe_instance(true).create(pipe)?;
     let (events, mut inbox) = mpsc::unbounded_channel();
-    let mut d = Daemon { panes: HashMap::new(), clients: HashMap::new(), layout: Vec::new(), next_pane: 1, events: events.clone() };
+    let mut d = Daemon { panes: HashMap::new(), clients: HashMap::new(), layout: Vec::new(), next_pane: 1, scrollback: 10_000, events: events.clone() };
     let (mut next_client, mut served) = (1u64, false);
     let started = Instant::now();
     // ConPTY does not close its output when the shell exits, so watch the

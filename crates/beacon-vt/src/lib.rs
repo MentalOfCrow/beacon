@@ -105,6 +105,34 @@ impl Terminal {
         Ok(Terminal { raw, gesture: None })
     }
 
+    fn set<T>(&mut self, option: sys::GhosttyTerminalOption, value: &T) {
+        unsafe { sys::ghostty_terminal_set(self.raw, option, value as *const T as *const c_void) };
+    }
+
+    /// Keep at most `lines` of what has scrolled off the top; none for 0.
+    /// The terminal's own default is about one screenful per thousand
+    /// columns of text, far less than anyone expects, so set this.
+    /// Lowering it drops the oldest lines at once.
+    pub fn set_scrollback(&mut self, lines: usize) {
+        // History is bounded by lines alone: the byte limit is lifted.
+        let bytes: usize = if lines == 0 { 0 } else { usize::MAX };
+        self.set(sys::GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES, &bytes);
+        self.set(sys::GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES, &lines);
+    }
+
+    /// The cursor a program gets when it asks for none in particular,
+    /// which is also put in place now.
+    pub fn set_default_cursor(&mut self, shape: CursorShape, blink: bool) {
+        let style: sys::GhosttyCursorStyle = match shape {
+            CursorShape::Block | CursorShape::Hollow => sys::GHOSTTY_CURSOR_STYLE_BLOCK,
+            CursorShape::Bar => sys::GHOSTTY_CURSOR_STYLE_BAR,
+            CursorShape::Underline => sys::GHOSTTY_CURSOR_STYLE_UNDERLINE,
+        };
+        self.set(sys::GHOSTTY_TERMINAL_OPT_DEFAULT_CURSOR_STYLE, &style);
+        self.set(sys::GHOSTTY_TERMINAL_OPT_DEFAULT_CURSOR_BLINK, &blink);
+        self.write(b"\x1b[0 q");
+    }
+
     /// Feed bytes from the PTY.
     pub fn write(&mut self, bytes: &[u8]) {
         unsafe { sys::ghostty_terminal_vt_write(self.raw, bytes.as_ptr(), bytes.len()) }
@@ -534,6 +562,20 @@ impl RenderState {
         Ok(Some((x, y)))
     }
 
+    /// The cursor's shape, and whether it blinks.
+    pub fn cursor_look(&self) -> Result<(CursorShape, bool)> {
+        let (mut style, mut blinking): (sys::GhosttyCursorStyle, bool) = (sys::GHOSTTY_CURSOR_STYLE_BLOCK, false);
+        self.get(sys::GHOSTTY_RENDER_STATE_DATA_CURSOR_VISUAL_STYLE, &mut style)?;
+        self.get(sys::GHOSTTY_RENDER_STATE_DATA_CURSOR_BLINKING, &mut blinking)?;
+        let shape = match style {
+            sys::GHOSTTY_CURSOR_STYLE_BAR => CursorShape::Bar,
+            sys::GHOSTTY_CURSOR_STYLE_UNDERLINE => CursorShape::Underline,
+            sys::GHOSTTY_CURSOR_STYLE_BLOCK_HOLLOW => CursorShape::Hollow,
+            _ => CursorShape::Block,
+        };
+        Ok((shape, blinking))
+    }
+
     /// Visit every cell of the captured frame, row by row.
     pub fn for_each_cell(&mut self, mut f: impl FnMut(Cell<'_>)) -> Result<()> {
         let mut rows = self.rows;
@@ -669,6 +711,17 @@ pub struct KeyInput<'a> {
 
 /// Turns key events into the bytes the running program expects, following
 /// the terminal's current modes (cursor keys, Kitty keyboard protocol, ...).
+/// How the cursor is drawn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CursorShape {
+    #[default]
+    Block,
+    Bar,
+    Underline,
+    /// The outline of a block.
+    Hollow,
+}
+
 /// Scrollback position, in rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Scrollbar {
@@ -897,6 +950,48 @@ mod tests {
     }
 
     #[test]
+    fn history_is_kept_up_to_the_lines_asked_for() {
+        let history = |limit: Option<usize>| {
+            let mut t = Terminal::new(80, 24).unwrap();
+            if let Some(lines) = limit {
+                t.set_scrollback(lines);
+            }
+            for n in 0..20000 {
+                t.write(format!("line {n} of some typical output here\r\n").as_bytes());
+            }
+            let sb = t.scrollbar().unwrap();
+            (sb.total - sb.len, t)
+        };
+        assert!(history(None).0 < 2000, "left alone, little is kept");
+        let (kept, mut t) = history(Some(5000));
+        assert!((4000..=5000).contains(&kept), "the lines asked for, less what is left of a page: {kept}");
+        assert!(t.plain_text().unwrap().contains("line 19999 "));
+        // Lowering the limit drops the oldest lines at once.
+        t.set_scrollback(100);
+        let sb = t.scrollbar().unwrap();
+        assert!(sb.total - sb.len < 2000, "{sb:?}");
+        assert_eq!(history(Some(0)).0, 0, "none at all for 0");
+        assert!(history(Some(1_000_000)).0 >= 19000, "everything while under the limit");
+    }
+
+    #[test]
+    fn the_cursor_takes_the_default_shape_until_a_program_asks_for_one() {
+        let mut t = Terminal::new(20, 4).unwrap();
+        let mut frame = RenderState::new().unwrap();
+        let mut look = |t: &Terminal| {
+            frame.update(t).unwrap();
+            frame.cursor_look().unwrap()
+        };
+        assert_eq!(look(&t), (CursorShape::Block, false));
+        t.set_default_cursor(CursorShape::Bar, true);
+        assert_eq!(look(&t), (CursorShape::Bar, true));
+        t.write(b"\x1b[4 q"); // a steady underline, as an editor might ask
+        assert_eq!(look(&t), (CursorShape::Underline, false));
+        t.write(b"\x1b[0 q"); // and back to whatever the default is
+        assert_eq!(look(&t), (CursorShape::Bar, true));
+    }
+
+    #[test]
     fn scrollback_moves_the_viewport() {
         let mut t = Terminal::new(20, 4).unwrap();
         for i in 0..30 {
@@ -1058,3 +1153,4 @@ mod tests {
         assert_eq!((sb.total, sb.len), (sa.total, sa.len), "same amount of scrollback");
     }
 }
+
