@@ -105,6 +105,8 @@ pub enum Action {
     Paste,
     ScrollPageUp,
     ScrollPageDown,
+    PrevPrompt,
+    NextPrompt,
     SplitRight,
     SplitDown,
     /// Close the focused pane, and its tab if it was the last one.
@@ -1679,6 +1681,14 @@ impl Shell {
         }
     }
 
+    /// Scroll to the prompt before the top of the view (negative) or
+    /// after it, in a pane whose shell marks its prompts.
+    pub fn scroll_prompts(&mut self, delta: isize) {
+        if let Some(s) = self.active_session() {
+            s.term.scroll_prompts(delta);
+        }
+    }
+
     /// Paste text into whatever has keyboard focus.
     pub fn paste(&mut self, text: &str) {
         if let Some(p) = &mut self.palette {
@@ -1901,6 +1911,8 @@ impl Shell {
             ("Settings", Action::ToggleSettings),
             ("New agent\u{2026}", Action::NewAgent),
             ("Find in this pane\u{2026}", Action::Find),
+            ("Go to the previous prompt", Action::PrevPrompt),
+            ("Go to the next prompt", Action::NextPrompt),
             ("Sessions\u{2026}", Action::Sessions),
             ("New session", Action::NewSession),
             ("Rename session\u{2026}", Action::RenameSession),
@@ -2447,6 +2459,37 @@ mod tests {
         shell.new_tab(None);
         assert_eq!(shell.tabs.len(), 2);
         wait(&mut shell);
+    }
+
+    /// Bash marks its prompts, so the view can go back to the one a long
+    /// command was typed at, and on to the live screen again.
+    #[test]
+    #[cfg(unix)]
+    fn the_view_goes_to_the_prompts_bash_marks() {
+        use std::time::{Duration, Instant};
+        let config = crate::config::Config { shell: "bash".into(), ..Default::default() };
+        let mut shell = super::Shell::new(&config, 1.0, std::sync::Arc::new(|| {}));
+        shell.new_tab(None);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let wait = |shell: &mut super::Shell, what: &str, done: &dyn Fn(&mut super::Shell) -> bool| {
+            while !done(shell) {
+                let screen = shell.active_session().and_then(|s| s.term.plain_text().ok()).unwrap_or_default();
+                assert!(Instant::now() < deadline, "bash never {what}; screen:\n{screen}");
+                std::thread::sleep(Duration::from_millis(50));
+                shell.pump();
+            }
+        };
+        let live = |shell: &mut super::Shell| shell.active_session().unwrap().term.scrollbar().is_some_and(|bar| bar.at_bottom());
+        wait(&mut shell, "said where it is", &|shell| shell.pane_dir().is_some());
+        // More lines than the pane has rows, so the prompt it is typed at scrolls away.
+        shell.active_session().unwrap().text("seq 200; echo end-$((40 + 2))\r");
+        wait(&mut shell, "ran the command", &|shell| shell.active_session().unwrap().term.plain_text().is_ok_and(|text| text.contains("end-42")));
+        wait(&mut shell, "marked the prompt", &|shell| {
+            shell.scroll_prompts(-1);
+            !live(shell)
+        });
+        shell.scroll_prompts(1);
+        assert!(live(&mut shell));
     }
 
     /// Zsh and fish are tried where they are installed.

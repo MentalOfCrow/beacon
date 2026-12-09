@@ -380,6 +380,15 @@ impl Terminal {
         unsafe { sys::ghostty_terminal_scroll_viewport(self.raw, b) };
     }
 
+    /// Scroll the viewport by prompts, where the shell marks them
+    /// (OSC 133): negative towards older ones. Without marks, or with no
+    /// prompt that way, nothing moves.
+    pub fn scroll_prompts(&mut self, delta: isize) {
+        let mut b = sys::GhosttyTerminalScrollViewport { tag: sys::GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA_PROMPT, ..Default::default() };
+        b.value.delta_prompt = delta;
+        unsafe { sys::ghostty_terminal_scroll_viewport(self.raw, b) };
+    }
+
     /// Return the viewport to the live screen.
     pub fn scroll_to_bottom(&mut self) {
         let b = sys::GhosttyTerminalScrollViewport { tag: sys::GHOSTTY_TERMINAL_SCROLL_VIEWPORT_BOTTOM, ..Default::default() };
@@ -1114,6 +1123,40 @@ mod tests {
         t.select_press(at(1, 3), 9_000_000_000);
         t.select_release(at(1, 3));
         assert!(!t.has_selection());
+    }
+
+    #[test]
+    fn the_view_goes_from_prompt_to_prompt() {
+        // The marks as bash sends them, and as it does under ble.sh.
+        for start in ["\x1b]133;A;redraw=last\x07", "\x1b]133;P;k=i\x07"] {
+            let mut term = Terminal::new(20, 5).unwrap();
+            term.set_scrollback(1000);
+            let top = |term: &Terminal| term.scrollbar().unwrap().offset;
+            // Without marks nothing moves.
+            term.write(b"no marks yet\r\n");
+            term.scroll_prompts(-1);
+            assert_eq!(top(&term), 0);
+            // Three commands of ten lines each: prompts at rows 1, 12 and 23, and a last one at 34.
+            for n in 0..3 {
+                term.write(format!("{start}$ \x1b]133;B\x07cmd{n}\r\n\x1b]133;C\x07").as_bytes());
+                for line in 0..10 {
+                    term.write(format!("output {line}\r\n").as_bytes());
+                }
+            }
+            term.write(format!("{start}$ \x1b]133;B\x07").as_bytes());
+            let live = top(&term);
+            assert_eq!(live, 30, "{start:?}");
+            term.scroll_prompts(-1);
+            assert_eq!(top(&term), 23, "{start:?}");
+            term.scroll_prompts(-1);
+            assert_eq!(top(&term), 12);
+            term.scroll_prompts(-5);
+            assert_eq!(top(&term), 1, "no further than the oldest");
+            term.scroll_prompts(1);
+            assert_eq!(top(&term), 12);
+            term.scroll_prompts(5);
+            assert_eq!(top(&term), live, "no further than the live screen");
+        }
     }
 
     #[test]

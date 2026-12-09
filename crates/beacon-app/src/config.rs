@@ -99,7 +99,8 @@ pub struct TerminalConfig {
     pub cursor: Cursor,
     pub cursor_blink: bool,
     pub bell: Bell,
-    /// Have the shells known to Beacon report the directory they are in.
+    /// Have the shells known to Beacon report the directory they are in,
+    /// and mark their prompts.
     pub shell_integration: bool,
 }
 

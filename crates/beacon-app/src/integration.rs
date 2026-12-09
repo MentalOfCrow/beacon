@@ -1,6 +1,7 @@
 //! Shell integration: have the common shells tell the terminal which
 //! directory they are in (OSC 7) each time they show a prompt, so Beacon
-//! can start things where the user is.
+//! can start things where the user is; and have bash, zsh and fish mark
+//! their prompts (OSC 133), so the view can go from one to the next.
 //!
 //! No profile is touched. PowerShell, cmd and fish get a few words more
 //! on their command line. Bash and zsh have no such words, so each is
@@ -39,15 +40,35 @@ __beacon_cwd() {
     builtin printf '\e]7;file://%s%s\a' "$HOSTNAME" "$url"
 }
 
+# The prompt is marked for the terminal (OSC 133), so that it can go from
+# one to the next: where it starts, where it ends, in PS1, which a theme
+# may make anew for each prompt, and where a command's output starts, in
+# PS0, which bash has from 4.4 on. Bash draws only the last line of its
+# prompt again when the terminal is resized, and says so. ble.sh keeps
+# count of where the cursor is, so there the start is marked without
+# asking for a line of its own.
+__beacon_precmd() {
+    __beacon_cwd
+    if ((BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4))); then
+        [[ $PS1 == *'\e]133;B\a'* ]] || PS1+='\[\e]133;B\a\]'
+        [[ ${PS0-} == *$'\e]133;C\a'* ]] || PS0+=$'\e]133;C\a'
+        if [[ ${BLE_VERSION-} ]]; then
+            builtin printf '\e]133;P;k=i\a'
+        else
+            builtin printf '\e]133;A;redraw=last\a'
+        fi
+    fi
+}
+
 # Once now, for a prompt that is drawn already, and then before each.
 # ble.sh keeps PROMPT_COMMAND to itself, and has hooks of its own.
-__beacon_cwd
+__beacon_precmd
 if [[ ${BLE_VERSION-} && $(type -t blehook) == function ]]; then
-    blehook PRECMD+=__beacon_cwd
+    blehook PRECMD+=__beacon_precmd
 elif [[ $(declare -p PROMPT_COMMAND 2>/dev/null) == 'declare -a'* ]]; then
-    PROMPT_COMMAND+=(__beacon_cwd)
+    PROMPT_COMMAND+=(__beacon_precmd)
 else
-    PROMPT_COMMAND=${PROMPT_COMMAND:+$PROMPT_COMMAND$'\n'}__beacon_cwd
+    PROMPT_COMMAND=${PROMPT_COMMAND:+$PROMPT_COMMAND$'\n'}__beacon_precmd
 fi
 "#;
 
@@ -80,13 +101,30 @@ if [[ -o interactive ]]; then
         done
         builtin printf '\e]7;file://%s%s\a' $HOST $url
     }
-    autoload -Uz add-zsh-hook && add-zsh-hook precmd __beacon_cwd
+    # The prompt is marked for the terminal (OSC 133), so that it can go
+    # from one to the next: where it starts and ends, in PS1, and where a
+    # command's output starts. A theme may make PS1 anew before each
+    # prompt, so this is kept the last thing to run before one.
+    __beacon_precmd() {
+        emulate -L zsh
+        __beacon_cwd
+        [[ $PS1 == *$'\e]133;A\a'* ]] || PS1=$'%{\e]133;A\a%}'$PS1$'%{\e]133;B\a%}'
+        if [[ $precmd_functions[-1] != __beacon_precmd ]]; then
+            precmd_functions=(${precmd_functions:#__beacon_precmd} __beacon_precmd)
+        fi
+    }
+    __beacon_preexec() {
+        builtin print -n '\e]133;C\a'
+    }
+    autoload -Uz add-zsh-hook && add-zsh-hook precmd __beacon_precmd && add-zsh-hook preexec __beacon_preexec
 fi
 "#;
 
 /// What fish runs once it has read the user's configuration: report the
-/// directory now, and each time it changes.
-const FISH: &str = r"function __beacon_cwd --on-variable PWD; printf '\e]7;file://%s%s\a' $hostname (string escape --style=url -- $PWD); end; __beacon_cwd";
+/// directory now, and each time it changes. Fish marks its prompts for
+/// the terminal (OSC 133) by itself from version 4 on; before that it is
+/// asked to mark where a prompt starts and where a command's output does.
+const FISH: &str = r"function __beacon_cwd --on-variable PWD; printf '\e]7;file://%s%s\a' $hostname (string escape --style=url -- $PWD); end; __beacon_cwd; if string match -qr '^[0-3]\.' -- $version; function __beacon_prompt --on-event fish_prompt; printf '\e]133;A\a'; end; function __beacon_output --on-event fish_preexec; printf '\e]133;C\a'; end; end";
 
 /// Beacon's startup files for bash and zsh, by their place under the
 /// directory they are kept in.

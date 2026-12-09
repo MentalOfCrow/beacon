@@ -648,6 +648,8 @@ impl App {
             }
             Action::ScrollPageUp => g.shell.scroll_pages(-1),
             Action::ScrollPageDown => g.shell.scroll_pages(1),
+            Action::PrevPrompt => g.shell.scroll_prompts(-1),
+            Action::NextPrompt => g.shell.scroll_prompts(1),
             Action::DragWindow => {
                 let now = Instant::now();
                 if self.last_title_click.is_some_and(|t| now - t < Duration::from_millis(400)) {

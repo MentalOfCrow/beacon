@@ -78,7 +78,9 @@ cursor-blink = false
 # added to their command line, and bash and zsh start from a small file in
 # Beacon's data directory that reads your own startup files first. A shell
 # command that already says what to run is left alone, and so is a login
-# bash (`bash -l`). Beacon uses it to start agents where you are.
+# bash (`bash -l`). Beacon uses it to start new panes and agents where you
+# are. Bash, zsh and fish also mark their prompts, which previous-prompt
+# and next-prompt go between.
 shell-integration = true
 # When a program rings the bell, or an agent starts waiting for you:
 # "none", "sound", "flash" (the taskbar button, while the window is in the
@@ -132,7 +134,8 @@ command = "cmd.exe /k claude"
 #   settings          ctrl+comma        new-agent         ctrl+shift+a
 #   toggle-sidebar    ctrl+shift+b      sessions          ctrl+shift+s
 #   find              ctrl+shift+f      new-session       (none)
-#   rename-session    (none)
+#   rename-session    (none)            previous-prompt   ctrl+shift+pageup
+#                                       next-prompt       ctrl+shift+pagedown
 #   zoom-pane         ctrl+shift+z      increase-font-size  ctrl+equal
 #   reset-font-size   ctrl+0            decrease-font-size  ctrl+minus
 #

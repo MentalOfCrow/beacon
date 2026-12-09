@@ -19,6 +19,8 @@ Version 0.4.0, December 2026.
   links and plain web and mail addresses).
 - Bash, zsh, fish, PowerShell and cmd report their directory, so Beacon
   knows where a pane is.
+- Bash, zsh and fish mark their prompts, and the view goes from one
+  prompt to the next (Ctrl+Shift+PageUp and PageDown).
 - Bell as a flash or a sound, cursor blink, padding.
 
 ### Sessions
@@ -59,7 +61,8 @@ Version 0.4.0, December 2026.
 - Try by hand what has only been tested by code and still pictures:
   session switching, the find bar, links, shader animation, loading a
   profile in a live window, shell integration with a real PowerShell
-  profile, and with zsh and fish inside Beacon.
+  profile, and with zsh and fish inside Beacon; going between prompts,
+  and resizing a window whose shell marks them.
 - The effects that draw behind the text, checked on light themes.
 
 ## Later
@@ -71,7 +74,7 @@ Version 0.4.0, December 2026.
   sub-pixel text, blur behind a translucent window, and the
   attention sound.
 - Shell integration for nushell and for a login bash, and prompt marks
-  to jump between commands.
+  from PowerShell and cmd.
 - Find options (match case, whole words), once libghostty's search
   offers them: it matches letters in either case and has no other way.
 - Images in the terminal (Kitty graphics), once libghostty offers them to
