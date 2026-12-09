@@ -75,6 +75,10 @@ pub struct El {
     /// How far the children are moved up, when this element shows only
     /// what fits inside it.
     scroll: Option<f32>,
+    /// Something shown floating beside this element, over everything else.
+    popup: Option<Box<El>>,
+    /// On the root: the element to mark as having keyboard focus.
+    ring: Option<(Id, Color)>,
     children: Vec<El>,
 }
 
@@ -224,6 +228,22 @@ impl El {
         self
     }
 
+    /// Show `el` floating under this element, or over it where there is
+    /// no room below: on top of everything else, at its own size, and
+    /// outside any scrolled element this one is in. Nothing is shown
+    /// while this element is itself scrolled out of view.
+    pub fn popup(mut self, el: El) -> Self {
+        self.popup = Some(Box::new(el));
+        self
+    }
+
+    /// Set on the root: draw a ring in this colour inside the element
+    /// with this id, to show it has keyboard focus.
+    pub fn ring(mut self, id: Id, color: Color) -> Self {
+        self.ring = Some((id, color));
+        self
+    }
+
     pub fn truncate(mut self) -> Self {
         self.truncate = true;
         self.shrink()
@@ -276,14 +296,17 @@ fn build(tree: &mut TaffyTree<()>, el: &El, glyphs: &mut Glyphs) -> NodeId {
     tree.new_with_children(style, &children).expect("taffy node")
 }
 
-struct PaintCtx<'a> {
-    tree: &'a TaffyTree<()>,
-    glyphs: &'a mut Glyphs,
-    out: &'a mut Vec<Instance>,
-    frame: Frame,
+struct PaintCtx<'c, 'e> {
+    tree: &'c TaffyTree<()>,
+    glyphs: &'c mut Glyphs,
+    out: &'c mut Vec<Instance>,
+    frame: &'c mut Frame,
     pointer: Option<(f32, f32)>,
     /// The rectangle painting is confined to, inside a scrolled element.
     clip: Option<Rect>,
+    ring: Option<(Id, Color)>,
+    /// Pop-ups met on the way, with the rectangle of what they belong to.
+    popups: Vec<(&'e El, Rect)>,
 }
 
 /// The longest prefix of the text that fits `max_w` with an ellipsis.
@@ -303,7 +326,7 @@ fn fit(glyphs: &mut Glyphs, t: &Text, max_w: f32) -> String {
     if lo == 0 && glyphs.measure("\u{2026}", t.font, t.px, t.bold).0 > max_w { String::new() } else { candidate(lo) }
 }
 
-fn paint(ctx: &mut PaintCtx<'_>, el: &El, node: NodeId, ox: f32, oy: f32, inherited_fg: Option<Color>) {
+fn paint<'e>(ctx: &mut PaintCtx<'_, 'e>, el: &'e El, node: NodeId, ox: f32, oy: f32, inherited_fg: Option<Color>) {
     let l = ctx.tree.layout(node).expect("layout");
     let r = Rect { x: (ox + l.location.x).round(), y: (oy + l.location.y).round(), w: l.size.width.round(), h: l.size.height.round() };
     let hovered = el.id.is_some() && ctx.pointer.is_some_and(|(x, y)| r.contains(x, y) && ctx.clip.is_none_or(|c| c.contains(x, y)));
@@ -332,17 +355,26 @@ fn paint(ctx: &mut PaintCtx<'_>, el: &El, node: NodeId, ox: f32, oy: f32, inheri
     if let Some(id) = el.slot {
         ctx.frame.slots.push((id, r));
     }
+    if let Some(popup) = &el.popup
+        && ctx.clip.is_none_or(|c| r.within(&c).is_some())
+    {
+        ctx.popups.push((popup, r));
+    }
+    // The focus ring goes on last, over the element's own border.
+    let ring = ctx.ring.filter(|(id, _)| el.id == Some(*id)).map(|(_, color)| Instance { pos: [r.x, r.y], size: [r.w, r.h], uv_pos: [el.radius, 2.0], uv_size: [0.0; 2], color, kind: KIND_ROUNDED_STROKE, clip: NO_CLIP });
     let children = ctx.tree.children(node).expect("children");
     let Some(offset) = el.scroll else {
         for (child, child_node) in el.children.iter().zip(children) {
             paint(ctx, child, child_node, ox + l.location.x, oy + l.location.y, fg);
         }
+        ctx.out.extend(ring);
         return;
     };
     // Paint the children moved up, then cut what they drew, and where
     // they can be clicked, down to this element.
     let outer = ctx.clip;
     let Some(window) = outer.map_or(Some(r), |c| r.within(&c)) else { return };
+    let ring = ring.map(|q| Instance { clip: [window.x, window.y, window.x + window.w, window.y + window.h], ..q });
     let (first_quad, first_hit, first_slot) = (ctx.out.len(), ctx.frame.hits.len(), ctx.frame.slots.len());
     ctx.clip = Some(window);
     for (child, child_node) in el.children.iter().zip(children) {
@@ -360,6 +392,7 @@ fn paint(ctx: &mut PaintCtx<'_>, el: &El, node: NodeId, ox: f32, oy: f32, inheri
         let kept = retain_in(&mut list[first..], |(_, rect)| rect.within(&window).map(|inside| *rect = inside).is_some());
         list.truncate(first + kept);
     }
+    ctx.out.extend(ring);
 }
 
 /// Keep the items `keep` says to, in order at the front of the slice,
@@ -375,17 +408,53 @@ fn retain_in<T: Copy>(items: &mut [T], mut keep: impl FnMut(&mut T) -> bool) -> 
     kept
 }
 
+/// What changes how elements look: the pointer, and the focus ring.
+type Looks = (Option<(f32, f32)>, Option<(Id, Color)>);
+
 /// Lay out `root` in a `size` window and append its draw instances to
 /// `out`. `pointer` is the pointer position, used for hover styling.
 pub fn render(root: &El, size: (f32, f32), pointer: Option<(f32, f32)>, glyphs: &mut Glyphs, out: &mut Vec<Instance>) -> Frame {
-    let mut tree: TaffyTree<()> = TaffyTree::new();
     let mut top = root.clone();
     top.style.size = Size { width: length(size.0), height: length(size.1) };
-    let node = build(&mut tree, &top, glyphs);
-    tree.compute_layout(node, Size { width: AvailableSpace::Definite(size.0), height: AvailableSpace::Definite(size.1) }).expect("layout");
-    let mut ctx = PaintCtx { tree: &tree, glyphs, out, frame: Frame::default(), pointer, clip: None };
-    paint(&mut ctx, &top, node, 0.0, 0.0, None);
-    ctx.frame
+    let ring = top.ring;
+    let mut frame = Frame::default();
+    // Paint a tree whose root is `el`, with its corner at `at`, and
+    // return the pop-ups found in it.
+    fn stage<'e>(el: &'e El, room: Option<(f32, f32)>, place: impl FnOnce(f32, f32) -> (f32, f32, bool), cx: Looks, glyphs: &mut Glyphs, out: &mut Vec<Instance>, frame: &mut Frame) -> Vec<(&'e El, Rect)> {
+        let mut tree: TaffyTree<()> = TaffyTree::new();
+        let node = build(&mut tree, el, glyphs);
+        let available = match room {
+            Some((w, h)) => Size { width: AvailableSpace::Definite(w), height: AvailableSpace::Definite(h) },
+            None => Size::MAX_CONTENT,
+        };
+        tree.compute_layout(node, available).expect("layout");
+        let whole = tree.layout(node).expect("layout").size;
+        let (x, y, shadow) = place(whole.width, whole.height);
+        if shadow {
+            // A soft shadow lifts it off what is underneath.
+            for layer in 1..=5 {
+                let grow = layer as f32 * 2.0;
+                out.push(Instance { pos: [x - grow, y - grow + 4.0], size: [whole.width + 2.0 * grow, whole.height + 2.0 * grow], uv_pos: [el.radius + grow, 0.0], uv_size: [0.0; 2], color: [0.0, 0.0, 0.0, 0.07], kind: KIND_ROUNDED, clip: NO_CLIP });
+            }
+        }
+        let mut ctx = PaintCtx { tree: &tree, glyphs, out, frame, pointer: cx.0, clip: None, ring: cx.1, popups: Vec::new() };
+        paint(&mut ctx, el, node, x, y, None);
+        ctx.popups
+    }
+    let mut waiting: std::collections::VecDeque<(&El, Rect)> = stage(&top, Some(size), |_, _| (0.0, 0.0, false), (pointer, ring), glyphs, out, &mut frame).into();
+    while let Some((popup, anchor)) = waiting.pop_front() {
+        // Under what it belongs to with their right edges in line, or
+        // over it when there is no room below; always inside the window.
+        let place = |w: f32, h: f32| {
+            let (gap, margin) = (4.0, 4.0);
+            let x = (anchor.x + anchor.w - w).min(size.0 - w - margin).max(margin);
+            let (below, above) = (anchor.y + anchor.h + gap, anchor.y - gap - h);
+            let y = if below + h <= size.1 - margin || above < margin { below.min(size.1 - h - margin).max(margin) } else { above };
+            (x.round(), y.round(), true)
+        };
+        waiting.extend(stage(popup, None, place, (pointer, ring), glyphs, out, &mut frame));
+    }
+    frame
 }
 
 #[cfg(test)]
@@ -439,6 +508,47 @@ mod tests {
         assert_eq!((f.rect(13), f.rect(14)), (Some(Rect { x: 0.0, y: 90.0, w: 300.0, h: 40.0 }), None));
         assert_eq!(f.hit(10.0, 20.0), Some(1), "the header is clicked, not the row scrolled under it");
         assert!(hot.iter().all(|q| q.color != rgb(0xff0000)), "nor does that row light up");
+    }
+
+    #[test]
+    fn a_popup_floats_over_everything_beside_what_it_belongs_to() {
+        let menu = || col().w(120.0).h(90.0).radius(6.0).bg(rgb(0x222222)).id(50).child(row().h(30.0).id(51));
+        // A button in a scrolled list, with rows under it and a footer.
+        let page = |offset: f32, y: f32| {
+            let button = row().h(30.0).child(spacer()).child(row().w(80.0).h(30.0).id(5).popup(menu()));
+            col().child(El::default().h(y)).child(col().h(100.0).scroll(offset).child(button).children((0..5).map(|n| row().h(40.0).id(10 + n)))).child(row().grow().id(2))
+        };
+        let mut g = glyphs();
+        let mut out = Vec::new();
+        let f = render(&page(0.0, 20.0), (300.0, 400.0), None, &mut g, &mut out);
+        // Under the button, right edges in line, at its own size, and not cut by the list.
+        assert_eq!(f.rect(50), Some(Rect { x: 176.0, y: 54.0, w: 120.0, h: 90.0 }));
+        assert_eq!(f.hit(250.0, 60.0), Some(51), "it is clicked before the rows under it");
+        assert_eq!(f.hit(250.0, 130.0), Some(50), "and before the footer it hangs over");
+        assert!(out.iter().rev().take(2).all(|q| q.clip == NO_CLIP));
+        assert_eq!(f.hit(20.0, 60.0), Some(10), "beside it the page works as before");
+
+        // No room below: it opens over the button.
+        let f = render(&page(0.0, 290.0), (300.0, 400.0), None, &mut g, &mut Vec::new());
+        assert_eq!(f.rect(50).map(|r| r.y), Some(290.0 - 4.0 - 90.0));
+        // The button scrolled out of view takes its pop-up with it.
+        let f = render(&page(40.0, 20.0), (300.0, 400.0), None, &mut g, &mut Vec::new());
+        assert_eq!((f.rect(5), f.rect(50)), (None, None));
+    }
+
+    #[test]
+    fn the_focus_ring_is_drawn_on_the_named_element() {
+        let ui = |ring: bool| {
+            let root = row().child(row().w(50.0).h(20.0).id(1)).child(row().w(50.0).h(20.0).radius(4.0).id(2));
+            if ring { root.ring(2, rgb(0x00ff00)) } else { root }
+        };
+        let mut g = glyphs();
+        let (mut plain, mut ringed) = (Vec::new(), Vec::new());
+        render(&ui(false), (200.0, 20.0), None, &mut g, &mut plain);
+        render(&ui(true), (200.0, 20.0), None, &mut g, &mut ringed);
+        assert_eq!(ringed.len(), plain.len() + 1);
+        let q = ringed.last().unwrap();
+        assert_eq!((q.pos, q.size, q.color, q.kind), ([50.0, 0.0], [50.0, 20.0], rgb(0x00ff00), KIND_ROUNDED_STROKE));
     }
 
     #[test]

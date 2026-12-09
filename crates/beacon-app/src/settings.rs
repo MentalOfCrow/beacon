@@ -510,6 +510,8 @@ enum Ctl {
     ClearSearch,
     /// The open list, between its choices.
     ListArea,
+    /// The open colour picker, between its colours.
+    PickerArea,
     /// The scroll bar of the page.
     Scroll,
 }
@@ -544,6 +546,8 @@ struct Row {
     /// the one before it (an open list or picker).
     words: String,
     heading: bool,
+    /// Which of the frame's controls are in this row: a range of `hits`.
+    ids: (usize, usize),
 }
 
 pub struct Settings {
@@ -560,11 +564,21 @@ pub struct Settings {
     hits: Vec<Ctl>,
     /// The text field being edited.
     focus: Option<(Field, TextInput)>,
+    /// The control the keyboard is on, moved by Tab.
+    kb: Option<Ctl>,
+    /// Set when Tab moved it, to bring it into view.
+    kb_reveal: bool,
+    /// The controls Tab steps through, in order, as last laid out.
+    order: Vec<Ctl>,
+    /// Where in `hits` the row being built starts.
+    mark: usize,
     /// The control the pressed mouse button is working.
     drag: Option<Ctl>,
     /// The colour whose picker is open, and the picker's position.
     color_open: Option<usize>,
     hsv: [f32; 3],
+    /// A text colour's row stays open with its picker put away.
+    picker_shut: bool,
     /// The drop-down list that is open, its first row and its marked row.
     open: Option<Drop>,
     list_first: usize,
@@ -594,10 +608,15 @@ impl Settings {
             scroll: 0.0,
             extent: (0.0, 0.0),
             hits: Vec::new(),
+            kb: None,
+            kb_reveal: false,
+            order: Vec::new(),
+            mark: 0,
             focus: None,
             drag: None,
             color_open: None,
             hsv: [0.0; 3],
+            picker_shut: false,
             open: None,
             list_first: 0,
             list_marked: 0,
@@ -654,6 +673,11 @@ impl Settings {
     fn id(&mut self, ctl: Ctl) -> Id {
         self.hits.push(ctl);
         ID_BASE + (self.hits.len() - 1) as Id
+    }
+
+    /// The controls made since the last row, for the row being made.
+    fn ids(&mut self) -> (usize, usize) {
+        (std::mem::replace(&mut self.mark, self.hits.len()), self.hits.len())
     }
 
     fn ctl(&self, id: Id) -> Option<Ctl> {
@@ -756,8 +780,28 @@ impl Settings {
 
     /// The left mouse button went down at `pointer`.
     pub fn press(&mut self, frame: &Frame, pointer: (f32, f32), cx: &Cx<'_>) -> Vec<Edit> {
+        self.kb = None; // the mouse takes over from the keyboard
         let ctl = frame.hit(pointer.0, pointer.1).and_then(|id| self.ctl(id));
+        self.act(ctl, Some((frame, pointer)), cx)
+    }
+
+    /// Work a control: with the mouse at a point of the frame, or from
+    /// the keyboard.
+    fn act(&mut self, ctl: Option<Ctl>, at: Option<(&Frame, (f32, f32))>, cx: &Cx<'_>) -> Vec<Edit> {
         let mut edits = Vec::new();
+        // The colour picker closes on a click anywhere else.
+        if let Some(open) = self.color_open
+            && !matches!(ctl, Some(Ctl::Hue(_) | Ctl::Shade(..) | Ctl::PickerArea | Ctl::Swatch(_)))
+            && ctl != Some(Ctl::Field(Field::Color(open)))
+            && ctl != Some(Ctl::Reset(Slot::Color(open)))
+            && (open < TEXT_COLORS || ctl != Some(Ctl::Scroll))
+        {
+            // A text colour keeps its row open; only the picker goes.
+            self.picker_shut = open >= TEXT_COLORS;
+            if open < TEXT_COLORS {
+                self.color_open = None;
+            }
+        }
         // Clicking away from a text field finishes it, and closes a list.
         let keeps_field = |f: Field| ctl == Some(Ctl::Field(f)) || (f == Field::Filter && matches!(ctl, Some(Ctl::DropPick(_) | Ctl::ListArea | Ctl::Scroll)));
         if self.focus.as_ref().is_some_and(|(f, _)| !keeps_field(*f)) {
@@ -774,7 +818,7 @@ impl Settings {
             Ctl::Scrim | Ctl::Close => self.closed = true,
             Ctl::Panel => {}
             Ctl::Page(page) => {
-                *self = Settings { page, hits: std::mem::take(&mut self.hits), ..Settings::new() };
+                *self = Settings { page, hits: std::mem::take(&mut self.hits), order: std::mem::take(&mut self.order), kb: at.is_none().then_some(ctl), ..Settings::new() };
             }
             Ctl::Theme(n) => {
                 // A theme is a fresh start: single colours set before go.
@@ -786,8 +830,10 @@ impl Settings {
             }
             Ctl::Toggle(toggle) => edits.push(set(&toggle.path(), !toggle.get(cx.config))),
             Ctl::Slider(slider) => {
-                self.drag = Some(ctl);
-                edits.extend(self.slide(slider, frame, pointer, cx.s));
+                if let Some((frame, pointer)) = at {
+                    self.drag = Some(ctl);
+                    edits.extend(self.slide(slider, frame, pointer, cx.s));
+                }
             }
             Ctl::Step(slider, direction) => {
                 let step = if slider == Slider::FontSize { 1.0 } else { slider.range().2 };
@@ -801,7 +847,8 @@ impl Settings {
                 self.scroll = 0.0;
             }
             Ctl::Swatch(i) => {
-                self.color_open = if self.color_open == Some(i) { None } else { Some(i) };
+                self.color_open = if self.color_open == Some(i) && !self.picker_shut { None } else { Some(i) };
+                self.picker_shut = false;
                 self.hsv = rgb_to_hsv(color_now(i, cx.theme));
                 self.reveal = true;
             }
@@ -830,10 +877,12 @@ impl Settings {
             }
             Ctl::KeysReset => edits.push(unset(&["keys"])),
             Ctl::ShowFile => self.show_file = true,
-            Ctl::ListArea => {}
+            Ctl::ListArea | Ctl::PickerArea => {}
             Ctl::Scroll => {
-                self.drag = Some(ctl);
-                self.scroll_bar(frame, pointer);
+                if let Some((frame, pointer)) = at {
+                    self.drag = Some(ctl);
+                    self.scroll_bar(frame, pointer);
+                }
             }
         }
         edits
@@ -915,8 +964,56 @@ impl Settings {
             return Vec::new(); // a modifier on its own, or a key that cannot be bound
         }
         let typed = text.filter(|t| !t.is_empty() && t.chars().all(|c| !c.is_control()));
+        let plain = !mods.control_key() && !mods.alt_key();
+        if code == Some(KeyCode::Tab) && plain {
+            // Tab leaves a field, saving it, and steps to the next control.
+            let from = self.kb.or(match (&self.focus, self.open) {
+                (Some((Field::Filter, _)), Some(drop)) => Some(Ctl::DropOpen(drop)),
+                (Some((field, _)), _) => Some(Ctl::Field(*field)),
+                _ => None,
+            });
+            let edits = self.commit();
+            self.open = None;
+            self.picker_shut = self.color_open.is_some_and(|i| i >= TEXT_COLORS);
+            if !self.picker_shut {
+                self.color_open = None;
+            }
+            let count = self.order.len();
+            if count > 0 {
+                let next = match (from.and_then(|ctl| self.order.iter().position(|o| *o == ctl)), mods.shift_key()) {
+                    (None, false) => 0,
+                    (None, true) => count - 1,
+                    (Some(i), false) => (i + 1) % count,
+                    (Some(i), true) => (i + count - 1) % count,
+                };
+                (self.kb, self.kb_reveal) = (Some(self.order[next]), true);
+            }
+            return edits;
+        }
         if self.focus.is_none() {
+            // The page moves with the paging keys.
+            let (total, room) = self.extent;
+            match (code, edit) {
+                (Some(KeyCode::PageDown), _) => self.scroll += room * 0.9,
+                (Some(KeyCode::PageUp), _) => self.scroll = (self.scroll - room * 0.9).max(0.0),
+                (_, Some(EditKey::Home)) => self.scroll = 0.0,
+                (_, Some(EditKey::End)) => self.scroll = total,
+                _ => {}
+            }
+            // The control the keyboard is on: Enter or Space works it,
+            // the arrows move a slider.
+            if let Some(kb) = self.kb {
+                let step = |slider: Slider| slider.range().2 * if slider.range().2 < 0.02 { 5.0 } else { 1.0 };
+                match (kb, edit) {
+                    (_, Some(EditKey::Enter)) => return self.act(Some(kb), None, cx),
+                    _ if code == Some(KeyCode::Space) && plain => return self.act(Some(kb), None, cx),
+                    (Ctl::Slider(slider), Some(EditKey::Left)) => return vec![slider.edit(slider.get(cx.config) - step(slider))],
+                    (Ctl::Slider(slider), Some(EditKey::Right)) => return vec![slider.edit(slider.get(cx.config) + step(slider))],
+                    _ => {}
+                }
+            }
             match (edit, typed) {
+                (Some(EditKey::Escape), _) if self.color_open.is_some() => (self.color_open, self.picker_shut) = (None, false),
                 (Some(EditKey::Escape), _) if !self.query.is_empty() => self.query.clear(),
                 (Some(EditKey::Escape), _) => self.closed = true,
                 // Typing anywhere starts a search.
@@ -1055,7 +1152,7 @@ impl Settings {
         let now = drop.value(cx);
         let label = drop.options(cx).into_iter().find(|(_, value)| *value == now).map_or(now, |(label, _)| label);
         let open = self.open == Some(drop);
-        ui::row()
+        let closed = ui::row()
             .id(self.id(Ctl::DropOpen(drop)))
             .w(280.0 * s)
             .h(30.0 * s)
@@ -1067,11 +1164,13 @@ impl Settings {
             .border(1.0, if open { t.accent } else { t.panel_border })
             .child(ui::text(label, 12.5 * s, t.text).truncate())
             .child(ui::spacer())
-            .child(ui::text(if open { "\u{E70E}" } else { "\u{E70D}" }, 9.0 * s, t.text_dim).font(Font::Icons))
+            .child(ui::text(if open { "\u{E70E}" } else { "\u{E70D}" }, 9.0 * s, t.text_dim).font(Font::Icons));
+        if open { closed.popup(self.list(drop, cx)) } else { closed }
     }
 
-    /// The open list of a drop-down: a filter field over the choices.
-    fn list(&mut self, drop: Drop, cx: &Cx<'_>) -> Row {
+    /// The open list of a drop-down, which floats under it: a filter
+    /// field over the choices.
+    fn list(&mut self, drop: Drop, cx: &Cx<'_>) -> El {
         let (s, t) = (cx.s, cx.theme);
         let (choices, now) = (self.choices(cx), drop.value(cx));
         let width = 280.0 * s;
@@ -1099,8 +1198,7 @@ impl Settings {
         }
         let rows = choices.len().clamp(1, LIST_ROWS) as f32;
         let h = (30.0 + 4.0 + rows * 27.0 + if choices.len() > LIST_ROWS { 21.0 } else { 0.0 } + 16.0 + 8.0) * s;
-        let panel = ui::col().id(self.id(Ctl::ListArea)).h(h - 8.0 * s).pad(8.0 * s, 8.0 * s).radius(8.0 * s).bg(t.panel).border(1.0, t.accent).child(list);
-        Row { h, el: ui::row().h(h).child(ui::spacer()).child(ui::col().h(h).child(panel)).child(El::default().w(14.0 * s)), words: String::new(), heading: false }
+        ui::col().id(self.id(Ctl::ListArea)).h(h - 8.0 * s).pad(8.0 * s, 8.0 * s).radius(8.0 * s).bg(t.panel).border(1.0, t.accent).child(list)
     }
 
     /// A row of a page: what the setting is on the left, its control on
@@ -1113,18 +1211,18 @@ impl Settings {
         if let Some(slot) = slot.filter(|slot| slot.changed(cx.config)) {
             card = card.child(self.icon_button(Ctl::Reset(slot), "\u{E7A7}", cx));
         }
-        Row { h, el: ui::col().h(h).child(card.child(control)), words: format!("{title} {about}"), heading: false }
+        Row { h, el: ui::col().h(h).child(card.child(control)), words: format!("{title} {about}"), heading: false, ids: self.ids() }
     }
 
     fn heading(title: &str, cx: &Cx<'_>) -> Row {
         let h = 32.0 * cx.s;
-        Row { h, el: ui::row().h(h).pad(2.0 * cx.s, 0.0).child(ui::text(title.to_uppercase(), 10.5 * cx.s, cx.theme.text_dim).bold()), words: String::new(), heading: true }
+        Row { h, el: ui::row().h(h).pad(2.0 * cx.s, 0.0).child(ui::text(title.to_uppercase(), 10.5 * cx.s, cx.theme.text_dim).bold()), words: String::new(), heading: true, ids: (0, 0) }
     }
 
     /// A line of plain explanation under a setting.
     fn note(text: &str, cx: &Cx<'_>) -> Row {
         let h = 26.0 * cx.s;
-        Row { h, el: ui::row().h(h).pad(4.0 * cx.s, 0.0).gap(8.0 * cx.s).child(ui::text("\u{E946}", 11.0 * cx.s, cx.theme.text_dim).font(Font::Icons)).child(ui::text(text, 11.5 * cx.s, cx.theme.text_dim).truncate()), words: String::new(), heading: false }
+        Row { h, el: ui::row().h(h).pad(4.0 * cx.s, 0.0).gap(8.0 * cx.s).child(ui::text("\u{E946}", 11.0 * cx.s, cx.theme.text_dim).font(Font::Icons)).child(ui::text(text, 11.5 * cx.s, cx.theme.text_dim).truncate()), words: String::new(), heading: false, ids: (0, 0) }
     }
 
     /// The built-in themes, four to a row, each drawn in its own colours.
@@ -1154,7 +1252,7 @@ impl Settings {
             }
             let h = 106.0 * s;
             let names: Vec<&str> = group.iter().map(|p| p.name).collect();
-            rows.push(Row { h, el: ui::col().h(h).child(cards), words: format!("theme themes colour scheme {}", names.join(" ")), heading: false });
+            rows.push(Row { h, el: ui::col().h(h).child(cards), words: format!("theme themes colour scheme {}", names.join(" ")), heading: false, ids: self.ids() });
         }
         if customised {
             rows.push(Self::note("Some colours were changed on the Colours page. Choosing a theme puts them back.", cx));
@@ -1166,6 +1264,11 @@ impl Settings {
         let mut rows = vec![Self::heading("Theme", cx)];
         self.themes(&mut rows, cx);
 
+        rows.push(Self::heading("Window", cx));
+        let control = self.slider(Slider::Opacity, false, cx);
+        rows.push(self.item("Opacity", "How solid the window and terminal background are", control, Some(Slot::Slider(Slider::Opacity)), cx));
+        let control = self.slider(Slider::TabOpacity, false, cx);
+        rows.push(self.item("Active tab opacity", "How solid the highlight of the active tab is", control, Some(Slot::Slider(Slider::TabOpacity)), cx));
         let mut backdrops = ui::row().pad(2.0 * s, 0.0).h(30.0 * s).gap(2.0 * s).radius(7.0 * s).bg(t.sunken).border(1.0, t.panel_border);
         for (backdrop, label) in [(Backdrop::None, "None"), (Backdrop::Mica, "Mica"), (Backdrop::Acrylic, "Acrylic"), (Backdrop::Tabbed, "Tabbed")] {
             let on = c.window.backdrop == backdrop;
@@ -1173,11 +1276,6 @@ impl Settings {
             option = if on { option.bg(t.selected).border(1.0, t.accent) } else { option.hover_bg(t.hover) };
             backdrops = backdrops.child(option);
         }
-        rows.push(Self::heading("Window", cx));
-        let control = self.slider(Slider::Opacity, false, cx);
-        rows.push(self.item("Opacity", "How solid the window and terminal background are", control, Some(Slot::Slider(Slider::Opacity)), cx));
-        let control = self.slider(Slider::TabOpacity, false, cx);
-        rows.push(self.item("Active tab opacity", "How solid the highlight of the active tab is", control, Some(Slot::Slider(Slider::TabOpacity)), cx));
         rows.push(self.item("Backdrop", "What Windows draws behind the window, seen when opacity is under 100%", backdrops, Some(Slot::Backdrop), cx));
         let control = self.slider(Slider::Padding, false, cx);
         rows.push(self.item("Padding", "Space between a pane's edge and its text", control, Some(Slot::Slider(Slider::Padding)), cx));
@@ -1190,8 +1288,7 @@ impl Settings {
         let control = self.dropdown(Drop::Shader, cx);
         rows.push(self.item("Shader", "A GLSL file from the shaders folder, or a path you type", control, Some(Slot::Drop(Drop::Shader)), cx));
         if self.open == Some(Drop::Shader) {
-            self.popup_row = Some(rows.len());
-            rows.push(self.list(Drop::Shader, cx));
+            self.popup_row = Some(rows.len() - 1);
         }
         rows
     }
@@ -1201,7 +1298,10 @@ impl Settings {
         let (s, t) = (cx.s, cx.theme);
         let hex = self.field(Field::Color(i), 92.0 * s, "#rrggbb", None, cx);
         let open = self.color_open == Some(i);
-        let swatch = El::default().id(self.id(Ctl::Swatch(i))).w(44.0 * s).h(26.0 * s).radius(6.0 * s).bg(ui::rgb(color_now(i, t))).border(if open { 2.0 } else { 1.0 }, if open { t.accent } else { t.panel_border });
+        let mut swatch = El::default().id(self.id(Ctl::Swatch(i))).w(44.0 * s).h(26.0 * s).radius(6.0 * s).bg(ui::rgb(color_now(i, t))).border(if open { 2.0 } else { 1.0 }, if open { t.accent } else { t.panel_border });
+        if open && !self.picker_shut {
+            swatch = swatch.popup(self.picker(color_now(i, t), cx));
+        }
         ui::row().gap(8.0 * s).child(hex).child(swatch)
     }
 
@@ -1212,8 +1312,7 @@ impl Settings {
             let control = self.color_control(i, cx);
             rows.push(self.item(name, about, control, Some(Slot::Color(i)), cx));
             if self.color_open == Some(i) {
-                self.popup_row = Some(rows.len());
-                rows.push(self.picker(color_now(i, t), cx));
+                self.popup_row = Some(rows.len() - 1);
             }
         }
         // The sixteen colours programs print text in: eight to a row,
@@ -1239,21 +1338,21 @@ impl Settings {
             }
             let h = 98.0 * s;
             let card = ui::col().h(h - 6.0 * s).pad(14.0 * s, 9.0 * s).gap(7.0 * s).radius(8.0 * s).bg(t.raised).border(1.0, t.panel_border).child(ui::text(title, 12.0 * s, t.text)).child(tiles);
-            rows.push(Row { h, el: ui::col().h(h).child(card), words, heading: false });
+            rows.push(Row { h, el: ui::col().h(h).child(card), words, heading: false, ids: self.ids() });
             if let Some(i) = self.color_open.filter(|i| (first..first + 8).contains(i)) {
                 let control = self.color_control(i, cx);
                 let mut detail = self.item(&color_name(i), "What programs get when they ask for this colour", control, Some(Slot::Color(i)), cx);
                 detail.words.clear(); // goes with the row of tiles above it
                 rows.push(detail);
-                self.popup_row = Some(rows.len());
-                rows.push(self.picker(color_now(i, t), cx));
+                self.popup_row = Some(rows.len() - 1);
             }
         }
         rows
     }
 
-    /// The colour picker: a strip of hues over a grid of shades.
-    fn picker(&mut self, now: u32, cx: &Cx<'_>) -> Row {
+    /// The colour picker, which floats under its swatch: a strip of
+    /// hues over a grid of shades.
+    fn picker(&mut self, now: u32, cx: &Cx<'_>) -> El {
         let (s, t) = (cx.s, cx.theme);
         let cell = (15.0 * s).round();
         let [h, sat, val] = self.hsv;
@@ -1280,19 +1379,16 @@ impl Settings {
             }
             shades = shades.child(line);
         }
-        let height = cell * (SHADE_ROWS as f32 + 1.0) + 34.0 * s;
         let grid = ui::col().gap(6.0 * s).child(hues).child(shades);
-        let panel = ui::col().pad(10.0 * s, 9.0 * s).radius(8.0 * s).bg(t.panel).border(1.0, t.accent).child(grid);
-        Row { h: height, el: ui::row().h(height).child(ui::spacer()).child(ui::col().h(height).child(panel)).child(El::default().w(14.0 * s)), words: String::new(), heading: false }
+        ui::col().id(self.id(Ctl::PickerArea)).pad(10.0 * s, 9.0 * s).radius(8.0 * s).bg(t.panel).border(1.0, t.accent).child(grid)
     }
 
-    /// A drop-down setting, and under it its list when open.
+    /// A drop-down setting.
     fn choice(&mut self, drop: Drop, title: &str, about: &str, rows: &mut Vec<Row>, cx: &Cx<'_>) {
         let control = self.dropdown(drop, cx);
         rows.push(self.item(title, about, control, Some(Slot::Drop(drop)), cx));
         if self.open == Some(drop) {
-            self.popup_row = Some(rows.len());
-            rows.push(self.list(drop, cx));
+            self.popup_row = Some(rows.len() - 1);
         }
     }
 
@@ -1318,7 +1414,7 @@ impl Settings {
             .child(ui::row().h(line).gap(px * 0.6).child(ui::text("~/app", px, colour(4)).font(Font::Mono)).child(ui::text("$", px, colour(2)).font(Font::Mono)).child(ui::text("cargo build --release", px, ui::rgb(t.term_fg)).font(Font::Mono).truncate()))
             .child(ui::row().h(line).child(ui::text("0O 1lI| {}[]() -> => != <= \u{11f}\u{15f}\u{131} \u{65e5}\u{672c}\u{8a9e}", px, colour(3)).font(Font::Mono).truncate()));
         let height = line * 2.0 + 34.0 * s;
-        rows.push(Row { h: height, el: ui::col().h(height).child(sample), words: "font sample preview".into(), heading: false });
+        rows.push(Row { h: height, el: ui::col().h(height).child(sample), words: "font sample preview".into(), heading: false, ids: self.ids() });
         rows.push(Self::heading("Interface", cx));
         self.choice(Drop::InterfaceFont, "Font", "Used for tabs, menus and this dialog", &mut rows, cx);
         rows
@@ -1348,7 +1444,7 @@ impl Settings {
         let (s, t) = (cx.s, cx.theme);
         let reset = self.button(Ctl::KeysReset, "Restore the built-in shortcuts", cx);
         let top = 44.0 * s;
-        let mut rows = vec![Row { h: top, el: ui::row().h(top).pad(2.0 * s, 0.0).child(ui::text("Click + and press the keys to add a shortcut. \u{00d7} removes one.", 12.0 * s, t.text_dim).truncate()).child(ui::spacer()).child(reset), words: String::new(), heading: true }];
+        let mut rows = vec![Row { h: top, el: ui::row().h(top).pad(2.0 * s, 0.0).child(ui::text("Click + and press the keys to add a shortcut. \u{00d7} removes one.", 12.0 * s, t.text_dim).truncate()).child(ui::spacer()).child(reset), words: String::new(), heading: true, ids: self.ids() }];
         for (n, (name, action)) in keys::actions().enumerate() {
             let label = action_label(name);
             let h = 44.0 * s;
@@ -1365,7 +1461,7 @@ impl Settings {
             } else {
                 self.icon_button(Ctl::KeyAdd(n), "\u{E710}", cx)
             });
-            rows.push(Row { h, el: ui::col().h(h).child(line), words, heading: false });
+            rows.push(Row { h, el: ui::col().h(h).child(line), words, heading: false, ids: self.ids() });
         }
         rows
     }
@@ -1440,6 +1536,7 @@ impl Settings {
 
         // Right: the rows of the page, or of the search.
         self.popup_row = None;
+        self.mark = self.hits.len();
         let (rows, title, about) = if searching {
             let (rows, count) = self.search_rows(cx);
             let about = match count {
@@ -1458,14 +1555,36 @@ impl Settings {
         let room = (height - 64.0 * s - 40.0 * s - 2.0).max(1.0);
         let total = rows.iter().map(|r| r.h).sum::<f32>() + 2.0 * edge;
         let furthest = (total - room).max(0.0);
-        // A picker or list that was just opened is brought into view,
-        // with the setting it belongs to above it where both fit.
+        // The setting whose picker or list was just opened is brought
+        // into view; what opened floats beside it.
         if std::mem::take(&mut self.reveal)
             && let Some(popup) = self.popup_row.filter(|n| *n < rows.len())
         {
-            let top = |n: usize| edge + rows[..n].iter().map(|r| r.h).sum::<f32>();
-            let (setting, bottom) = (top(popup.saturating_sub(1)), top(popup) + rows[popup].h + edge);
-            self.scroll = self.scroll.max(bottom - room).min(setting - edge);
+            let top = edge + rows[..popup].iter().map(|r| r.h).sum::<f32>();
+            self.scroll = self.scroll.max(top + rows[popup].h + edge - room).min(top - edge);
+        }
+        // What Tab steps through: the search box and the pages, the
+        // controls of the rows, then the buttons at the bottom and top.
+        let mut order = vec![Ctl::Field(Field::Search)];
+        order.extend(PAGES.iter().map(|(page, ..)| Ctl::Page(*page)));
+        if searching {
+            order.push(Ctl::ClearSearch);
+        }
+        for ctl in rows.iter().flat_map(|r| &self.hits[r.ids.0..r.ids.1]) {
+            let stop = matches!(ctl, Ctl::Theme(_) | Ctl::Toggle(_) | Ctl::Slider(_) | Ctl::Backdrop(_) | Ctl::Field(Field::AgentRepo | Field::Color(_)) | Ctl::Swatch(_) | Ctl::Reset(_) | Ctl::DropOpen(_) | Ctl::KeyAdd(_) | Ctl::KeyRemove(_) | Ctl::KeysReset);
+            if stop && !order.contains(ctl) {
+                order.push(*ctl);
+            }
+        }
+        order.extend([Ctl::ShowFile, Ctl::Close]);
+        self.order = order;
+        // The control Tab moved to is brought into view.
+        if std::mem::take(&mut self.kb_reveal)
+            && let Some(kb) = self.kb
+            && let Some(n) = rows.iter().position(|r| self.hits[r.ids.0..r.ids.1].contains(&kb))
+        {
+            let top = edge + rows[..n].iter().map(|r| r.h).sum::<f32>();
+            self.scroll = self.scroll.max(top + rows[n].h + edge - room).min(top - edge);
         }
         self.scroll = self.scroll.clamp(0.0, furthest).round();
         self.extent = (total, room);
@@ -1496,7 +1615,11 @@ impl Settings {
         let left = ui::col().bg(t.sunken).child(brand).child(side.grow()).child(version);
         let right = ui::col().grow().child(header).child(line().h(1.0)).child(body).child(line().h(1.0)).child(footer);
         let panel = ui::row().id(panel_id).w(width).h(height).radius(12.0 * s).bg(t.panel).border(1.0, t.panel_border).child(left.fill_h()).child(line().w(1.0).fill_h()).child(right.fill_h());
-        ui::col().id(scrim).align_center().bg(t.scrim).child(El::default().h(44.0 * s)).child(panel)
+        let root = ui::col().id(scrim).align_center().bg(t.scrim).child(El::default().h(44.0 * s)).child(panel);
+        match self.kb.and_then(|kb| self.id_of(kb)) {
+            Some(id) => root.ring(id, t.accent),
+            None => root,
+        }
     }
 }
 
@@ -1746,8 +1869,8 @@ mod tests {
         rig.st.wheel(-1.0, &cx!(rig));
         assert_eq!(rig.st.scroll, page, "five fonts fit the list, so nothing moves");
         rig.st.hover(&rig.frame, (over.0 - 500.0, over.1));
-        rig.st.wheel(1.0, &cx!(rig));
-        assert!(rig.st.scroll < page);
+        rig.st.wheel(-1.0, &cx!(rig));
+        assert!(rig.st.scroll > page, "beside the list the wheel is the page's");
         rig.click(Ctl::DropOpen(Drop::InterfaceFont));
         // The interface list opens below the fold and is scrolled into view.
         rig.click(Ctl::DropOpen(Drop::InterfaceFont));
@@ -1890,6 +2013,91 @@ mod tests {
         assert!(rig.st.show_file, "the application is asked to show the config file");
         rig.click(Ctl::Close);
         assert!(rig.st.closed);
+    }
+
+    #[test]
+    fn the_keyboard_reaches_and_works_every_control() {
+        let mut rig = Rig::new();
+        let tab = |rig: &mut Rig, mods| rig.key(Some(KeyCode::Tab), mods, None, None);
+        let tab_to = |rig: &mut Rig, ctl: Ctl| {
+            for _ in 0..200 {
+                if rig.st.kb == Some(ctl) {
+                    return;
+                }
+                rig.key(Some(KeyCode::Tab), NO_MODS, None, None);
+            }
+            panic!("Tab never reached {ctl:?}");
+        };
+        tab(&mut rig, NO_MODS);
+        assert_eq!(rig.st.kb, Some(Ctl::Field(Field::Search)), "Tab starts at the search box");
+        tab(&mut rig, ModifiersState::SHIFT);
+        assert_eq!(rig.st.kb, Some(Ctl::Close), "and Shift+Tab goes the other way round");
+
+        // A control below the fold is scrolled to; Space works it.
+        assert!(!rig.shown(Ctl::Toggle(Toggle::Shader)));
+        tab_to(&mut rig, Ctl::Toggle(Toggle::Shader));
+        assert!(rig.shown(Ctl::Toggle(Toggle::Shader)));
+        assert_eq!(rig.key(Some(KeyCode::Space), NO_MODS, None, Some(" ")), vec![set(&["window", "shader"], true)]);
+        assert!(rig.st.query.is_empty(), "the space is not taken for a search");
+        // The arrows move a slider; Enter picks a theme.
+        tab_to(&mut rig, Ctl::Slider(Slider::Opacity));
+        assert_eq!(rig.press_key(EditKey::Left), vec![set(&["window", "opacity"], 0.95)]);
+        tab_to(&mut rig, Ctl::Theme(2));
+        assert_eq!(rig.press_key(EditKey::Enter), vec![set(&["theme", "name"], crate::theme::PRESETS[2].id)]);
+
+        // Enter on a page goes there and the keyboard stays on it;
+        // Enter on a drop-down opens its list, where typing filters.
+        tab_to(&mut rig, Ctl::Page(Page::Terminal));
+        rig.press_key(EditKey::Enter);
+        assert_eq!(rig.st.kb, Some(Ctl::Page(Page::Terminal)));
+        tab_to(&mut rig, Ctl::DropOpen(Drop::Shell));
+        rig.press_key(EditKey::Enter);
+        rig.type_text("power");
+        assert_eq!(rig.press_key(EditKey::Enter), vec![set(&["shell"], "pwsh.exe")]);
+        // Tab out of a field saves it.
+        rig.click(Ctl::Page(Page::Agents));
+        rig.click(Ctl::Field(Field::AgentRepo));
+        rig.type_text("D:\\repo");
+        assert_eq!(tab(&mut rig, NO_MODS), vec![set(&["agent", "repo"], "D:\\repo")]);
+        // The mouse takes the ring away again.
+        assert!(rig.st.kb.is_some());
+        rig.click(Ctl::Panel);
+        assert!(rig.st.kb.is_none());
+
+        // The paging keys move the page.
+        rig.click(Ctl::Page(Page::Keys));
+        rig.key(Some(KeyCode::PageDown), NO_MODS, None, None);
+        assert!(rig.st.scroll > 300.0);
+        rig.press_key(EditKey::End);
+        assert_eq!(rig.st.scroll, rig.st.extent.0 - rig.st.extent.1);
+        rig.press_key(EditKey::Home);
+        assert_eq!(rig.st.scroll, 0.0);
+    }
+
+    #[test]
+    fn lists_and_pickers_float_and_close_on_a_click_elsewhere() {
+        let mut rig = Rig::new();
+        rig.click(Ctl::Page(Page::Colors));
+        let page = rig.st.extent.0;
+        rig.click(Ctl::Swatch(9));
+        assert!(rig.shown(Ctl::Hue(0)) && rig.shown(Ctl::Shade(0, SHADE_ROWS - 1)), "the whole picker is in the window");
+        assert_eq!(rig.st.extent.0, page, "and the page is no taller for it");
+        rig.click(Ctl::Panel);
+        assert!(!rig.shown(Ctl::Hue(0)), "a click elsewhere puts it away");
+        rig.click(Ctl::Swatch(9));
+        rig.press_key(EditKey::Escape);
+        assert!(!rig.shown(Ctl::Hue(0)) && !rig.st.closed, "so does Escape, before it closes the dialog");
+
+        rig.click(Ctl::Page(Page::Terminal));
+        let page = rig.st.extent.0;
+        rig.click(Ctl::DropOpen(Drop::Shell));
+        assert!(rig.shown(Ctl::DropPick(0)));
+        assert_eq!(rig.st.extent.0, page);
+        // The list lies over the setting below it, and is what gets the click there.
+        let over = rig.point(Ctl::DropPick(1), 0.5);
+        assert_eq!(rig.st.press(&rig.frame, over, &cx!(rig)), vec![set(&["shell"], "cmd.exe")]);
+        rig.layout();
+        assert!(!rig.shown(Ctl::DropPick(0)));
     }
 
     #[test]
