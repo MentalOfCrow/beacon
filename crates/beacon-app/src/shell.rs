@@ -138,8 +138,10 @@ pub enum Action {
     NewNamedSession,
     /// Show the session at this place in the list.
     AttachSession(usize),
-    /// End every shell of the session at this place in the list.
+    /// Ask whether to end the session at this place in the list.
     EndSession(usize),
+    /// End every shell of the session at this place in the list.
+    ConfirmEndSession(usize),
     /// Ask for a new name for the session this window shows.
     RenameSession,
     /// Give the session the name typed in the prompt.
@@ -470,6 +472,8 @@ enum Mode {
     Sessions,
     /// A new name for this window's session.
     Rename,
+    /// Whether to end the session at this place in the list.
+    End(usize),
 }
 
 struct Entry {
@@ -929,6 +933,24 @@ impl Shell {
         if let Some(name) = self.sessions.get(index).map(|s| s.name.clone()) {
             self.switch_session(&name);
         }
+    }
+
+    /// Ask before ending the session at `index` of the list last asked for.
+    pub fn prompt_end(&mut self, index: usize) {
+        if index < self.sessions.len() {
+            self.palette = Some(Palette { mode: Mode::End(index), ..Palette::default() });
+        }
+    }
+
+    /// The two answers to whether session `index` should end; keeping it comes first.
+    fn end_entries(&self, index: usize) -> Vec<Entry> {
+        let Some(session) = self.sessions.get(index) else { return Vec::new() };
+        let shells = if session.panes == 1 { "its shell".to_string() } else { format!("its {} shells", session.panes) };
+        let closes = if session.name == self.session_name { ", and close this window" } else { "" };
+        vec![
+            Entry { dot: None, label: format!("Keep session {} running", session.name), hint: String::new(), action: Action::TogglePalette },
+            Entry { dot: Some(session.status), label: format!("End session {} and {shells}{closes}", session.name), hint: String::new(), action: Action::ConfirmEndSession(index) },
+        ]
     }
 
     /// End the session at `index` of the list last asked for. When it is
@@ -1785,6 +1807,7 @@ impl Shell {
             Mode::Agent => return one(format!("Start agent \u{201c}{name}\u{201d} in its own worktree"), Action::StartAgent),
             Mode::Rename => return one(format!("Rename session {} to \u{201c}{name}\u{201d}", self.session_name), Action::ApplyRename),
             Mode::Sessions => return self.session_entries(query),
+            Mode::End(index) => return self.end_entries(index),
             Mode::Commands => {}
         }
         let fixed = [
@@ -2047,6 +2070,7 @@ impl Shell {
                     Mode::Agent => "Name the new agent, such as fix-login",
                     Mode::Sessions => "Go to a session, or type a name for a new one",
                     Mode::Rename => "The session's new name",
+                    Mode::End(_) => "End the session? What its shells are running is lost",
                     Mode::Commands => "Type a command",
                 },
                 14.0 * s,
@@ -2084,7 +2108,7 @@ impl Shell {
                 match p.mode {
                     Mode::Agent => "The agent gets a branch and a worktree of that name",
                     Mode::Rename => "Shells and tabs stay as they are",
-                    Mode::Sessions | Mode::Commands => "Nothing matches",
+                    Mode::Sessions | Mode::Commands | Mode::End(_) => "Nothing matches",
                 },
                 13.0 * s,
                 t.text_dim,
@@ -2345,6 +2369,12 @@ mod tests {
         assert_eq!(listed[1], ("2  \u{2014}  1 shell".to_string(), "this window".to_string()));
         assert_eq!(listed.iter().map(|l| l.0.as_str()).skip(2).collect::<Vec<_>>(), ["New session", "Rename session 2\u{2026}", "End session 1 (1 shell)", "End session 2 and close this window"]);
         assert_eq!(labels(&second, "work").iter().map(|l| l.0.as_str()).collect::<Vec<_>>(), ["New session \u{201c}work\u{201d}"], "a name no session has starts one");
+        // Ending asks first, and keeping is the answer under the hand.
+        second.prompt_end(0);
+        assert_eq!(labels(&second, "").iter().map(|l| l.0.as_str()).collect::<Vec<_>>(), ["Keep session 1 running", "End session 1 and its shell"]);
+        assert_eq!(second.entries("")[0].action, super::Action::TogglePalette);
+        second.prompt_end(1);
+        assert_eq!(labels(&second, "")[1].0, "End session 2 and its shell, and close this window");
         second.palette = None;
 
         // A new session in the second window: the one it showed keeps its shell.

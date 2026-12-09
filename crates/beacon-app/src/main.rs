@@ -633,7 +633,8 @@ impl App {
                 }
             }
             Action::AttachSession(n) => g.shell.attach_listed(n),
-            Action::EndSession(n) => g.shell.end_listed(n),
+            Action::EndSession(n) => g.shell.prompt_end(n),
+            Action::ConfirmEndSession(n) => g.shell.end_listed(n),
             Action::RenameSession => g.shell.prompt_rename(),
             Action::ApplyRename => {
                 if let Some(name) = typed {
