@@ -13,6 +13,7 @@ Version 0.4.0, December 2026.
 - libghostty-vt 1.0 for the terminal itself; ConPTY for the shells on
   Windows, a pseudo-terminal from `openpty` on Linux.
 - Tabs and split panes, resized by dragging, with inactive panes dimmed.
+  A new tab or split opens in the directory of the focused pane.
 - Scrollback search with a find bar, and links opened with Ctrl+click
   (OSC 8 links and plain web and mail addresses).
 - Bash, zsh, fish, PowerShell and cmd report their directory, so Beacon
@@ -57,7 +58,6 @@ Version 0.4.0, December 2026.
   session switching, the find bar, links, shader animation, loading a
   profile in a live window, shell integration with a real PowerShell
   profile, and with zsh and fish inside Beacon.
-- New tabs and splits open in the directory of the focused pane.
 - Find options: match case, whole words.
 - The find bar lets go of the keyboard while it stays open.
 - The effects that draw behind the text, checked on light themes.

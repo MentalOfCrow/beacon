@@ -755,8 +755,10 @@ impl Shell {
         ui::col().pad(16.0 * s, 16.0 * s).child(ui::spacer()).child(ui::row().child(ui::spacer()).child(ui::col().gap(8.0 * s).children(cards)))
     }
 
+    /// Start a shell where the focused pane is, if that is known.
     fn spawn_pane(&mut self, cmd: Option<&str>) -> Option<(PaneId, PaneState)> {
-        self.spawn_pane_in(cmd, None, "")
+        let dir = self.pane_dir();
+        self.spawn_pane_in(cmd, dir.as_deref(), "")
     }
 
     /// Start a shell in the directory `cwd`, under the name `label`.
@@ -1807,11 +1809,12 @@ impl Shell {
     }
 
     /// The directory of the focused pane: where its shell says it is, if
-    /// it says, else where it was started. None when neither is known.
+    /// it says, else where it was started. None when neither is known,
+    /// or when the directory is no longer there.
     fn pane_dir(&self) -> Option<std::path::PathBuf> {
         let s = self.tabs.get(self.active)?.session()?;
         let said = s.term.pwd().and_then(|pwd| beacon_vt::directory_of(&pwd)).map(std::path::PathBuf::from).filter(|p| p.is_dir());
-        said.or_else(|| (!s.cwd.is_empty()).then(|| std::path::PathBuf::from(&s.cwd)))
+        said.or_else(|| (!s.cwd.is_empty()).then(|| std::path::PathBuf::from(&s.cwd)).filter(|p| p.is_dir()))
     }
 
     /// The agents' panes in tab order: tab, pane, name and status.
@@ -2397,6 +2400,34 @@ mod tests {
     #[cfg(unix)]
     fn bash_reports_its_directory() {
         follows("bash", "cd");
+    }
+
+    /// A split and a new tab start where the pane in front of them is.
+    #[test]
+    #[cfg(unix)]
+    fn new_panes_start_in_the_directory_of_the_focused_one() {
+        use std::time::{Duration, Instant};
+        let config = crate::config::Config { shell: "bash".into(), ..Default::default() };
+        let mut shell = super::Shell::new(&config, 1.0, std::sync::Arc::new(|| {}));
+        shell.new_tab(None);
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        // Where the shell itself says it is, not where it was started.
+        let wait = |shell: &mut super::Shell| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let said = |shell: &mut super::Shell| shell.active_session().and_then(|s| s.term.pwd()).and_then(|pwd| beacon_vt::directory_of(&pwd));
+            while said(shell).and_then(|dir| std::path::Path::new(&dir).canonicalize().ok()).as_ref() != Some(&temp) {
+                assert!(Instant::now() < deadline, "the shell says it is in {:?}, not in {}", said(shell), temp.display());
+                shell.pump();
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        shell.active_session().unwrap().text(&format!("cd \"{}\"\r", temp.display()));
+        wait(&mut shell);
+        shell.split(crate::panes::Dir::Right);
+        wait(&mut shell);
+        shell.new_tab(None);
+        assert_eq!(shell.tabs.len(), 2);
+        wait(&mut shell);
     }
 
     /// Zsh and fish are tried where they are installed.
