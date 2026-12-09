@@ -36,7 +36,7 @@ pub struct Config {
     pub dir: Option<PathBuf>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct FontConfig {
     pub family: Option<String>,
@@ -133,24 +133,31 @@ impl Config {
         self.font.size = self.font.size.clamp(6.0, 96.0);
     }
 
-    /// Read `explicit`, or the default file. A missing default file is
-    /// normal; any other problem is reported and the defaults are used.
-    pub fn load(explicit: Option<&Path>) -> Config {
-        let Some(path) = explicit.map(Path::to_path_buf).or_else(Self::default_path) else { return Config::default() };
+    /// The file settings come from: the one named, or the default one.
+    pub fn path(explicit: Option<&Path>) -> Option<PathBuf> {
+        explicit.map(Path::to_path_buf).or_else(Self::default_path)
+    }
+
+    /// Read the settings file. A missing default file means defaults; any
+    /// other problem is an error, so that a reload can keep what it has.
+    pub fn read(explicit: Option<&Path>) -> Result<Config, String> {
+        let Some(path) = Self::path(explicit) else { return Ok(Config::default()) };
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && explicit.is_none() => return Config::default(),
-            Err(e) => {
-                eprintln!("beacon: cannot read {}: {e}; using defaults", path.display());
-                return Config::default();
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && explicit.is_none() => return Ok(Config::default()),
+            Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
         };
-        let mut config = Self::parse(&text).unwrap_or_else(|e| {
-            eprintln!("beacon: {}: {e}\nbeacon: using defaults", path.display());
-            Config::default()
-        });
+        let mut config = Self::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
         config.dir = path.parent().map(Path::to_path_buf);
-        config
+        Ok(config)
+    }
+
+    /// Read the settings file, falling back to defaults on any problem.
+    pub fn load(explicit: Option<&Path>) -> Config {
+        Self::read(explicit).unwrap_or_else(|e| {
+            eprintln!("beacon: {e}\nbeacon: using defaults");
+            Config::default()
+        })
     }
 
     /// The custom shader file, with `~` expanded and relative paths taken

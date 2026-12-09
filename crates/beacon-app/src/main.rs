@@ -30,6 +30,11 @@ use beacon_vt::{KeyAction, KeyInput, mods};
 use panes::{Dir, Move};
 use shell::{Action, EditKey, Shell};
 use config::Config;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::SystemTime;
 use keys::Keymap;
 use theme::Backdrop;
 use std::{
@@ -55,12 +60,15 @@ async fn device(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>) 
 }
 
 /// Compile the configured shader file, if any. Problems are reported and
-/// the built-in effect stays in place.
+/// the effect in use stays in place.
 fn load_shader(config: &Config, device: &wgpu::Device, renderer: &mut Renderer) {
-    let Some(path) = config.shader_path() else { return };
+    let Some(path) = config.shader_path() else {
+        let _ = renderer.set_custom_shader(device, None);
+        return;
+    };
     let result = std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|source| renderer.set_custom_shader(device, Some(&source)));
     if let Err(e) = result {
-        eprintln!("beacon: shader {}: {e}\nbeacon: using the built-in effect", path.display());
+        eprintln!("beacon: shader {}: {e}\nbeacon: the effect is unchanged", path.display());
     }
 }
 
@@ -224,6 +232,10 @@ struct Gfx {
 }
 
 struct App {
+    args: Vec<String>,
+    /// Files the watcher thread checks, and its signal that one changed.
+    watched: Arc<Mutex<Vec<PathBuf>>>,
+    reload: Arc<AtomicBool>,
     proxy: EventLoopProxy<()>,
     config: Config,
     keymap: Keymap,
@@ -323,6 +335,39 @@ fn resize_cursor(dir: ResizeDirection) -> CursorIcon {
 }
 
 impl App {
+    /// Read the settings again and apply what can change while running.
+    /// A file with mistakes leaves everything as it is.
+    fn reload_config(&mut self) {
+        let mut config = match Config::read(flag(&self.args, "--config").as_deref().map(Path::new)) {
+            Ok(config) => config,
+            Err(e) => {
+                eprintln!("beacon: {e}\nbeacon: keeping the current settings");
+                return;
+            }
+        };
+        apply_flags(&mut config, &self.args);
+        let (keymap, problems) = Keymap::new(&config.keys);
+        for problem in problems {
+            eprintln!("beacon: {problem}");
+        }
+        self.keymap = keymap;
+        let (old, new) = (&self.config.window, &config.window);
+        if old.translucent() != new.translucent() || std::mem::discriminant(&old.backdrop) != std::mem::discriminant(&new.backdrop) {
+            eprintln!("beacon: changing window.backdrop, or between an opaque and a translucent window, takes effect after a restart");
+        }
+        if let Some(g) = &mut self.gfx {
+            load_shader(&config, &g.device, &mut g.renderer);
+            g.shell.apply_config(&config, config.font != self.config.font);
+            if g.config.alpha_mode != wgpu::CompositeAlphaMode::PreMultiplied {
+                g.shell.opacity = 1.0; // this window was created opaque
+            }
+            g.shell.hints = self.keymap.hints();
+            g.window.request_redraw();
+        }
+        *self.watched.lock().unwrap() = watched_files(&config, &self.args);
+        self.config = config;
+    }
+
     fn perform(&mut self, el: &ActiveEventLoop, action: Action) {
         let Some(g) = &mut self.gfx else { return };
         if action != Action::TogglePalette {
@@ -450,6 +495,9 @@ impl ApplicationHandler<()> for App {
     }
 
     fn user_event(&mut self, el: &ActiveEventLoop, _: ()) {
+        if self.reload.swap(false, Ordering::Relaxed) {
+            self.reload_config();
+        }
         let Some(g) = &mut self.gfx else { return };
         if g.shell.pump() {
             g.window.request_redraw();
@@ -613,19 +661,13 @@ impl ApplicationHandler<()> for App {
     }
 }
 
-fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let get = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
-    let pair = |s: String, sep: char| s.split_once(sep).map(|(a, b)| (a.parse().unwrap(), b.parse().unwrap()));
-    if args.iter().any(|a| a == "--config-path") {
-        match Config::default_path() {
-            Some(p) => println!("{}", p.display()),
-            None => eprintln!("beacon: no configuration directory on this system"),
-        }
-        return;
-    }
-    // The file first, then command-line flags on top of it.
-    let mut config = Config::load(get("--config").as_deref().map(std::path::Path::new));
+fn flag(args: &[String], name: &str) -> Option<String> {
+    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
+}
+
+/// Settings given on the command line win over the file, also on reload.
+fn apply_flags(config: &mut Config, args: &[String]) {
+    let get = |name: &str| flag(args, name);
     if let Some(cmd) = get("--cmd") {
         config.shell = cmd;
     }
@@ -642,6 +684,40 @@ fn main() {
         config.window.shader = s == "on";
     }
     config.normalize();
+}
+
+/// The files whose changes should reload the settings.
+fn watched_files(config: &Config, args: &[String]) -> Vec<PathBuf> {
+    Config::path(flag(args, "--config").as_deref().map(Path::new)).into_iter().chain(config.shader_path()).collect()
+}
+
+/// Whether any of `paths` changed since the last call. A path seen for
+/// the first time only sets the baseline.
+fn files_changed(seen: &mut HashMap<PathBuf, Option<SystemTime>>, paths: &[PathBuf]) -> bool {
+    let mut changed = false;
+    for path in paths {
+        let stamp = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+        if let Some(old) = seen.insert(path.clone(), stamp) {
+            changed |= old != stamp;
+        }
+    }
+    changed
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let get = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
+    let pair = |s: String, sep: char| s.split_once(sep).map(|(a, b)| (a.parse().unwrap(), b.parse().unwrap()));
+    if args.iter().any(|a| a == "--config-path") {
+        match Config::default_path() {
+            Some(p) => println!("{}", p.display()),
+            None => eprintln!("beacon: no configuration directory on this system"),
+        }
+        return;
+    }
+    // The file first, then command-line flags on top of it.
+    let mut config = Config::load(flag(&args, "--config").as_deref().map(Path::new));
+    apply_flags(&mut config, &args);
     let (keymap, problems) = Keymap::new(&config.keys);
     for problem in problems {
         eprintln!("beacon: {problem}");
@@ -674,6 +750,45 @@ fn main() {
     }
 
     let event_loop = EventLoop::<()>::with_user_event().build().unwrap();
-    let mut app = App { proxy: event_loop.create_proxy(), config, keymap, backend, position: get("--pos").and_then(|s| s.split_once(',').map(|(x, y)| (x.parse().unwrap(), y.parse().unwrap()))), gfx: None, modifiers: ModifiersState::empty(), last_title_click: None, started: Instant::now() };
+    // Watch the settings and shader files; edits apply while running.
+    let watched = Arc::new(Mutex::new(watched_files(&config, &args)));
+    let reload = Arc::new(AtomicBool::new(false));
+    {
+        let (watched, reload, proxy) = (watched.clone(), reload.clone(), event_loop.create_proxy());
+        std::thread::spawn(move || {
+            let mut seen = HashMap::new();
+            loop {
+                let paths = watched.lock().unwrap().clone();
+                if files_changed(&mut seen, &paths) {
+                    reload.store(true, Ordering::Relaxed);
+                    if proxy.send_event(()).is_err() {
+                        break; // the window is gone
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(400));
+            }
+        });
+    }
+    let mut app = App { args: args.clone(), watched, reload, proxy: event_loop.create_proxy(), config, keymap, backend, position: get("--pos").and_then(|s| s.split_once(',').map(|(x, y)| (x.parse().unwrap(), y.parse().unwrap()))), gfx: None, modifiers: ModifiersState::empty(), last_title_click: None, started: Instant::now() };
     event_loop.run_app(&mut app).unwrap();
+}
+
+#[cfg(test)]
+mod reload_tests {
+    use super::*;
+
+    #[test]
+    fn a_file_counts_as_changed_only_after_it_was_first_seen() {
+        let path = std::env::temp_dir().join(format!("beacon-watch-{}.toml", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let paths = vec![path.clone()];
+        let mut seen = HashMap::new();
+        assert!(!files_changed(&mut seen, &paths), "first look sets the baseline");
+        assert!(!files_changed(&mut seen, &paths), "still missing");
+        std::fs::write(&path, "a").unwrap();
+        assert!(files_changed(&mut seen, &paths), "created");
+        assert!(!files_changed(&mut seen, &paths), "untouched");
+        std::fs::remove_file(&path).unwrap();
+        assert!(files_changed(&mut seen, &paths), "deleted");
+    }
 }

@@ -306,6 +306,29 @@ impl Shell {
         }
     }
 
+    /// Take up changed settings. `fonts` says whether the fonts changed,
+    /// which means measuring and drawing every glyph again.
+    pub fn apply_config(&mut self, config: &Config, fonts: bool) {
+        self.theme = config.theme();
+        if fonts {
+            self.painter = Painter::new(config.font.size * self.scale, config.fonts());
+        }
+        let sel = self.theme.selection;
+        self.painter.selection = beacon_vt::Rgb { r: (sel >> 16) as u8, g: (sel >> 8) as u8, b: sel as u8 };
+        self.shader_on = config.window.shader;
+        self.opacity = config.window.opacity;
+        self.tab_opacity = config.window.tab_opacity;
+        self.padding = config.window.padding;
+        self.default_cmd = config.shell.clone();
+        // Running terminals take the new default colours too.
+        let colors = format!("\x1b]10;#{:06x}\x07\x1b]11;#{:06x}\x07", self.theme.term_fg, self.theme.term_bg);
+        for tab in &mut self.tabs {
+            for (_, _, pane) in tab.tree.leaves_mut() {
+                pane.session.term.write(colors.as_bytes());
+            }
+        }
+    }
+
     fn spawn_pane(&mut self, cmd: Option<&str>) -> Option<(PaneId, PaneState)> {
         let grid = self.tabs.get(self.active).and_then(|t| t.session()).map_or((80, 24), |s| s.grid);
         match Session::spawn(cmd.unwrap_or(&self.default_cmd), grid, &self.theme, self.wake.clone()) {
