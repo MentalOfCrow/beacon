@@ -134,8 +134,17 @@ impl Client {
                     let (stream, started) = open(&pipe, launch.as_ref()).await?;
                     let (mut r, mut w) = tokio::io::split(stream);
                     write_frame(&mut w, ClientMsg::Hello { version: VERSION, attach }.encode()).await?;
-                    let (ty, payload) = read_frame(&mut r).await?;
-                    match ServerMsg::decode(ty, &payload)? {
+                    // The daemon tells every client when a pane's status
+                    // changes or a pane ends, one it has yet to greet too.
+                    // The greeting lists the panes as they are after that.
+                    let greeting = loop {
+                        let (ty, payload) = read_frame(&mut r).await?;
+                        match ServerMsg::decode(ty, &payload)? {
+                            ServerMsg::Status { .. } | ServerMsg::Exited { .. } => continue,
+                            other => break other,
+                        }
+                    };
+                    match greeting {
                         ServerMsg::Hello { version, session, layout, panes } if version == VERSION => Ok((r, w, panes, layout, session, started)),
                         ServerMsg::Hello { version, .. } => Err(io::Error::other(format!("the running session daemon speaks version {version}, this program version {VERSION}; close all Beacon windows and shells to restart it"))),
                         _ => Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected answer from the session daemon")),

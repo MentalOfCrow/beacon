@@ -2488,8 +2488,11 @@ mod tests {
             shell.scroll_prompts(-1);
             !live(shell)
         });
-        shell.scroll_prompts(1);
-        assert!(live(&mut shell));
+        // The prompt after the command may be yet to come.
+        wait(&mut shell, "marked the prompt after the command", &|shell| {
+            shell.scroll_prompts(1);
+            live(shell)
+        });
     }
 
     /// Zsh and fish are tried where they are installed.
