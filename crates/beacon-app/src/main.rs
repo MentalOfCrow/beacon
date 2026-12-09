@@ -14,17 +14,13 @@
 //!   --backend vulkan|dx12        override the graphics backend
 //!   --pos X,Y                    initial window position (interactive only)
 //!
-//! Shortcuts (temporary, until keybindings are configurable):
-//!   Ctrl+Shift+P command palette, Ctrl+Shift+T new tab,
-//!   Ctrl+Shift+E split right, Ctrl+Shift+O split down, Alt+arrows move between
-//!   panes, Ctrl+Shift+W close the pane (and the tab with its last pane), Ctrl+Tab / Ctrl+Shift+Tab switch,
-//!   F12 toggle the post-process shader, Ctrl+Shift+C copy the selection,
-//!   Ctrl+Shift+V or Shift+Insert paste, right-click copy (or paste if nothing is selected),
-//!   Shift+PageUp / Shift+PageDown scroll. Hold Shift to keep the mouse from
-//!   a program that tracks it.
+//! Shortcuts are listed in config.example.toml and can be changed in the
+//! `[keys]` section of the config file. Hold Shift to keep the mouse from a
+//! program that tracks it.
 
 mod config;
 mod keymap;
+mod keys;
 mod panes;
 mod shell;
 mod theme;
@@ -34,6 +30,7 @@ use beacon_vt::{KeyAction, KeyInput, mods};
 use panes::{Dir, Move};
 use shell::{Action, EditKey, Shell};
 use config::Config;
+use keys::Keymap;
 use theme::Backdrop;
 use std::{
     sync::{Arc, mpsc},
@@ -43,7 +40,7 @@ use winit::{
     application::ApplicationHandler,
     event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent},
     event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy},
-    keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey},
+    keyboard::{Key, ModifiersState, NamedKey, PhysicalKey},
     platform::modifier_supplement::KeyEventExtModifierSupplement,
     window::{CursorIcon, ResizeDirection, Window, WindowId},
 };
@@ -86,6 +83,7 @@ fn snapshot(a: SnapshotArgs) {
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let mut renderer = Renderer::new(&device, format);
     let mut shell = Shell::new(&a.config, 1.0, Arc::new(|| {}));
+    shell.hints = Keymap::new(&a.config.keys).0.hints();
     shell.new_tab(None);
     for _ in 1..a.tabs {
         shell.new_tab(None);
@@ -217,6 +215,7 @@ struct Gfx {
 struct App {
     proxy: EventLoopProxy<()>,
     config: Config,
+    keymap: Keymap,
     backend: Option<wgpu::Backends>,
     /// Initial window position in physical pixels, if given.
     position: Option<(i32, i32)>,
@@ -330,6 +329,19 @@ impl App {
             Action::FocusPane(towards) => g.shell.focus_move(towards),
             Action::SelectTab(i) => g.shell.select(i),
             Action::CloseTab(i) => g.shell.close_tab(i),
+            Action::CloseCurrentTab => g.shell.close_tab(g.shell.active),
+            Action::Copy => {
+                if let Some(text) = g.shell.selection_text() {
+                    copy_text(&text);
+                }
+            }
+            Action::Paste => {
+                if let Some(text) = clipboard_text() {
+                    g.shell.paste(&text);
+                }
+            }
+            Action::ScrollPageUp => g.shell.scroll_pages(-1),
+            Action::ScrollPageDown => g.shell.scroll_pages(1),
             Action::DragWindow => {
                 let now = Instant::now();
                 if self.last_title_click.is_some_and(|t| now - t < Duration::from_millis(400)) {
@@ -420,6 +432,7 @@ impl ApplicationHandler<()> for App {
             }),
         );
         shell.opacity = opacity;
+        shell.hints = self.keymap.hints();
         shell.new_tab(None);
         self.gfx = Some(Gfx { window, surface, config, device, queue, renderer, shell });
     }
@@ -516,8 +529,11 @@ impl ApplicationHandler<()> for App {
                 g.window.request_redraw();
             }
             WindowEvent::KeyboardInput { event, .. } => {
-                let (ctrl, shift) = (self.modifiers.control_key(), self.modifiers.shift_key());
-                if event.state == ElementState::Pressed && ctrl && shift && event.physical_key == PhysicalKey::Code(KeyCode::KeyP) {
+                let bound = match event.physical_key {
+                    PhysicalKey::Code(code) if event.state == ElementState::Pressed => self.keymap.get(code, self.modifiers),
+                    _ => None,
+                };
+                if bound == Some(Action::TogglePalette) {
                     self.perform(el, Action::TogglePalette);
                     return;
                 }
@@ -551,57 +567,9 @@ impl ApplicationHandler<()> for App {
                     }
                     return;
                 }
-                if event.state == ElementState::Pressed {
-                    let shortcut = match event.physical_key {
-                        PhysicalKey::Code(KeyCode::KeyT) if ctrl && shift => Some(Action::NewTab),
-                        PhysicalKey::Code(KeyCode::KeyW) if ctrl && shift => Some(Action::ClosePane),
-                        PhysicalKey::Code(KeyCode::KeyE) if ctrl && shift => Some(Action::SplitRight),
-                        PhysicalKey::Code(KeyCode::KeyO) if ctrl && shift => Some(Action::SplitDown),
-                        PhysicalKey::Code(code @ (KeyCode::ArrowLeft | KeyCode::ArrowRight | KeyCode::ArrowUp | KeyCode::ArrowDown)) if self.modifiers.alt_key() && !ctrl && !shift => Some(Action::FocusPane(match code {
-                            KeyCode::ArrowLeft => Move::Left,
-                            KeyCode::ArrowRight => Move::Right,
-                            KeyCode::ArrowUp => Move::Up,
-                            _ => Move::Down,
-                        })),
-                        PhysicalKey::Code(KeyCode::KeyC) if ctrl && shift => {
-                            if let Some(text) = g.shell.selection_text() {
-                                copy_text(&text);
-                            }
-                            return;
-                        }
-                        PhysicalKey::Code(KeyCode::KeyV) if ctrl && shift => {
-                            if let Some(text) = clipboard_text() {
-                                g.shell.paste(&text);
-                            }
-                            return;
-                        }
-                        PhysicalKey::Code(KeyCode::Insert) if shift && !ctrl => {
-                            if let Some(text) = clipboard_text() {
-                                g.shell.paste(&text);
-                            }
-                            return;
-                        }
-                        PhysicalKey::Code(code @ (KeyCode::PageUp | KeyCode::PageDown)) if shift && !ctrl => {
-                            g.shell.scroll_pages(if code == KeyCode::PageUp { -1 } else { 1 });
-                            g.window.request_redraw();
-                            return;
-                        }
-                        PhysicalKey::Code(KeyCode::Tab) if ctrl => {
-                            g.shell.next_tab(if shift { -1 } else { 1 });
-                            g.window.request_redraw();
-                            return;
-                        }
-                        PhysicalKey::Code(KeyCode::F12) => {
-                            g.shell.shader_on = !g.shell.shader_on;
-                            g.window.request_redraw();
-                            return;
-                        }
-                        _ => None,
-                    };
-                    if let Some(action) = shortcut {
-                        self.perform(el, action);
-                        return;
-                    }
+                if let Some(action) = bound {
+                    self.perform(el, action);
+                    return;
                 }
                 if let Some(input) = key_input(&event, self.modifiers)
                     && let Some(session) = g.shell.active_session()
@@ -662,6 +630,10 @@ fn main() {
         config.window.shader = s == "on";
     }
     config.normalize();
+    let (keymap, problems) = Keymap::new(&config.keys);
+    for problem in problems {
+        eprintln!("beacon: {problem}");
+    }
     let backend = get("--backend").map(|s| match s.as_str() {
         "vulkan" => wgpu::Backends::VULKAN,
         "dx12" => wgpu::Backends::DX12,
@@ -690,6 +662,6 @@ fn main() {
     }
 
     let event_loop = EventLoop::<()>::with_user_event().build().unwrap();
-    let mut app = App { proxy: event_loop.create_proxy(), config, backend, position: get("--pos").and_then(|s| s.split_once(',').map(|(x, y)| (x.parse().unwrap(), y.parse().unwrap()))), gfx: None, modifiers: ModifiersState::empty(), last_title_click: None, started: Instant::now() };
+    let mut app = App { proxy: event_loop.create_proxy(), config, keymap, backend, position: get("--pos").and_then(|s| s.split_once(',').map(|(x, y)| (x.parse().unwrap(), y.parse().unwrap()))), gfx: None, modifiers: ModifiersState::empty(), last_title_click: None, started: Instant::now() };
     event_loop.run_app(&mut app).unwrap();
 }

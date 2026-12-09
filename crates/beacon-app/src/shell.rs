@@ -34,11 +34,17 @@ const ID_TAB_CLOSE: Id = 2_000_000;
 const ID_PALETTE_ITEM: Id = 3_000_000;
 
 /// Something the user asked for, by click, shortcut or palette.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Action {
     NewTab,
     SelectTab(usize),
     CloseTab(usize),
+    /// Close the tab that is showing.
+    CloseCurrentTab,
+    Copy,
+    Paste,
+    ScrollPageUp,
+    ScrollPageDown,
     SplitRight,
     SplitDown,
     /// Close the focused pane, and its tab if it was the last one.
@@ -206,7 +212,8 @@ pub struct Palette {
 
 struct Entry {
     label: String,
-    hint: &'static str,
+    /// The shortcut bound to the action, if any.
+    hint: String,
     action: Action,
 }
 
@@ -222,6 +229,8 @@ pub struct Shell {
     pub painter: Painter,
     pub theme: Theme,
     pub palette: Option<Palette>,
+    /// Shortcut text shown beside palette commands, by action.
+    pub hints: std::collections::HashMap<Action, String>,
     chrome: Vec<Instance>,
     overlay: Vec<Instance>,
     frame: Frame,
@@ -268,6 +277,7 @@ impl Shell {
             painter,
             theme,
             palette: None,
+            hints: Default::default(),
             chrome: Vec::new(),
             overlay: Vec::new(),
             frame: Frame::default(),
@@ -637,20 +647,22 @@ impl Shell {
     /// The commands matching `query`, in display order.
     fn entries(&self, query: &str) -> Vec<Entry> {
         let fixed = [
-            ("New tab", "Ctrl+Shift+T", Action::NewTab),
-            ("Close tab", "", Action::CloseTab(self.active)),
-            ("Split pane right", "Ctrl+Shift+E", Action::SplitRight),
-            ("Split pane down", "Ctrl+Shift+O", Action::SplitDown),
-            ("Close pane", "Ctrl+Shift+W", Action::ClosePane),
-            ("Next tab", "Ctrl+Tab", Action::NextTab),
-            ("Previous tab", "Ctrl+Shift+Tab", Action::PrevTab),
-            (if self.shader_on { "Turn shader effect off" } else { "Turn shader effect on" }, "F12", Action::ToggleShader),
-            (if self.maximized { "Restore window" } else { "Maximize window" }, "", Action::ToggleMaximize),
-            ("Minimize window", "", Action::Minimize),
-            ("Quit Beacon", "", Action::CloseWindow),
+            ("New tab", Action::NewTab),
+            ("Close tab", Action::CloseCurrentTab),
+            ("Split pane right", Action::SplitRight),
+            ("Split pane down", Action::SplitDown),
+            ("Close pane", Action::ClosePane),
+            ("Copy selection", Action::Copy),
+            ("Paste", Action::Paste),
+            ("Next tab", Action::NextTab),
+            ("Previous tab", Action::PrevTab),
+            (if self.shader_on { "Turn shader effect off" } else { "Turn shader effect on" }, Action::ToggleShader),
+            (if self.maximized { "Restore window" } else { "Maximize window" }, Action::ToggleMaximize),
+            ("Minimize window", Action::Minimize),
+            ("Quit Beacon", Action::CloseWindow),
         ];
-        let mut all: Vec<Entry> = fixed.into_iter().map(|(label, hint, action)| Entry { label: label.into(), hint, action }).collect();
-        all.extend(self.tabs.iter().enumerate().map(|(i, tab)| Entry { label: format!("Go to tab {}: {}", i + 1, tab.title()), hint: "", action: Action::SelectTab(i) }));
+        let mut all: Vec<Entry> = fixed.into_iter().map(|(label, action)| Entry { label: label.into(), hint: self.hints.get(&action).cloned().unwrap_or_default(), action }).collect();
+        all.extend(self.tabs.iter().enumerate().map(|(i, tab)| Entry { label: format!("Go to tab {}: {}", i + 1, tab.title()), hint: String::new(), action: Action::SelectTab(i) }));
         all.retain(|e| matches(query, &e.label));
         all
     }
@@ -817,7 +829,7 @@ impl Shell {
         let rows = entries.iter().enumerate().skip(first).take(shown).map(|(i, e)| {
             let mut row = ui::row().id(ID_PALETTE_ITEM + i as Id).h(34.0 * s).pad(12.0 * s, 0.0).gap(12.0 * s).radius(6.0 * s).hover_bg(t.hover).child(ui::text(e.label.as_str(), 13.0 * s, t.text).truncate()).child(ui::spacer());
             if !e.hint.is_empty() {
-                row = row.child(ui::text(e.hint, 11.5 * s, t.text_dim));
+                row = row.child(ui::text(e.hint.as_str(), 11.5 * s, t.text_dim));
             }
             if i == p.selected {
                 row = row.bg(t.selected);

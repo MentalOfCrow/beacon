@@ -39,3 +39,26 @@ padding = 10.0
 # panel = "#111829"
 # danger = "#e5484d"
 # selection = "#2c447a"     # background of selected text
+
+[keys]
+# Change a shortcut by mapping a key combination to an action, or to "none"
+# to free it for the program running in the terminal. Modifiers: ctrl, shift,
+# alt, super. Keys: a-z, 0-9, f1-f12, left, right, up, down, pageup, pagedown,
+# home, end, insert, delete, tab, enter, space, escape, backspace, minus,
+# equal, comma, period, slash, backslash, semicolon, quote, backquote,
+# bracketleft, bracketright.
+#
+# Actions and their defaults:
+#   command-palette   ctrl+shift+p      copy              ctrl+shift+c
+#   new-tab           ctrl+shift+t      paste             ctrl+shift+v, shift+insert
+#   next-tab          ctrl+tab          scroll-page-up    shift+pageup
+#   previous-tab      ctrl+shift+tab    scroll-page-down  shift+pagedown
+#   split-right       ctrl+shift+e      toggle-shader     f12
+#   split-down        ctrl+shift+o      focus-left        alt+left
+#   close-pane        ctrl+shift+w      focus-right       alt+right
+#   close-tab         (none)            focus-up          alt+up
+#   toggle-maximize   (none)            focus-down        alt+down
+#   minimize          (none)            quit              (none)
+#
+# "alt+left" = "none"
+# "ctrl+alt+left" = "focus-left"
