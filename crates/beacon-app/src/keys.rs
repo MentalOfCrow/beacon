@@ -125,6 +125,7 @@ const ACTIONS: &[(&str, Action)] = &[
     ("new-agent", Action::NewAgent),
     ("toggle-sidebar", Action::ToggleSidebar),
     ("sessions", Action::Sessions),
+    ("find", Action::Find),
     ("new-session", Action::NewSession),
     ("rename-session", Action::RenameSession),
 ];
@@ -156,6 +157,7 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("ctrl+shift+a", "new-agent"),
     ("ctrl+shift+b", "toggle-sidebar"),
     ("ctrl+shift+s", "sessions"),
+    ("ctrl+shift+f", "find"),
 ];
 
 /// A shortcut in effect.

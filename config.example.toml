@@ -117,9 +117,16 @@ command = "cmd.exe /k claude"
 #   toggle-maximize   (none)            focus-down        alt+down
 #   minimize          (none)            quit              (none)
 #   settings          ctrl+comma        new-agent         ctrl+shift+a
-#   toggle-sidebar    ctrl+shift+b
+#   toggle-sidebar    ctrl+shift+b      sessions          ctrl+shift+s
+#   find              ctrl+shift+f      new-session       (none)
+#   rename-session    (none)
 #   zoom-pane         ctrl+shift+z      increase-font-size  ctrl+equal
 #   reset-font-size   ctrl+0            decrease-font-size  ctrl+minus
+#
+# Find searches the focused pane's screen and history: Enter or Up goes to
+# the match before, Shift+Enter or Down to the one after, Escape closes.
+# Holding Ctrl underlines the web or mail link under the pointer and shows
+# where it leads; a click opens it.
 #
 # "alt+left" = "none"
 # "ctrl+alt+left" = "focus-left"

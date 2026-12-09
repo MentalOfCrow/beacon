@@ -35,6 +35,10 @@ const ID_PALETTE: Id = 8;
 const ID_SETTINGS: Id = 9;
 const ID_AGENT_NEW: Id = 10;
 const ID_SESSIONS: Id = 11;
+const ID_FIND: Id = 12;
+const ID_FIND_OLDER: Id = 13;
+const ID_FIND_NEWER: Id = 14;
+const ID_FIND_CLOSE: Id = 15;
 const ID_AGENT: Id = 6_000_000;
 const ID_TAB: Id = 1_000;
 const ID_TAB_CLOSE: Id = 2_000_000;
@@ -120,6 +124,12 @@ pub enum Action {
     /// Start the agent named in the prompt.
     StartAgent,
     ToggleSidebar,
+    /// Search the focused pane's screen and history.
+    Find,
+    /// Go to the match before this one, further back in the history.
+    FindOlder,
+    FindNewer,
+    FindClose,
     /// List the sessions, to go to one, start one or end one.
     Sessions,
     /// Show a new session in this window, leaving the one it shows running.
@@ -373,11 +383,30 @@ struct PaneState {
     cursor: CursorInputs,
     /// Whether this pane's wait for attention was already announced.
     rang: bool,
+    /// The search through this pane, while its bar is open.
+    find: Option<Find>,
+}
+
+/// A search through a pane: what is typed in its bar and what was found.
+struct Find {
+    input: TextInput,
+    search: beacon_vt::Search,
+    /// Whether the search has been through everything there is.
+    done: bool,
+    /// Whether the text changed and no match was gone to since.
+    fresh: bool,
+}
+
+/// Whether Beacon will open `uri`: web and mail addresses only, and
+/// nothing that would not survive being handed to another program whole.
+fn openable(uri: &str) -> bool {
+    let lower = uri.to_ascii_lowercase();
+    ["https://", "http://", "ftp://", "mailto:"].iter().any(|scheme| lower.starts_with(scheme)) && !uri.chars().any(|c| c.is_whitespace() || c.is_control() || c == '"')
 }
 
 impl PaneState {
     fn new(session: Session) -> Self {
-        PaneState { session, surface: None, instances: Vec::new(), clear: [0.0; 3], drawn: false, cursor: CursorInputs::default(), rang: false }
+        PaneState { session, surface: None, instances: Vec::new(), clear: [0.0; 3], drawn: false, cursor: CursorInputs::default(), rang: false, find: None }
     }
 }
 
@@ -397,6 +426,14 @@ impl Tab {
 
     fn session_mut(&mut self) -> Option<&mut Session> {
         self.tree.get_mut(self.focus).map(|p| &mut p.session)
+    }
+
+    fn find(&self) -> Option<&Find> {
+        self.tree.get(self.focus)?.find.as_ref()
+    }
+
+    fn find_mut(&mut self) -> Option<&mut Find> {
+        self.tree.get_mut(self.focus)?.find.as_mut()
     }
 
     /// The most pressing status among the tab's panes.
@@ -511,6 +548,9 @@ pub struct Shell {
     overlay: Vec<Instance>,
     frame: Frame,
     overlay_frame: Frame,
+    find_frame: Frame,
+    /// The link under the pointer while Ctrl is held.
+    link: Option<beacon_vt::Link>,
     pub pointer: Option<(f32, f32)>,
     /// Where the focused pane was drawn in the last frame.
     pane_rect: ui::Rect,
@@ -586,6 +626,8 @@ impl Shell {
             overlay: Vec::new(),
             frame: Frame::default(),
             overlay_frame: Frame::default(),
+            find_frame: Frame::default(),
+            link: None,
             pointer: None,
             pane_rect: ui::Rect::default(),
             divider_drag: None,
@@ -1178,6 +1220,8 @@ impl Shell {
         for (index, tab) in self.tabs.iter_mut().enumerate() {
             for (id, _, pane) in tab.tree.leaves_mut() {
                 changed |= pane.session.pump();
+                // A search still going through the history wants more frames.
+                changed |= pane.find.as_ref().is_some_and(|f| !f.done);
                 // A pane that starts waiting for attention rings once.
                 let waiting = pane.session.status == Status::Waiting;
                 self.rings += (waiting && !pane.rang) as u32;
@@ -1296,8 +1340,26 @@ impl Shell {
             return false;
         }
 
+        self.link = None;
         let Some((x, y)) = self.pane_pointer() else { return false };
         let (geometry, any_pressed, at) = (self.mouse_geometry(), self.buttons_down > 0, self.select_point());
+        // With Ctrl held, a link under the pointer is shown, and a click
+        // opens it. A program that tracks the mouse keeps it unless Shift
+        // is held too, as for selecting.
+        if mod_bits & mods::CTRL != 0
+            && let Some(at) = at
+            && let Some(s) = self.tabs.get(self.active).and_then(|t| t.session())
+            && (mod_bits & mods::SHIFT != 0 || !s.term.mouse_tracking())
+            && let Some(link) = s.term.link_at(at.col, at.row, s.grid.0, s.grid.1)
+        {
+            if action == MouseAction::Press && left {
+                self.open_link(&link.uri);
+            }
+            self.link = Some(link);
+            if action != MouseAction::Motion {
+                return false;
+            }
+        }
         let now = self.epoch.elapsed().as_nanos() as u64;
         let Some(s) = self.active_session() else { return false };
         if mod_bits & mods::SHIFT == 0 && s.term.mouse_tracking() && s.mouse(geometry, &MouseInput { action, button, mods: mod_bits, x, y, any_pressed }) {
@@ -1331,6 +1393,132 @@ impl Shell {
 
     pub fn pointer_in_pane(&self) -> bool {
         self.pane_pointer().is_some()
+    }
+
+    /// Whether the pointer is on a link that a click would open.
+    pub fn over_link(&self) -> bool {
+        self.link.is_some()
+    }
+
+    /// Hand a link to the program the system opens such links with.
+    fn open_link(&mut self, uri: &str) {
+        if !openable(uri) {
+            return self.notify(&format!("Beacon opens web and mail links only, not this one:\n{uri}"), false);
+        }
+        // Not through a command line: an address can hold anything.
+        if let Err(e) = std::process::Command::new("rundll32.exe").arg("url.dll,FileProtocolHandler").arg(uri).spawn() {
+            self.notify(&format!("Could not open {uri}: {e}"), true);
+        }
+    }
+
+    // --------------------------------------------------------------- find
+
+    /// Whether the focused pane's search bar is open, and so has the keyboard.
+    pub fn finding(&self) -> bool {
+        self.tabs.get(self.active).is_some_and(|t| t.find().is_some())
+    }
+
+    /// Open the search bar of the focused pane.
+    pub fn open_find(&mut self) {
+        let Some(pane) = self.tabs.get_mut(self.active).and_then(|t| t.tree.get_mut(t.focus)) else { return };
+        if pane.find.is_none() {
+            match beacon_vt::Search::new(&pane.session.term) {
+                Ok(search) => pane.find = Some(Find { input: TextInput::default(), search, done: true, fresh: false }),
+                Err(e) => self.notify(&format!("Could not search: {e}"), true),
+            }
+        }
+    }
+
+    pub fn close_find(&mut self) {
+        if let Some(pane) = self.tabs.get_mut(self.active).and_then(|t| t.tree.get_mut(t.focus)) {
+            pane.find = None;
+        }
+    }
+
+    /// Go to the match before the selected one (`older`) or after it.
+    pub fn find_step(&mut self, older: bool) {
+        if let Some(find) = self.tabs.get_mut(self.active).and_then(|t| t.find_mut()) {
+            find.fresh = false;
+            let _ = if older { find.search.older() } else { find.search.newer() };
+        }
+    }
+
+    /// Search for what the bar holds now.
+    fn find_changed(&mut self) {
+        if let Some(find) = self.tabs.get_mut(self.active).and_then(|t| t.find_mut()) {
+            find.search.set_needle(find.input.text());
+            (find.done, find.fresh) = (false, true);
+        }
+    }
+
+    /// Handle a key while the search bar is open.
+    pub fn find_key(&mut self, key: EditKey, shift: bool) {
+        let Some(find) = self.tabs.get_mut(self.active).and_then(|t| t.find_mut()) else { return };
+        match key {
+            EditKey::Escape => return self.close_find(),
+            EditKey::Enter => return self.find_step(!shift),
+            EditKey::Up => return self.find_step(true),
+            EditKey::Down => return self.find_step(false),
+            EditKey::Left => return find.input.left(),
+            EditKey::Right => return find.input.right(),
+            EditKey::Home => return find.input.home(),
+            EditKey::End => return find.input.end(),
+            EditKey::Backspace => find.input.backspace(),
+            EditKey::Delete => find.input.delete(),
+        }
+        self.find_changed();
+    }
+
+    /// The search bar, at the top right of the focused pane.
+    fn find_tree(&self) -> Option<El> {
+        let (s, t, rect) = (self.scale, &self.theme, self.pane_rect);
+        let find = self.tabs.get(self.active)?.find()?;
+        let count = match (find.input.text().is_empty(), find.search.total(), find.search.selected()) {
+            (true, _, _) => String::new(),
+            (_, 0, _) if find.done => "No results".to_string(),
+            (_, 0, _) => "Searching\u{2026}".to_string(),
+            (_, n, Some(i)) => format!("{} of {n}", i + 1),
+            (_, n, None) => format!("{n} found"),
+        };
+        let mut field = ui::row().h(34.0 * s).grow().child(self.icon("\u{E721}", 11.0, t.text_dim)).child(El::default().w(9.0 * s));
+        if !find.input.before_caret().is_empty() {
+            field = field.child(ui::text(find.input.before_caret(), 13.0 * s, t.text));
+        }
+        if !find.input.preedit.is_empty() {
+            field = field.child(ui::text(find.input.preedit.as_str(), 13.0 * s, t.accent));
+        }
+        field = field.child(El::default().w((1.5 * s).round().max(1.0)).h(16.0 * s).bg(t.accent));
+        if find.input.text().is_empty() && find.input.preedit.is_empty() {
+            field = field.child(El::default().w(2.0 * s)).child(ui::text("Find", 13.0 * s, t.text_dim));
+        } else if !find.input.after_caret().is_empty() {
+            field = field.child(ui::text(find.input.after_caret(), 13.0 * s, t.text).truncate());
+        }
+        let button = |id: Id, glyph: &str| ui::row().id(id).w(26.0 * s).h(26.0 * s).center().radius(5.0 * s).hover_bg(t.hover_strong).child(self.icon(glyph, 9.0, t.text_dim));
+        let bar = ui::row()
+            .id(ID_FIND)
+            .w((360.0 * s).min(rect.w - 28.0 * s).max(120.0 * s))
+            .pad(12.0 * s, 0.0)
+            .gap(4.0 * s)
+            .bg(t.panel)
+            .radius(8.0 * s)
+            .border(1.0, t.panel_border)
+            .child(field)
+            .child(ui::text(count, 11.5 * s, t.text_dim))
+            .child(El::default().w(4.0 * s))
+            .child(button(ID_FIND_OLDER, "\u{E70E}"))
+            .child(button(ID_FIND_NEWER, "\u{E70D}"))
+            .child(button(ID_FIND_CLOSE, "\u{E8BB}"));
+        let right = (self.size.0 as f32 - rect.x - rect.w).max(0.0) + 18.0 * s;
+        Some(ui::col().child(El::default().h(rect.y + 8.0 * s)).child(ui::row().child(ui::spacer()).child(bar).child(El::default().w(right))))
+    }
+
+    /// Where the link under the pointer leads, at the foot of the pane.
+    fn link_tree(&self) -> Option<El> {
+        let (s, t, rect) = (self.scale, &self.theme, self.pane_rect);
+        let uri: String = self.link.as_ref()?.uri.chars().take(120).collect();
+        let label = ui::row().h(24.0 * s).pad(9.0 * s, 0.0).bg(t.panel).radius(5.0 * s).border(1.0, t.panel_border).child(ui::text(uri, 11.5 * s, t.text_dim));
+        let below = (self.size.1 as f32 - rect.y - rect.h).max(0.0) + 8.0 * s;
+        Some(ui::col().child(ui::spacer()).child(ui::row().child(El::default().w(rect.x + 8.0 * s)).child(label).child(ui::spacer())).child(El::default().h(below)))
     }
 
     pub fn selection_text(&self) -> Option<String> {
@@ -1424,6 +1612,8 @@ impl Shell {
         } else if self.settings.is_some() {
             // Into the field being edited; the caller saves what results.
             let _ = self.settings_key(None, Default::default(), None, Some(&text.replace(['\r', '\n'], " ")));
+        } else if self.finding() {
+            self.find_text(text.lines().next().unwrap_or_default());
         } else if let Some(s) = self.active_session() {
             s.paste(text);
         }
@@ -1616,6 +1806,7 @@ impl Shell {
             ("Minimize window", Action::Minimize),
             ("Settings", Action::ToggleSettings),
             ("New agent\u{2026}", Action::NewAgent),
+            ("Find in this pane\u{2026}", Action::Find),
             ("Sessions\u{2026}", Action::Sessions),
             ("New session", Action::NewSession),
             ("Rename session\u{2026}", Action::RenameSession),
@@ -1636,8 +1827,17 @@ impl Shell {
             p.selected = 0;
         } else if self.settings.is_some() {
             let _ = self.settings_key(None, Default::default(), None, Some(text));
+        } else if self.finding() {
+            self.find_text(text);
         } else if let Some(s) = self.active_session() {
             s.text(text);
+        }
+    }
+
+    fn find_text(&mut self, text: &str) {
+        if let Some(find) = self.tabs.get_mut(self.active).and_then(|t| t.find_mut()) {
+            find.input.insert(text);
+            self.find_changed();
         }
     }
 
@@ -1645,6 +1845,8 @@ impl Shell {
     pub fn preedit(&mut self, text: &str) {
         if let Some(p) = &mut self.palette {
             p.input.preedit = text.to_string();
+        } else if let Some(find) = self.tabs.get_mut(self.active).and_then(|t| t.find_mut()) {
+            find.input.preedit = text.to_string();
         }
     }
 
@@ -1690,6 +1892,13 @@ impl Shell {
         }
         if self.settings.is_some() {
             return None; // the dialog answers the mouse itself
+        }
+        match self.find_frame.hit(x, y) {
+            Some(ID_FIND_OLDER) => return Some(Action::FindOlder),
+            Some(ID_FIND_NEWER) => return Some(Action::FindNewer),
+            Some(ID_FIND_CLOSE) => return Some(Action::FindClose),
+            Some(_) => return Some(Action::Find), // the bar itself: not a click on the terminal
+            None => {}
         }
         Some(match self.frame.hit(x, y)? {
             ID_NEW_TAB => Action::NewTab,
@@ -1933,6 +2142,16 @@ impl Shell {
                 let rows = ((rect.h - 2.0 * pad) / m.h).floor().max(1.0) as u16;
                 pane.session.resize((cols, rows), (m.w as u32, m.h as u32));
                 pane.drawn = false;
+                // The search catches up before the frame is taken, since
+                // going to a match can scroll the pane.
+                if let Some(find) = &mut pane.find {
+                    find.done = find.search.advance(std::time::Duration::from_millis(4));
+                    if find.fresh && find.search.total() > 0 {
+                        // The newest match, as soon as there is one.
+                        find.fresh = !find.search.older();
+                        find.search.advance(std::time::Duration::from_millis(1));
+                    }
+                }
                 if rect.w >= 1.0
                     && rect.h >= 1.0
                     && pane.session.frame.update(&pane.session.term).is_ok()
@@ -1941,6 +2160,24 @@ impl Shell {
                     std::mem::swap(&mut pane.instances, &mut self.painter.instances);
                     pane.clear = bg;
                     pane.drawn = true;
+                    let cells = |span: &beacon_vt::Span, top: f32, h: f32| ui::Rect { x: pad + span.start as f32 * m.w, y: pad + span.row as f32 * m.h + top, w: (span.end - span.start + 1) as f32 * m.w, h };
+                    // What the search found: every match tinted, the chosen one more.
+                    if let Some(find) = &mut pane.find {
+                        let (all, chosen) = find.search.spans(&pane.session.term, cols, rows);
+                        let (tint, strong) = (self.theme.waiting, self.theme.accent);
+                        pane.instances.extend(all.iter().filter(|span| !chosen.contains(span)).map(|span| solid(cells(span, 0.0, m.h), [tint[0], tint[1], tint[2], 0.32])));
+                        pane.instances.extend(chosen.iter().map(|span| solid(cells(span, 0.0, m.h), [strong[0], strong[1], strong[2], 0.55])));
+                        if !find.done {
+                            (self.wake)();
+                        }
+                    }
+                    // The link a click would open is underlined.
+                    if id == focus
+                        && let Some(link) = &self.link
+                    {
+                        let line = s.round().max(1.0);
+                        pane.instances.extend(link.spans.iter().map(|span| solid(cells(span, m.h - line - s.round(), line), self.theme.accent)));
+                    }
                     if let Ok(Some((col, row))) = pane.session.frame.cursor() {
                         let at = [pad + col as f32 * m.w, rect.h - (pad + row as f32 * m.h), m.w, m.h];
                         if at != pane.cursor.current {
@@ -1979,6 +2216,13 @@ impl Shell {
                 self.blink_epoch = std::time::Instant::now();
             }
             (self.blinking, self.blink_shown) = (blinking, blink_on || moved);
+        }
+        self.find_frame = Frame::default();
+        if let Some(tree) = self.find_tree() {
+            self.find_frame = ui::render(&tree, window, self.pointer, &mut self.painter.glyphs, &mut self.overlay);
+        }
+        if let Some(tree) = self.link_tree() {
+            ui::render(&tree, window, None, &mut self.painter.glyphs, &mut self.overlay);
         }
         self.overlay_frame = Frame::default();
         if let Some(p) = &self.palette {
@@ -2030,6 +2274,19 @@ mod tests {
         assert!(matches("tab new", "New tab"));
         assert!(matches("SHAD", "Turn shader effect on"));
         assert!(!matches("tab quit", "New tab"));
+    }
+
+    #[test]
+    fn only_web_and_mail_links_are_opened() {
+        use super::openable;
+        assert!(openable("https://example.com/a?b=1&c=2"));
+        assert!(openable("HTTP://example.com"));
+        assert!(openable("mailto:someone@example.com"));
+        assert!(!openable("file:///C:/Windows/System32/calc.exe"));
+        assert!(!openable("C:\\Windows\\System32\\calc.exe"));
+        assert!(!openable("ms-settings:display"));
+        assert!(!openable("https://example.com/\" & calc"));
+        assert!(!openable("https://example.com/ two"));
     }
 
     /// A window on the daemon at `pipe`, as the program opens one.

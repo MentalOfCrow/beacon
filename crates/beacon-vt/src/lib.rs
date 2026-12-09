@@ -7,6 +7,9 @@ pub use beacon_vt_sys as sys;
 
 pub mod status;
 pub use status::Status;
+mod find;
+pub use find::{Link, Search, Span, address_around};
+
 use std::{ffi::c_void, fmt, ptr};
 
 /// An error code returned by libghostty-vt.

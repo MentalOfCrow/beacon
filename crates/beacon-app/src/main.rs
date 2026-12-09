@@ -228,6 +228,16 @@ fn snapshot(a: SnapshotArgs) {
         s.term.select_release(at(c2, r2, 9.0));
         println!("selected: {:?}", s.term.selection_text());
     }
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(words) = flag(&args, "--find") {
+        shell.open_find();
+        shell.text(&words);
+    }
+    // As if Ctrl were held with the pointer where --hover put it.
+    if args.iter().any(|a| a == "--ctrl") {
+        shell.mouse(beacon_vt::MouseAction::Motion, None, beacon_vt::mods::CTRL);
+        println!("link: {}", shell.over_link());
+    }
     for problem in &a.problems {
         shell.notify(problem, true);
     }
@@ -611,6 +621,10 @@ impl App {
                 }
             }
             Action::ToggleSidebar => g.shell.sidebar = !g.shell.sidebar,
+            Action::Find => g.shell.open_find(),
+            Action::FindOlder => g.shell.find_step(true),
+            Action::FindNewer => g.shell.find_step(false),
+            Action::FindClose => g.shell.close_find(),
             Action::Sessions => g.shell.prompt_sessions(),
             Action::NewSession => g.shell.switch_session(beacon_mux::ATTACH_NEW),
             Action::NewNamedSession => {
@@ -788,7 +802,16 @@ impl ApplicationHandler<()> for App {
         let Some(g) = &mut self.gfx else { return };
         match event {
             WindowEvent::CloseRequested => el.exit(),
-            WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
+            WindowEvent::ModifiersChanged(m) => {
+                self.modifiers = m.state();
+                // Holding Ctrl shows the link under the pointer, without a move.
+                let was = g.shell.over_link();
+                g.shell.mouse(beacon_vt::MouseAction::Motion, None, mod_bits(self.modifiers));
+                if was != g.shell.over_link() {
+                    g.window.set_cursor(if was { CursorIcon::Default } else { CursorIcon::Pointer });
+                    g.window.request_redraw();
+                }
+            }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 g.shell.set_scale(scale_factor as f32);
                 g.window.request_redraw();
@@ -809,8 +832,9 @@ impl ApplicationHandler<()> for App {
                 let border = 6.0 * g.window.scale_factor() as f32;
                 let dir = if g.window.is_maximized() { None } else { resize_direction(pos, (g.config.width, g.config.height), border) };
                 let over_divider = g.shell.divider_hover().map(|d| if d == Dir::Right { CursorIcon::EwResize } else { CursorIcon::NsResize });
-                g.window.set_cursor(dir.map(resize_cursor).or(over_divider).unwrap_or(CursorIcon::Default));
                 g.shell.mouse(beacon_vt::MouseAction::Motion, None, mod_bits(self.modifiers));
+                let over_link = g.shell.over_link().then_some(CursorIcon::Pointer);
+                g.window.set_cursor(dir.map(resize_cursor).or(over_divider).or(over_link).unwrap_or(CursorIcon::Default));
                 g.window.request_redraw();
                 let edits = g.shell.settings_drag();
                 self.apply_edits(edits);
@@ -947,6 +971,20 @@ impl ApplicationHandler<()> for App {
                     if let Some(action) = action {
                         self.perform(el, action);
                     }
+                    return;
+                }
+                if g.shell.finding() && event.state == ElementState::Pressed && bound.is_none_or(|action| action == Action::Paste) {
+                    // The search bar has the keyboard; shortcuts still work.
+                    if bound.is_some() {
+                        if let Some(text) = clipboard_text() {
+                            g.shell.paste(&text);
+                        }
+                    } else if let Some(key) = edit_key(&event.logical_key) {
+                        g.shell.find_key(key, self.modifiers.shift_key());
+                    } else if let Some(text) = event.text.as_deref().filter(|t| t.chars().all(|c| !c.is_control())) {
+                        g.shell.text(text);
+                    }
+                    g.window.request_redraw();
                     return;
                 }
                 if let Some(action) = bound {
