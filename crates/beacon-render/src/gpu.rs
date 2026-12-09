@@ -146,13 +146,14 @@ fn texture_entries(first: u32) -> [wgpu::BindGroupLayoutEntry; 2] {
     ]
 }
 
-fn color_attachment<'a>(view: &'a wgpu::TextureView, clear: [f32; 3]) -> Option<wgpu::RenderPassColorAttachment<'a>> {
+/// `clear` is premultiplied RGBA.
+fn color_attachment<'a>(view: &'a wgpu::TextureView, clear: [f32; 4]) -> Option<wgpu::RenderPassColorAttachment<'a>> {
     Some(wgpu::RenderPassColorAttachment {
         view,
         depth_slice: None,
         resolve_target: None,
         ops: wgpu::Operations {
-            load: wgpu::LoadOp::Clear(wgpu::Color { r: clear[0] as f64, g: clear[1] as f64, b: clear[2] as f64, a: 1.0 }),
+            load: wgpu::LoadOp::Clear(wgpu::Color { r: clear[0] as f64, g: clear[1] as f64, b: clear[2] as f64, a: clear[3] as f64 }),
             store: wgpu::StoreOp::Store,
         },
     })
@@ -310,7 +311,11 @@ impl Renderer {
     }
 
     /// Draw a pane's cells into its offscreen texture, resizing it if needed.
-    pub fn render_pane(&self, device: &wgpu::Device, queue: &wgpu::Queue, pane: &mut PaneSurface, size: (u32, u32), instances: &[Instance], clear: [f32; 3]) {
+    /// `opacity` applies to the default background only: text and cells
+    /// with their own background colour stay solid.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_pane(&self, device: &wgpu::Device, queue: &wgpu::Queue, pane: &mut PaneSurface, size: (u32, u32), instances: &[Instance], clear: [f32; 3], opacity: f32) {
+        let clear = [clear[0] * opacity, clear[1] * opacity, clear[2] * opacity, opacity];
         let size = (size.0.max(1), size.1.max(1));
         if size != pane.size {
             let (view, bind) = self.pane_target(device, &pane.post_uniform, size);
@@ -335,6 +340,8 @@ impl Renderer {
     }
 
     /// Compose the window: `ui` quads, then panes, then `overlay` quads.
+    /// The target starts fully transparent; whatever is drawn decides how
+    /// much of the desktop shows through.
     #[allow(clippy::too_many_arguments)]
     pub fn compose(
         &mut self,
@@ -342,7 +349,6 @@ impl Renderer {
         queue: &wgpu::Queue,
         target: &wgpu::TextureView,
         target_size: (u32, u32),
-        clear: [f32; 3],
         ui: &[Instance],
         panes: &[PaneDraw<'_>],
         overlay: &[Instance],
@@ -358,7 +364,7 @@ impl Renderer {
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("window"),
-                color_attachments: &[color_attachment(target, clear)],
+                color_attachments: &[color_attachment(target, [0.0; 4])],
                 ..Default::default()
             });
             pass.set_pipeline(&self.cell_window);

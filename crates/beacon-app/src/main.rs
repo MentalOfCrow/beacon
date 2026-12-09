@@ -5,6 +5,13 @@
 //!     [--cmd "<command line>"] [--wait-ms N] [--size WxH] [--tabs N] [--active N]
 //!     [--hover X,Y] [--shader on|off] [--feed file] [--palette "query"]
 //!
+//! Translucency (both modes; a config file will replace these flags):
+//!   --opacity 0.0..1.0           window and terminal background opacity
+//!   --tab-opacity 0.0..1.0       opacity of the active tab's highlight
+//!   --backdrop none|mica|acrylic|tabbed   what the OS draws behind it (Windows 11)
+//!   --backend vulkan|dx12        override the graphics backend
+//!   --pos X,Y                    initial window position (interactive only)
+//!
 //! Shortcuts (temporary, until keybindings are configurable):
 //!   Ctrl+Shift+P command palette, Ctrl+Shift+T new tab, Ctrl+Shift+W close tab, Ctrl+Tab / Ctrl+Shift+Tab switch,
 //!   F12 toggle the post-process shader.
@@ -16,6 +23,7 @@ mod theme;
 use beacon_render::Renderer;
 use beacon_vt::{KeyAction, KeyInput, mods};
 use shell::{Action, EditKey, Shell};
+use theme::{Appearance, Backdrop};
 use std::{
     sync::{Arc, mpsc},
     time::{Duration, Instant},
@@ -53,6 +61,8 @@ struct SnapshotArgs {
     feed: Option<Vec<u8>>,
     /// Open the command palette with this query typed in.
     palette: Option<String>,
+    opacity: f32,
+    tab_opacity: f32,
 }
 
 fn snapshot(a: SnapshotArgs) {
@@ -70,6 +80,8 @@ fn snapshot(a: SnapshotArgs) {
     }
     shell.pointer = a.hover;
     shell.shader_on = a.shader;
+    shell.opacity = a.opacity;
+    shell.tab_opacity = a.tab_opacity;
 
     let target = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("snapshot"),
@@ -129,6 +141,15 @@ fn snapshot(a: SnapshotArgs) {
         let s = (y * row) as usize;
         pixels.extend_from_slice(&data[s..s + (a.size.0 * 4) as usize]);
     }
+    // The frame is premultiplied alpha; PNG stores straight alpha.
+    for px in pixels.as_chunks_mut::<4>().0 {
+        let alpha = px[3] as u32;
+        if alpha > 0 && alpha < 255 {
+            for c in &mut px[..3] {
+                *c = ((*c as u32 * 255 + alpha / 2) / alpha).min(255) as u8;
+            }
+        }
+    }
     let file = std::io::BufWriter::new(std::fs::File::create(&a.path).expect("create png"));
     let mut enc = png::Encoder::new(file, a.size.0, a.size.1);
     enc.set_color(png::ColorType::Rgba);
@@ -155,6 +176,10 @@ struct Gfx {
 struct App {
     proxy: EventLoopProxy<()>,
     cmd: String,
+    appearance: Appearance,
+    backend: Option<wgpu::Backends>,
+    /// Initial window position in physical pixels, if given.
+    position: Option<(i32, i32)>,
     gfx: Option<Gfx>,
     modifiers: ModifiersState,
     last_title_click: Option<Instant>,
@@ -267,16 +292,37 @@ impl ApplicationHandler<()> for App {
         if self.gfx.is_some() {
             return;
         }
-        #[allow(unused_mut)]
-        let mut attrs = Window::default_attributes().with_title("Beacon").with_decorations(false).with_inner_size(winit::dpi::LogicalSize::new(1100.0, 700.0));
+        let look = self.appearance;
+        let mut attrs = Window::default_attributes().with_title("Beacon").with_decorations(false).with_transparent(look.translucent()).with_inner_size(winit::dpi::LogicalSize::new(1100.0, 700.0));
+        if let Some((x, y)) = self.position {
+            attrs = attrs.with_position(winit::dpi::PhysicalPosition::new(x, y));
+        }
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        if let Some(backends) = self.backend {
+            desc.backends = backends;
+        }
         #[cfg(windows)]
         {
-            use winit::platform::windows::WindowAttributesExtWindows;
+            use winit::platform::windows::{BackdropType, WindowAttributesExtWindows};
             attrs = attrs.with_undecorated_shadow(true);
+            if look.translucent() {
+                // Per-pixel alpha on Windows needs a DirectComposition swap
+                // chain, which only the DX12 backend provides.
+                attrs = attrs.with_no_redirection_bitmap(true).with_system_backdrop(match look.backdrop {
+                    Backdrop::None => BackdropType::None,
+                    Backdrop::Mica => BackdropType::MainWindow,
+                    Backdrop::Acrylic => BackdropType::TransientWindow,
+                    Backdrop::Tabbed => BackdropType::TabbedWindow,
+                });
+                if self.backend.is_none() {
+                    desc.backends = wgpu::Backends::DX12;
+                }
+                desc.backend_options.dx12.presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual;
+            }
         }
         let window = Arc::new(el.create_window(attrs).unwrap());
         window.set_ime_allowed(true);
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let instance = wgpu::Instance::new(desc);
         let surface = instance.create_surface(window.clone()).unwrap();
         let (adapter, device, queue) = pollster::block_on(device(&instance, Some(&surface)));
         let size = window.inner_size();
@@ -285,6 +331,19 @@ impl ApplicationHandler<()> for App {
         let mut config = surface.get_default_config(&adapter, size.width.max(1), size.height.max(1)).unwrap();
         config.format = format;
         config.present_mode = wgpu::PresentMode::AutoVsync;
+        let mut opacity = look.opacity.clamp(0.0, 1.0);
+        if look.translucent() {
+            if caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::PreMultiplied) {
+                config.alpha_mode = wgpu::CompositeAlphaMode::PreMultiplied;
+            } else {
+                eprintln!("beacon: this graphics backend cannot present a translucent window (offers {:?}); drawing opaque", caps.alpha_modes);
+                opacity = 1.0;
+            }
+        }
+        if std::env::var_os("BEACON_DEBUG_GPU").is_some() {
+            let info = adapter.get_info();
+            eprintln!("gpu: {} ({:?})  format {:?}  alpha modes {:?}  using {:?}", info.name, info.backend, format, caps.alpha_modes, config.alpha_mode);
+        }
         surface.configure(&device, &config);
 
         let renderer = Renderer::new(&device, format);
@@ -296,6 +355,8 @@ impl ApplicationHandler<()> for App {
                 let _ = proxy.send_event(());
             }),
         );
+        shell.opacity = opacity;
+        shell.tab_opacity = look.tab_opacity;
         shell.new_tab(None);
         self.gfx = Some(Gfx { window, surface, config, device, queue, renderer, shell });
     }
@@ -449,6 +510,14 @@ fn main() {
     let get = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
     let pair = |s: String, sep: char| s.split_once(sep).map(|(a, b)| (a.parse().unwrap(), b.parse().unwrap()));
     let cmd = get("--cmd").unwrap_or_else(|| "cmd.exe".into());
+    let opacity = get("--opacity").and_then(|s| s.parse::<f32>().ok()).unwrap_or(1.0).clamp(0.0, 1.0);
+    let tab_opacity = get("--tab-opacity").and_then(|s| s.parse::<f32>().ok()).unwrap_or(1.0).clamp(0.0, 1.0);
+    let backdrop = get("--backdrop").map(|s| Backdrop::parse(&s).unwrap_or_else(|| panic!("unknown --backdrop {s}"))).unwrap_or_default();
+    let backend = get("--backend").map(|s| match s.as_str() {
+        "vulkan" => wgpu::Backends::VULKAN,
+        "dx12" => wgpu::Backends::DX12,
+        other => panic!("unknown --backend {other}"),
+    });
 
     if let Some(path) = get("--snapshot") {
         snapshot(SnapshotArgs {
@@ -462,11 +531,13 @@ fn main() {
             shader: get("--shader").as_deref() == Some("on"),
             feed: get("--feed").map(|p| std::fs::read(p).expect("read --feed file")),
             palette: get("--palette"),
+            opacity,
+            tab_opacity,
         });
         return;
     }
 
     let event_loop = EventLoop::<()>::with_user_event().build().unwrap();
-    let mut app = App { proxy: event_loop.create_proxy(), cmd, gfx: None, modifiers: ModifiersState::empty(), last_title_click: None, started: Instant::now() };
+    let mut app = App { proxy: event_loop.create_proxy(), cmd, appearance: Appearance { opacity, tab_opacity, backdrop }, backend, position: get("--pos").and_then(|s| s.split_once(',').map(|(x, y)| (x.parse().unwrap(), y.parse().unwrap()))), gfx: None, modifiers: ModifiersState::empty(), last_title_click: None, started: Instant::now() };
     event_loop.run_app(&mut app).unwrap();
 }

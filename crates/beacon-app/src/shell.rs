@@ -175,6 +175,10 @@ pub struct Shell {
     overlay_frame: Frame,
     pub pointer: Option<(f32, f32)>,
     pub shader_on: bool,
+    /// Opacity of the window and terminal background, 0.0 to 1.0.
+    pub opacity: f32,
+    /// Opacity of the active tab's highlight, 0.0 to 1.0.
+    pub tab_opacity: f32,
     pub maximized: bool,
     /// Physical pixels per logical pixel.
     scale: f32,
@@ -199,6 +203,8 @@ impl Shell {
             overlay_frame: Frame::default(),
             pointer: None,
             shader_on: false,
+            opacity: 1.0,
+            tab_opacity: 1.0,
             maximized: false,
             scale,
             size: (0, 0),
@@ -379,6 +385,7 @@ impl Shell {
         let visible = if n <= fits(avail) { n } else { fits(avail - 40.0 * s).min(n) };
         let first = (self.active + 1).saturating_sub(visible).min(n - visible);
 
+        let tab_bg = [t.tab_active[0], t.tab_active[1], t.tab_active[2], self.tab_opacity];
         let tabs = self.tabs.iter().enumerate().skip(first).take(visible).map(|(i, tab)| {
             let active = i == self.active;
             let mut el = ui::row()
@@ -390,14 +397,14 @@ impl Shell {
                 .pad(if compact { 10.0 * s } else { 12.0 * s }, 0.0)
                 .gap(if compact { 6.0 * s } else { 10.0 * s })
                 .radius(7.0 * s)
-                .hover_bg(if active { t.tab_active } else { t.hover })
+                .hover_bg(if active { tab_bg } else { t.hover })
                 .child(El::default().w(6.0 * s).h(6.0 * s).radius(3.0 * s).bg(if active { t.accent } else { [t.text_dim[0], t.text_dim[1], t.text_dim[2], 0.5] }))
                 .child(ui::text(tab.title(), 12.5 * s, if active { t.text } else { t.text_dim }).truncate());
             if active || !compact {
                 el = el.child(ui::row().id(ID_TAB_CLOSE + i as Id).w(18.0 * s).h(18.0 * s).center().radius(4.0 * s).hover_bg(t.hover_strong).child(self.icon("\u{E8BB}", 8.0, t.text_dim)));
             }
             if active {
-                el = el.bg(t.tab_active);
+                el = el.bg(tab_bg);
             }
             el
         });
@@ -418,7 +425,7 @@ impl Shell {
             .child(window_button(ID_MAXIMIZE, if self.maximized { "\u{E923}" } else { "\u{E922}" }, t.hover))
             .child(window_button(ID_CLOSE, "\u{E8BB}", t.danger));
 
-        ui::col().bg(t.chrome).child(title_bar).child(ui::slot(ID_PANE))
+        ui::col().bg([t.chrome[0], t.chrome[1], t.chrome[2], self.opacity]).child(title_bar).child(ui::slot(ID_PANE))
     }
 
     fn palette_tree(&self, p: &Palette) -> El {
@@ -505,10 +512,10 @@ impl Shell {
         renderer.upload_atlas(queue, &mut self.painter.glyphs);
         let pane = self.pane.get_or_insert_with(|| renderer.create_pane(device, pane_size));
         if have_pane {
-            renderer.render_pane(device, queue, pane, pane_size, &self.painter.instances, clear);
+            renderer.render_pane(device, queue, pane, pane_size, &self.painter.instances, clear, self.opacity);
         }
         let panes = if have_pane { vec![PaneDraw { surface: pane, rect: [pane_rect.x, pane_rect.y, pane_rect.w, pane_rect.h], shader: self.shader_on }] } else { Vec::new() };
-        renderer.compose(device, queue, target, size, chrome, &self.chrome, &panes, &self.overlay, time);
+        renderer.compose(device, queue, target, size, &self.chrome, &panes, &self.overlay, time);
     }
 }
 

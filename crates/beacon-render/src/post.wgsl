@@ -1,4 +1,5 @@
-// Post-process pass over the rendered terminal. `mode` 0 = passthrough,
+// Post-process pass over the rendered terminal. Input and output are
+// premultiplied alpha, so a translucent pane stays translucent. `mode` 0 = passthrough,
 // 1 = CRT effect (curvature, chromatic aberration, scanlines, vignette).
 struct Post { resolution: vec2<f32>, time: f32, mode: f32 };
 @group(0) @binding(0) var<uniform> post: Post;
@@ -25,11 +26,13 @@ fn curve(uv: vec2<f32>) -> vec2<f32> {
 @fragment
 fn fs(in: VsOut) -> @location(0) vec4<f32> {
     if post.mode < 0.5 {
-        return vec4<f32>(textureSampleLevel(frame, frame_sampler, in.uv, 0.0).rgb, 1.0);
+        return textureSampleLevel(frame, frame_sampler, in.uv, 0.0);
     }
+    // Colours are premultiplied; the pane's own alpha (window opacity) is kept.
     let uv = curve(in.uv);
+    let alpha = textureSampleLevel(frame, frame_sampler, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).a;
     if uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 {
-        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        return vec4<f32>(0.0, 0.0, 0.0, alpha);
     }
     let shift = vec2<f32>(1.2 / post.resolution.x, 0.0);
     let r = textureSampleLevel(frame, frame_sampler, uv + shift, 0.0).r;
@@ -48,5 +51,5 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     col *= scan;
     let v = uv * (1.0 - uv);
     col *= pow(clamp(v.x * v.y * 18.0, 0.0, 1.0), 0.22);
-    return vec4<f32>(col, 1.0);
+    return vec4<f32>(col, alpha);
 }
