@@ -349,6 +349,12 @@ enum Slot {
     Color(usize),
 }
 
+/// The command-line flag that set a setting for this run, if one did.
+fn overridden_by(slot: Slot, config: &Config) -> Option<&'static str> {
+    let place = slot.path().join(".");
+    config.overridden.iter().find(|(at, _)| *at == place).map(|(_, flag)| *flag)
+}
+
 impl Slot {
     fn path(self) -> Vec<&'static str> {
         match self {
@@ -1282,9 +1288,17 @@ impl Settings {
     fn item(&mut self, title: &str, about: &str, control: El, slot: Option<Slot>, cx: &Cx<'_>) -> Row {
         let (s, t) = (cx.s, cx.theme);
         let h = 62.0 * s;
-        let words = ui::col().grow().gap(3.0 * s).child(ui::text(title, 13.0 * s, t.text).truncate()).child(ui::text(about, 11.5 * s, t.text_dim).truncate());
+        // A setting the command line set for this run says so: the
+        // control shows what is in force, and a change waits for a start
+        // without the flag.
+        let flag = slot.and_then(|slot| overridden_by(slot, cx.config));
+        let line = match flag {
+            Some(flag) => ui::text(format!("Set by {flag} on the command line, for this run only"), 11.5 * s, t.waiting),
+            None => ui::text(about, 11.5 * s, t.text_dim),
+        };
+        let words = ui::col().grow().gap(3.0 * s).child(ui::text(title, 13.0 * s, t.text).truncate()).child(line.truncate());
         let mut card = ui::row().h(h - 6.0 * s).pad(14.0 * s, 0.0).gap(10.0 * s).radius(8.0 * s).bg(t.raised).border(1.0, t.panel_border).child(words);
-        if let Some(slot) = slot.filter(|slot| slot.changed(cx.config)) {
+        if let Some(slot) = slot.filter(|slot| flag.is_none() && slot.changed(cx.config)) {
             card = card.child(self.icon_button(Ctl::Reset(slot), "\u{E7A7}", cx));
         }
         Row { h, el: ui::col().h(h).child(card.child(control)), words: format!("{title} {about}"), heading: false, ids: self.ids() }
@@ -1816,6 +1830,17 @@ mod tests {
         fn type_text(&mut self, text: &str) {
             assert!(self.key(None, NO_MODS, None, Some(text)).is_empty());
         }
+    }
+
+    #[test]
+    fn a_setting_the_command_line_set_says_so() {
+        let mut config = Config::default();
+        assert_eq!(overridden_by(Slot::Slider(Slider::Opacity), &config), None);
+        config.overridden.push(("window.opacity".into(), "--opacity"));
+        config.overridden.push(("session.persist".into(), "--session"));
+        assert_eq!(overridden_by(Slot::Slider(Slider::Opacity), &config), Some("--opacity"));
+        assert_eq!(overridden_by(Slot::Toggle(Toggle::Persist), &config), Some("--session"));
+        assert_eq!(overridden_by(Slot::Slider(Slider::TabOpacity), &config), None);
     }
 
     #[test]

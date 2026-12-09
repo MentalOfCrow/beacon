@@ -1011,27 +1011,36 @@ fn flag(args: &[String], name: &str) -> Option<String> {
 /// Settings given on the command line win over the file, also on reload.
 fn apply_flags(config: &mut Config, args: &[String]) {
     let get = |name: &str| flag(args, name);
+    config.overridden.clear();
+    let mut over = |place: &str, flag: &'static str| config.overridden.push((place.to_string(), flag));
     if let Some(cmd) = get("--cmd") {
+        over("shell", "--cmd");
         config.shell = cmd;
     }
     if let Some(v) = get("--opacity").and_then(|s| s.parse().ok()) {
+        over("window.opacity", "--opacity");
         config.window.opacity = v;
     }
     if let Some(v) = get("--tab-opacity").and_then(|s| s.parse().ok()) {
+        over("window.tab-opacity", "--tab-opacity");
         config.window.tab_opacity = v;
     }
     if let Some(s) = get("--backdrop") {
+        over("window.backdrop", "--backdrop");
         config.window.backdrop = Backdrop::parse(&s).unwrap_or_else(|| panic!("unknown --backdrop {s}"));
     }
     if let Some(s) = get("--shader") {
+        over("window.shader", "--shader");
         config.window.shader = s == "on";
     }
     if let Some(s) = get("--persist") {
+        over("session.persist", "--persist");
         config.session.persist = s == "on";
     }
     config.session.pipe = get("--pipe");
     // Asking for a session by name asks for sessions.
     if let Some(name) = get("--session") {
+        over("session.persist", "--session");
         config.session.persist = true;
         config.session.attach = Some(name);
     }
@@ -1193,6 +1202,20 @@ fn main() {
 #[cfg(test)]
 mod reload_tests {
     use super::*;
+
+    #[test]
+    fn flags_win_over_the_file_and_are_remembered() {
+        let args: Vec<String> = ["beacon", "--opacity", "0.5", "--session", "work"].iter().map(|s| s.to_string()).collect();
+        let mut config = Config::default();
+        apply_flags(&mut config, &args);
+        assert_eq!((config.window.opacity, config.session.persist, config.session.attach.as_deref()), (0.5, true, Some("work")));
+        assert_eq!(config.overridden, [("window.opacity".to_string(), "--opacity"), ("session.persist".to_string(), "--session")]);
+        // Again, as on a reload: not listed twice.
+        apply_flags(&mut config, &args);
+        assert_eq!(config.overridden.len(), 2);
+        apply_flags(&mut config, &["beacon".to_string()]);
+        assert!(config.overridden.is_empty());
+    }
 
     #[test]
     fn a_file_counts_as_changed_only_after_it_was_first_seen() {

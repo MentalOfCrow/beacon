@@ -24,6 +24,10 @@ impl<'de> Deserialize<'de> for Hex {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Config {
+    /// Settings the command line set for this run, over what the file
+    /// says: the setting's place in the file, and the flag that set it.
+    #[serde(skip)]
+    pub overridden: Vec<(String, &'static str)>,
     /// Command line started in each new tab.
     pub shell: String,
     pub font: FontConfig,
@@ -168,7 +172,7 @@ fn default_shell() -> String {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { shell: default_shell(), font: FontConfig::default(), window: WindowConfig::default(), theme: ThemeConfig::default(), terminal: TerminalConfig::default(), session: SessionConfig::default(), agent: AgentConfig::default(), keys: Default::default(), dir: None }
+        Config { overridden: Vec::new(), shell: default_shell(), font: FontConfig::default(), window: WindowConfig::default(), theme: ThemeConfig::default(), terminal: TerminalConfig::default(), session: SessionConfig::default(), agent: AgentConfig::default(), keys: Default::default(), dir: None }
     }
 }
 
