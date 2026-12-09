@@ -4,7 +4,7 @@
 //! Two kinds of text share the atlas: terminal cells (one grapheme, fixed
 //! cell metrics) and UI text runs (a whole string in a proportional font).
 
-use crate::{Instance, KIND_COLOR, KIND_MASK, sprites};
+use crate::{Instance, KIND_COLOR, KIND_LCD, KIND_MASK, sprites};
 use cosmic_text::{Attrs, Buffer, CacheKey, Family, FontSystem, Metrics, Shaping, Style, SwashCache, SwashContent, Weight};
 use std::collections::HashMap;
 
@@ -53,7 +53,7 @@ pub struct Fonts {
 impl Fonts {
     pub fn platform_default() -> Self {
         if cfg!(windows) {
-            Fonts { mono: "Cascadia Mono".into(), ui: "Segoe UI".into(), icons: "Segoe Fluent Icons".into() }
+            Fonts { mono: "Cascadia Mono".into(), ui: "Segoe UI Variable".into(), icons: "Segoe Fluent Icons".into() }
         } else if cfg!(target_os = "macos") {
             Fonts { mono: "Menlo".into(), ui: "Helvetica Neue".into(), icons: "Apple Symbols".into() }
         } else {
@@ -109,6 +109,11 @@ pub struct Glyphs {
     shelf_y: u32,
     shelf_h: u32,
     pub(crate) dirty: bool,
+    /// The platform's own rasteriser, where there is one.
+    #[cfg(windows)]
+    native: Option<crate::dwrite::DWrite>,
+    /// Whether glyphs are rasterised with sub-pixel (LCD) coverage.
+    subpixel: bool,
 }
 
 impl Glyphs {
@@ -141,7 +146,41 @@ impl Glyphs {
             shelf_y: 1,
             shelf_h: 0,
             dirty: true,
+            #[cfg(windows)]
+            native: crate::dwrite::DWrite::new(),
+            subpixel: false,
         }
+    }
+
+    /// Ask for sub-pixel (LCD) text. It is only used where the platform
+    /// rasteriser and the system's settings provide it, and only makes
+    /// sense on an opaque background that is not post-processed.
+    /// Changing it draws every glyph again.
+    pub fn set_subpixel(&mut self, on: bool) {
+        #[cfg(windows)]
+        let on = on && self.native.as_ref().is_some_and(|n| n.lcd_available);
+        #[cfg(not(windows))]
+        let on = false && on;
+        if on != self.subpixel {
+            self.subpixel = on;
+            self.cells.clear();
+            self.runs.clear();
+            self.rasters.clear();
+            self.curly = None;
+            self.pixels.fill(0);
+            (self.shelf_x, self.shelf_y, self.shelf_h) = (1, 1, 0);
+            self.dirty = true;
+        }
+    }
+
+    /// Gamma and contrast to blend glyph coverage with: the system's
+    /// text settings where they are known.
+    pub fn text_blend(&self) -> [f32; 2] {
+        #[cfg(windows)]
+        if let Some(n) = &self.native {
+            return [n.gamma, if self.subpixel { n.contrast } else { n.gray_contrast }];
+        }
+        [1.8, 0.5]
     }
 
     pub(crate) fn pixels(&self) -> &[u8] {
@@ -230,6 +269,26 @@ impl Glyphs {
 
     /// Rasterise one glyph into the atlas. None for blank glyphs or a full atlas.
     fn raster_glyph(&mut self, key: CacheKey) -> Option<Raster> {
+        #[cfg(windows)]
+        if let Some(native) = &mut self.native {
+            use crate::dwrite::Outcome;
+            match native.raster(self.fonts.db(), key, self.subpixel) {
+                Outcome::Blank => return None,
+                Outcome::Unsupported => {}
+                Outcome::Image(c) => {
+                    let (ax, ay) = self.alloc(c.w, c.h)?;
+                    for row in 0..c.h {
+                        for col in 0..c.w {
+                            let dst = (((ay + row) * ATLAS_SIZE + ax + col) * 4) as usize;
+                            let i = (row * c.w + col) as usize;
+                            let px = if c.lcd { [c.data[i * 3], c.data[i * 3 + 1], c.data[i * 3 + 2], c.data[i * 3 + 1]] } else { [255, 255, 255, c.data[i]] };
+                            self.pixels[dst..dst + 4].copy_from_slice(&px);
+                        }
+                    }
+                    return Some(Raster { left: c.left, top: c.top, w: c.w, h: c.h, uv: Self::uv(ax, ay, c.w, c.h), kind: if c.lcd { KIND_LCD } else { KIND_MASK } });
+                }
+            }
+        }
         let image = self.swash.get_image(&mut self.fonts, key).clone()?;
         let (w, h) = (image.placement.width, image.placement.height);
         if w == 0 || h == 0 {

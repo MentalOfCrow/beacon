@@ -17,7 +17,8 @@ const PANE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Globals {
     screen: [f32; 2],
-    _pad: [f32; 2],
+    /// Gamma and contrast for blending glyph coverage.
+    text: [f32; 2],
 }
 
 #[repr(C)]
@@ -133,7 +134,7 @@ impl Layer {
         })
     }
 
-    fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, screen: (u32, u32), parts: &[&[Instance]]) {
+    fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, screen: (u32, u32), text: [f32; 2], parts: &[&[Instance]]) {
         let total: usize = parts.iter().map(|p| p.len()).sum();
         if total > self.cap {
             self.cap = total.next_power_of_two();
@@ -144,7 +145,7 @@ impl Layer {
             queue.write_buffer(&self.instances, offset, bytemuck::cast_slice(part));
             offset += std::mem::size_of_val(*part) as u64;
         }
-        queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&Globals { screen: [screen.0 as f32, screen.1 as f32], _pad: [0.0; 2] }));
+        queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&Globals { screen: [screen.0 as f32, screen.1 as f32], text }));
     }
 }
 
@@ -183,6 +184,8 @@ pub struct Renderer {
     window_format: wgpu::TextureFormat,
     /// The user's shader, used in place of the built-in effect when set.
     custom: Option<wgpu::RenderPipeline>,
+    text: [f32; 2],
+    dual: bool,
     last_time: f32,
     frame: i32,
     atlas: wgpu::Texture,
@@ -257,11 +260,23 @@ impl Renderer {
         let [t0, t1] = texture_entries(1);
         let cell_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("cell"),
-            entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX), t0, t1],
+            entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT), t0, t1],
         });
+        // Sub-pixel text needs a separate blend weight per colour channel,
+        // which is what dual-source blending provides. Without it the
+        // shader is built without that output and text stays greyscale.
+        let dual = device.features().contains(wgpu::Features::DUAL_SOURCE_BLENDING);
+        let (keep, drop) = if dual { ("//DUAL ", "//MONO ") } else { ("//MONO ", "//DUAL ") };
+        let cell_source: String = include_str!("cell.wgsl").lines().filter(|l| !l.trim_start().starts_with(drop)).map(|l| l.replacen(keep, "", 1) + "\n").collect();
+        let blend = if dual {
+            let part = |dst| wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: dst, operation: wgpu::BlendOperation::Add };
+            wgpu::BlendState { color: part(wgpu::BlendFactor::OneMinusSrc1), alpha: part(wgpu::BlendFactor::OneMinusSrc1Alpha) }
+        } else {
+            wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING
+        };
         let cell_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("cell.wgsl"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("cell.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(cell_source.into()),
         });
         let cell_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("cell"),
@@ -290,7 +305,7 @@ impl Renderer {
                     module: &cell_shader,
                     entry_point: Some("fs"),
                     compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
+                    targets: &[Some(wgpu::ColorTargetState { format, blend: Some(blend), write_mask: wgpu::ColorWrites::ALL })],
                 }),
                 multiview_mask: None,
                 cache: None,
@@ -331,7 +346,7 @@ impl Renderer {
         });
 
         let ui = Layer::new(device, &cell_layout, &atlas_view, &sampler);
-        Renderer { cell_pane, cell_window, cell_layout, post_pipeline, post_layout, post_shader, post_pl, window_format, custom: None, last_time: 0.0, frame: 0, atlas, atlas_view, sampler, ui }
+        Renderer { cell_pane, cell_window, cell_layout, post_pipeline, post_layout, post_shader, post_pl, window_format, custom: None, text: [1.8, 0.5], dual, last_time: 0.0, frame: 0, atlas, atlas_view, sampler, ui }
     }
 
     /// Use a Ghostty / Shadertoy style GLSL shader (a `mainImage`
@@ -387,6 +402,11 @@ impl Renderer {
         Ok(())
     }
 
+    /// Whether this device can draw sub-pixel (LCD) text.
+    pub fn subpixel_capable(&self) -> bool {
+        self.dual
+    }
+
     pub fn has_custom_shader(&self) -> bool {
         self.custom.is_some()
     }
@@ -430,7 +450,8 @@ impl Renderer {
 
     /// Upload new glyphs. Call once per frame after all instances are built
     /// and before any drawing.
-    pub fn upload_atlas(&self, queue: &wgpu::Queue, glyphs: &mut Glyphs) {
+    pub fn upload_atlas(&mut self, queue: &wgpu::Queue, glyphs: &mut Glyphs) {
+        self.text = glyphs.text_blend();
         if glyphs.dirty {
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo { texture: &self.atlas, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
@@ -455,7 +476,7 @@ impl Renderer {
             pane.post_bind = bind;
             pane.size = size;
         }
-        pane.layer.upload(device, queue, size, &[instances]);
+        pane.layer.upload(device, queue, size, self.text, &[instances]);
         let mut enc = device.create_command_encoder(&Default::default());
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -486,7 +507,7 @@ impl Renderer {
         overlay: &[Instance],
         time: f32,
     ) {
-        self.ui.upload(device, queue, target_size, &[ui, overlay]);
+        self.ui.upload(device, queue, target_size, self.text, &[ui, overlay]);
         let delta = (time - self.last_time).max(0.0);
         self.last_time = time;
         self.frame = self.frame.wrapping_add(1);

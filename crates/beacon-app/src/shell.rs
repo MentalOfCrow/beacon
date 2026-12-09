@@ -1024,6 +1024,8 @@ impl Shell {
     pub fn render(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, renderer: &mut Renderer, target: &wgpu::TextureView, size: (u32, u32), time: f32) {
         self.size = size;
         let window = (size.0 as f32, size.1 as f32);
+        // Sub-pixel text only where nothing will blend or distort it afterwards.
+        self.painter.glyphs.set_subpixel(renderer.subpixel_capable() && self.opacity >= 1.0 && !self.shader_on);
 
         // 1. Chrome and, above it, the palette: layout, paint, hit maps.
         let tree = self.chrome_tree();

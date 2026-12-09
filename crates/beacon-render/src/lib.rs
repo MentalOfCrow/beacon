@@ -4,6 +4,8 @@
 //! [`Renderer`] draws them into an offscreen frame and runs the
 //! post-process shader into the final target.
 
+#[cfg(windows)]
+mod dwrite;
 mod glyphs;
 mod gpu;
 mod sprites;
@@ -29,6 +31,8 @@ pub struct Instance {
 pub const KIND_SOLID: u32 = 0;
 pub(crate) const KIND_MASK: u32 = 1;
 pub(crate) const KIND_COLOR: u32 = 2;
+/// A glyph with separate coverage for the red, green and blue sub-pixels.
+pub(crate) const KIND_LCD: u32 = 5;
 /// Filled rounded rectangle; `uv_pos` = (corner radius, unused).
 pub const KIND_ROUNDED: u32 = 3;
 /// Stroked rounded rectangle; `uv_pos` = (corner radius, stroke width).

@@ -59,7 +59,7 @@ async fn device(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>) 
         .request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, compatible_surface: surface, ..Default::default() })
         .await
         .expect("no GPU adapter");
-    let (device, queue) = adapter.request_device(&wgpu::DeviceDescriptor::default()).await.expect("no GPU device");
+    let (device, queue) = adapter.request_device(&wgpu::DeviceDescriptor { required_features: adapter.features() & wgpu::Features::DUAL_SOURCE_BLENDING, ..Default::default() }).await.expect("no GPU device");
     (adapter, device, queue)
 }
 
