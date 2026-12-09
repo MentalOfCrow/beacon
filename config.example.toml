@@ -73,10 +73,12 @@ scrollback = 10000
 # The cursor until a program asks for another: "block", "bar" or "underline".
 cursor = "block"
 cursor-blink = false
-# Have PowerShell and cmd tell Beacon which directory they are in, by a few
-# words added to their command line (nothing is installed, no profile is
-# touched). A shell command that already says what to run is left alone.
-# Beacon uses it to start agents where you are.
+# Have bash, zsh, fish, PowerShell and cmd tell Beacon which directory they
+# are in. No profile is touched: fish, PowerShell and cmd get a few words
+# added to their command line, and bash and zsh start from a small file in
+# Beacon's data directory that reads your own startup files first. A shell
+# command that already says what to run is left alone, and so is a login
+# bash (`bash -l`). Beacon uses it to start agents where you are.
 shell-integration = true
 # When a program rings the bell, or an agent starts waiting for you:
 # "none", "sound", "flash" (the taskbar button, while the window is in the

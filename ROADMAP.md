@@ -15,7 +15,8 @@ Version 0.4.0, December 2026.
 - Tabs and split panes, resized by dragging, with inactive panes dimmed.
 - Scrollback search with a find bar, and links opened with Ctrl+click
   (OSC 8 links and plain web and mail addresses).
-- PowerShell and cmd report their directory, so Beacon knows where a pane is.
+- Bash, zsh, fish, PowerShell and cmd report their directory, so Beacon
+  knows where a pane is.
 - Bell as a flash or a sound, cursor blink, padding.
 
 ### Sessions
@@ -55,7 +56,7 @@ Version 0.4.0, December 2026.
 - Try by hand what has only been tested by code and still pictures:
   session switching, the find bar, links, shader animation, loading a
   profile in a live window, shell integration with a real PowerShell
-  profile.
+  profile, and with zsh and fish inside Beacon.
 - New tabs and splits open in the directory of the focused pane.
 - Find options: match case, whole words.
 - The find bar lets go of the keyboard while it stays open.
@@ -70,8 +71,8 @@ Version 0.4.0, December 2026.
   from a font built in: native text (FreeType with HarfBuzz) and
   sub-pixel text, blur behind a translucent window, and the
   attention sound.
-- Shell integration for bash, zsh, fish and nushell, and prompt marks to
-  jump between commands.
+- Shell integration for nushell and for a login bash, and prompt marks
+  to jump between commands.
 - Images in the terminal (Kitty graphics), once libghostty offers them to
   embedders.
 - A fuller agent workspace: an overview of all agents, their diffs, and
@@ -83,4 +84,5 @@ Version 0.4.0, December 2026.
 
 - Links need Ctrl+Shift in programs that track the mouse.
 - cmd's own `PROMPT` is replaced while "Follow the shell's directory" is on.
+- A login bash (`bash -l`) does not report its directory.
 - A daemon of an older protocol version is left running after an upgrade.

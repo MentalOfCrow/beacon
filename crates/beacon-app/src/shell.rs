@@ -2351,7 +2351,6 @@ mod tests {
     }
 
     /// A shell started as a tab reports where it is, and where it goes.
-    #[cfg(windows)]
     fn follows(shell_cmd: &str, cd: &str) {
         use std::time::{Duration, Instant};
         let config = crate::config::Config { shell: shell_cmd.into(), ..Default::default() };
@@ -2386,6 +2385,31 @@ mod tests {
     #[cfg(windows)]
     fn powershell_reports_its_directory() {
         follows("powershell.exe -NoLogo -NoProfile", "cd");
+    }
+
+    /// Whether the program `name` is in a directory of `PATH`.
+    #[cfg(unix)]
+    fn installed(name: &str) -> bool {
+        std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(name).is_file()))
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn bash_reports_its_directory() {
+        follows("bash", "cd");
+    }
+
+    /// Zsh and fish are tried where they are installed.
+    #[test]
+    #[cfg(unix)]
+    fn zsh_and_fish_report_their_directory() {
+        for shell in ["zsh", "fish"] {
+            if installed(shell) {
+                follows(shell, "cd");
+            } else {
+                eprintln!("{shell} is not installed, and was not tried");
+            }
+        }
     }
 
     #[test]

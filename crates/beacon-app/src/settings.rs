@@ -1658,7 +1658,7 @@ impl Settings {
         let mut rows = vec![Self::heading("Shell", cx)];
         self.choice(Drop::Shell, "Shell", "What each new tab and pane starts. Pick one, or type a command", &mut rows, cx);
         let control = self.toggle(Toggle::Integration, cx);
-        rows.push(self.item("Follow the shell's directory", "PowerShell and cmd tell Beacon where they are, so agents start there. For new shells", control, Some(Slot::Toggle(Toggle::Integration)), cx));
+        rows.push(self.item("Follow the shell's directory", "Bash, zsh, fish, PowerShell and cmd tell Beacon where they are, so agents start there. For new shells", control, Some(Slot::Toggle(Toggle::Integration)), cx));
         rows.push(Self::heading("Cursor", cx));
         let control = self.choices_of(Choice::Cursor, cx);
         rows.push(self.item("Shape", "How the cursor looks until a program asks for another shape", control, Some(Slot::Choice(Choice::Cursor)), cx));
