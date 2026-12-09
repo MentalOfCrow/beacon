@@ -15,6 +15,7 @@ beacon-vt = { path = "crates/beacon-vt" }
 beacon-pty = { path = "crates/beacon-pty" }
 beacon-render = { path = "crates/beacon-render" }
 beacon-ui = { path = "crates/beacon-ui" }
+beacon-mux = { path = "crates/beacon-mux" }
 
 [profile.release]
 lto = "thin"

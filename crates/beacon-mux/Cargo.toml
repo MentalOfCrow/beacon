@@ -1,6 +1,6 @@
 [package]
-name = "beacon-spike-mux"
-description = "Spike 4: daemon that keeps a shell alive across client restarts"
+name = "beacon-mux"
+description = "Session daemon and client: shells that outlive the window"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

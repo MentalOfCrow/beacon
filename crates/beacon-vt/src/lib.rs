@@ -116,7 +116,18 @@ impl Terminal {
         self.format_range(format, None)
     }
 
+    /// Terminal output that, written to a fresh terminal of the same
+    /// size, rebuilds this one: its text and styles plus modes, cursor,
+    /// scrolling region, tab stops, keyboard flags and the rest.
+    pub fn format_state(&self) -> Result<Vec<u8>> {
+        self.format_with(Format::Vt, None, Some(sys::GHOSTTY_FORMATTER_EXTRAS_ALL as sys::GhosttyFormatterExtras))
+    }
+
     fn format_range(&self, format: Format, selection: Option<&sys::GhosttySelection>) -> Result<Vec<u8>> {
+        self.format_with(format, selection, None)
+    }
+
+    fn format_with(&self, format: Format, selection: Option<&sys::GhosttySelection>, extras: Option<sys::GhosttyFormatterExtras>) -> Result<Vec<u8>> {
         let mut f: sys::GhosttyFormatter = ptr::null_mut();
         check(unsafe { sys::ghostty_formatter_terminal_new(ptr::null(), &mut f, self.raw) })?;
         let emit: sys::GhosttyFormatterFormat = match format {
@@ -132,6 +143,9 @@ impl Terminal {
                     &emit as *const _ as *const c_void,
                 )
             })?;
+            if let Some(extras) = extras {
+                check(unsafe { sys::ghostty_formatter_set(f, sys::GHOSTTY_FORMATTER_OPT_EXTRAS, &extras as *const _ as *const c_void) })?;
+            }
             if let Some(sel) = selection {
                 check(unsafe { sys::ghostty_formatter_set(f, sys::GHOSTTY_FORMATTER_OPT_SELECTION, sel as *const _ as *const c_void) })?;
             }

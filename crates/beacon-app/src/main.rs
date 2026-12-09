@@ -5,6 +5,8 @@
 //!     [--cmd "<command line>"] [--wait-ms N] [--size WxH] [--tabs N] [--active N]
 //!     [--hover X,Y] [--shader on|off] [--feed file] [--palette "query"] [--scroll rows] [--select c1,r1,c2,r2] [--split rdhjkl] [--scale N]
 //!
+//!   beacon --daemon [--pipe name]  the session daemon (normally started by a window)
+//!
 //! Settings come from the config file (see config.example.toml);
 //! `--config <file>` picks another one and `--config-path` prints the
 //! default location. These flags override the file:
@@ -754,6 +756,17 @@ fn main() {
         windows_sys::Win32::System::Console::AttachConsole(windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS);
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // The session daemon: owns shells so they outlive windows. Started
+    // by a window when needed; it ends when nothing is left to serve.
+    #[cfg(windows)]
+    if args.iter().any(|a| a == "--daemon") {
+        let pipe = flag(&args, "--pipe").unwrap_or_else(beacon_mux::default_pipe);
+        if let Err(e) = beacon_mux::daemon::run(&pipe) {
+            eprintln!("beacon: session daemon: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let get = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
     let pair = |s: String, sep: char| s.split_once(sep).map(|(a, b)| (a.parse().unwrap(), b.parse().unwrap()));
     if args.iter().any(|a| a == "--config-path") {

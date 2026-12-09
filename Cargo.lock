@@ -148,6 +148,7 @@ name = "beacon-app"
 version = "0.0.1"
 dependencies = [
  "arboard",
+ "beacon-mux",
  "beacon-pty",
  "beacon-render",
  "beacon-ui",
@@ -159,6 +160,15 @@ dependencies = [
  "wgpu",
  "windows-sys 0.101.0",
  "winit",
+]
+
+[[package]]
+name = "beacon-mux"
+version = "0.0.1"
+dependencies = [
+ "beacon-pty",
+ "beacon-vt",
+ "tokio",
 ]
 
 [[package]]
@@ -179,15 +189,6 @@ dependencies = [
  "pollster",
  "wgpu",
  "windows",
-]
-
-[[package]]
-name = "beacon-spike-mux"
-version = "0.0.1"
-dependencies = [
- "beacon-pty",
- "beacon-vt",
- "tokio",
 ]
 
 [[package]]

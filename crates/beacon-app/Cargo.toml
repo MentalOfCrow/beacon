@@ -26,3 +26,4 @@ arboard = { version = "3.7.0", default-features = false }
 
 [target."cfg(windows)".dependencies]
 windows-sys = { version = "0.101.0", features = ["Win32_System_Console"] }
+beacon-mux.workspace = true
