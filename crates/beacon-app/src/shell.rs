@@ -401,6 +401,9 @@ struct Find {
     done: bool,
     /// Whether the text changed and no match was gone to since.
     fresh: bool,
+    /// Whether the bar has the keyboard. A click in the terminal gives
+    /// it back to the shell and leaves the bar open, with its matches.
+    typing: bool,
 }
 
 /// Hand a web address, a file or a folder to the program the system
@@ -1379,7 +1382,11 @@ impl Shell {
                 self.divider_drag = Some(divider.id);
                 return false;
             }
+            // A click in the terminal takes the keyboard from the search
+            // bar, in the pane that had the focus and the one that gets it.
+            self.find_release();
             self.focus_under_pointer(); // clicking a pane focuses it
+            self.find_release();
         }
 
         // A selection drag in progress owns the pointer, even outside the pane.
@@ -1469,19 +1476,30 @@ impl Shell {
 
     // --------------------------------------------------------------- find
 
-    /// Whether the focused pane's search bar is open, and so has the keyboard.
+    /// Whether the focused pane's search bar is open and has the keyboard.
     pub fn finding(&self) -> bool {
-        self.tabs.get(self.active).is_some_and(|t| t.find().is_some())
+        self.tabs.get(self.active).is_some_and(|t| t.find().is_some_and(|find| find.typing))
     }
 
-    /// Open the search bar of the focused pane.
+    /// Open the search bar of the focused pane, or give the keyboard back
+    /// to one that is open.
     pub fn open_find(&mut self) {
         let Some(pane) = self.tabs.get_mut(self.active).and_then(|t| t.tree.get_mut(t.focus)) else { return };
-        if pane.find.is_none() {
-            match beacon_vt::Search::new(&pane.session.term) {
-                Ok(search) => pane.find = Some(Find { input: TextInput::default(), search, done: true, fresh: false }),
+        match &mut pane.find {
+            Some(find) => find.typing = true,
+            None => match beacon_vt::Search::new(&pane.session.term) {
+                Ok(search) => pane.find = Some(Find { input: TextInput::default(), search, done: true, fresh: false, typing: true }),
                 Err(e) => self.notify(&format!("Could not search: {e}"), true),
-            }
+            },
+        }
+    }
+
+    /// Give the keyboard to the shell of the focused pane; its search bar,
+    /// if it is open, stays so.
+    fn find_release(&mut self) {
+        if let Some(find) = self.tabs.get_mut(self.active).and_then(|t| t.find_mut()) {
+            find.typing = false;
+            find.input.preedit.clear();
         }
     }
 
@@ -1543,7 +1561,8 @@ impl Shell {
         if !find.input.preedit.is_empty() {
             field = field.child(ui::text(find.input.preedit.as_str(), 13.0 * s, t.accent));
         }
-        field = field.child(El::default().w((1.5 * s).round().max(1.0)).h(16.0 * s).bg(t.accent));
+        // The caret shows while the bar has the keyboard.
+        field = field.child(El::default().w((1.5 * s).round().max(1.0)).h(16.0 * s).bg(if find.typing { t.accent } else { [0.0; 4] }));
         if find.input.text().is_empty() && find.input.preedit.is_empty() {
             field = field.child(El::default().w(2.0 * s)).child(ui::text("Find", 13.0 * s, t.text_dim));
         } else if !find.input.after_caret().is_empty() {
@@ -1921,7 +1940,7 @@ impl Shell {
     pub fn preedit(&mut self, text: &str) {
         if let Some(p) = &mut self.palette {
             p.input.preedit = text.to_string();
-        } else if let Some(find) = self.tabs.get_mut(self.active).and_then(|t| t.find_mut()) {
+        } else if let Some(find) = self.tabs.get_mut(self.active).and_then(|t| t.find_mut()).filter(|find| find.typing) {
             find.input.preedit = text.to_string();
         }
     }
@@ -2441,6 +2460,30 @@ mod tests {
                 eprintln!("{shell} is not installed, and was not tried");
             }
         }
+    }
+
+    #[test]
+    fn the_search_bar_gives_the_keyboard_back_and_stays_open() {
+        let config = crate::config::Config { shell: crate::testing::SHELL.into(), ..Default::default() };
+        let mut shell = super::Shell::new(&config, 1.0, std::sync::Arc::new(|| {}));
+        shell.new_tab(None);
+        let bar = |shell: &super::Shell| shell.tabs[0].find().map(|find| find.input.text().to_string());
+        shell.open_find();
+        shell.text("ab");
+        assert_eq!((shell.finding(), bar(&shell).as_deref()), (true, Some("ab")));
+        // What a click in the terminal does: typing goes to the shell.
+        shell.find_release();
+        shell.text("c");
+        shell.preedit("d");
+        assert_eq!((shell.finding(), bar(&shell).as_deref()), (false, Some("ab")));
+        assert_eq!(shell.tabs[0].find().unwrap().input.preedit, "");
+        // The steps still work, and Find takes the keyboard again.
+        shell.find_step(true);
+        shell.open_find();
+        shell.text("c");
+        assert_eq!((shell.finding(), bar(&shell).as_deref()), (true, Some("abc")));
+        shell.find_key(super::EditKey::Escape, false);
+        assert_eq!(bar(&shell), None);
     }
 
     #[test]

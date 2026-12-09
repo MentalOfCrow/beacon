@@ -14,8 +14,9 @@ Version 0.4.0, December 2026.
   Windows, a pseudo-terminal from `openpty` on Linux.
 - Tabs and split panes, resized by dragging, with inactive panes dimmed.
   A new tab or split opens in the directory of the focused pane.
-- Scrollback search with a find bar, and links opened with Ctrl+click
-  (OSC 8 links and plain web and mail addresses).
+- Scrollback search with a find bar that stays open, with its matches,
+  while you type in the shell; and links opened with Ctrl+click (OSC 8
+  links and plain web and mail addresses).
 - Bash, zsh, fish, PowerShell and cmd report their directory, so Beacon
   knows where a pane is.
 - Bell as a flash or a sound, cursor blink, padding.
@@ -58,8 +59,6 @@ Version 0.4.0, December 2026.
   session switching, the find bar, links, shader animation, loading a
   profile in a live window, shell integration with a real PowerShell
   profile, and with zsh and fish inside Beacon.
-- Find options: match case, whole words.
-- The find bar lets go of the keyboard while it stays open.
 - The effects that draw behind the text, checked on light themes.
 - `ctl end-session` asks before ending, like the window does.
 
@@ -73,6 +72,8 @@ Version 0.4.0, December 2026.
   attention sound.
 - Shell integration for nushell and for a login bash, and prompt marks
   to jump between commands.
+- Find options (match case, whole words), once libghostty's search
+  offers them: it matches letters in either case and has no other way.
 - Images in the terminal (Kitty graphics), once libghostty offers them to
   embedders.
 - A fuller agent workspace: an overview of all agents, their diffs, and
