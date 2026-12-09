@@ -126,7 +126,7 @@ pub enum Action {
 /// What the settings dialog needs to know, from the shell's own fields.
 macro_rules! settings_cx {
     ($s:ident) => {
-        settings::Cx { s: $s.scale, theme: &$s.theme, config: &$s.config, window: ($s.size.0 as f32, $s.size.1 as f32), bindings: &$s.bindings, mono_fonts: &$s.font_lists.0, all_fonts: &$s.font_lists.1, fonts: &$s.fonts, file: &$s.config_file }
+        settings::Cx { s: $s.scale, theme: &$s.theme, config: &$s.config, window: ($s.size.0 as f32, $s.size.1 as f32), bindings: &$s.bindings, mono_fonts: &$s.font_lists.0, all_fonts: &$s.font_lists.1, fonts: &$s.fonts, shells: &$s.shells, shaders: &$s.shaders, file: &$s.config_file }
     };
 }
 
@@ -147,7 +147,11 @@ pub enum EditKey {
 
 /// The escape sequences that set a terminal's default colours from the theme.
 fn theme_colors(theme: &Theme) -> String {
-    format!("\x1b]10;#{:06x}\x07\x1b]11;#{:06x}\x07", theme.term_fg, theme.term_bg)
+    let mut text = format!("\x1b]10;#{:06x}\x07\x1b]11;#{:06x}\x07", theme.term_fg, theme.term_bg);
+    for (n, colour) in theme.palette.iter().enumerate() {
+        text.push_str(&format!("\x1b]4;{n};#{colour:06x}\x07"));
+    }
+    text
 }
 
 /// One shell: PTY, terminal state and the last captured frame.
@@ -416,6 +420,10 @@ pub struct Shell {
     pub bindings: Vec<crate::keys::Binding>,
     pub config_file: String,
     font_lists: (Vec<String>, Vec<String>),
+    /// Installed shells and the shader files beside the config file,
+    /// looked up each time the dialog opens.
+    shells: Vec<(String, String)>,
+    shaders: Vec<String>,
     /// Whether the list of agents is shown beside the panes.
     pub sidebar: bool,
     /// Set while a thread is waiting to wake the window for a status change.
@@ -484,6 +492,8 @@ impl Shell {
             bindings: Vec::new(),
             config_file: String::new(),
             font_lists: Default::default(),
+            shells: Vec::new(),
+            shaders: Vec::new(),
             status_timer: Default::default(),
             sidebar: false,
             notices: Vec::new(),
@@ -1168,6 +1178,8 @@ impl Shell {
         if self.font_lists.1.is_empty() {
             self.font_lists = self.painter.glyphs.families();
         }
+        self.shells = settings::detect_shells();
+        self.shaders = settings::list_shaders(self.config.dir.as_deref());
         self.palette = None;
         self.settings = Some(settings);
     }
@@ -1179,6 +1191,20 @@ impl Shell {
     }
 
     fn settings_done(&mut self) {
+        // "Show in folder": point the file manager at the config file.
+        if self.settings.as_mut().is_some_and(|s| std::mem::take(&mut s.show_file)) {
+            let file = std::path::Path::new(&self.config_file);
+            let shown = if cfg!(windows) && file.exists() {
+                std::process::Command::new("explorer.exe").arg(format!("/select,{}", self.config_file)).spawn().map(drop)
+            } else {
+                let folder = file.parent().unwrap_or(file);
+                let _ = std::fs::create_dir_all(folder);
+                std::process::Command::new(if cfg!(windows) { "explorer.exe" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" }).arg(folder).spawn().map(drop)
+            };
+            if let Err(e) = shown {
+                self.notify(&format!("Could not open the folder of {}: {e}", self.config_file), true);
+            }
+        }
         if self.settings.as_ref().is_some_and(|s| s.closed) {
             self.settings = None;
         }
@@ -1622,7 +1648,7 @@ impl Shell {
                 }
                 // Panes without keyboard focus are dimmed.
                 if several && id != focus {
-                    self.overlay.push(solid(rect, [chrome[0], chrome[1], chrome[2], 0.35]));
+                    self.overlay.push(solid(rect, [chrome[0], chrome[1], chrome[2], self.config.window.dim_inactive]));
                 }
             }
         }

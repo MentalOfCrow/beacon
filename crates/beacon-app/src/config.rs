@@ -45,6 +45,8 @@ pub struct FontConfig {
     pub ui_family: Option<String>,
     /// Terminal font size in logical pixels.
     pub size: f32,
+    /// Height of a terminal line, as a multiple of the font size.
+    pub line_height: f32,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -91,11 +93,15 @@ pub struct WindowConfig {
     pub shader_file: Option<PathBuf>,
     /// Space between the pane's edge and the terminal grid, logical pixels.
     pub padding: f32,
+    /// How much panes without keyboard focus are dimmed, 0.0 to 0.8.
+    pub dim_inactive: f32,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct ThemeConfig {
+    /// A built-in theme to start from; the colours below change it.
+    pub name: Option<String>,
     pub background: Option<Hex>,
     pub foreground: Option<Hex>,
     pub chrome: Option<Hex>,
@@ -106,6 +112,9 @@ pub struct ThemeConfig {
     pub panel: Option<Hex>,
     pub danger: Option<Hex>,
     pub selection: Option<Hex>,
+    /// Single colours of the sixteen that programs ask for by number,
+    /// by the names of [`crate::theme::PALETTE_NAMES`].
+    pub palette: std::collections::BTreeMap<String, Hex>,
 }
 
 fn default_shell() -> String {
@@ -120,13 +129,13 @@ impl Default for Config {
 
 impl Default for FontConfig {
     fn default() -> Self {
-        FontConfig { family: None, ui_family: None, size: 16.0 }
+        FontConfig { family: None, ui_family: None, size: 16.0, line_height: 1.3 }
     }
 }
 
 impl Default for WindowConfig {
     fn default() -> Self {
-        WindowConfig { opacity: 1.0, tab_opacity: 1.0, backdrop: Backdrop::None, shader: false, shader_file: None, padding: 10.0 }
+        WindowConfig { opacity: 1.0, tab_opacity: 1.0, backdrop: Backdrop::None, shader: false, shader_file: None, padding: 10.0, dim_inactive: 0.35 }
     }
 }
 
@@ -162,6 +171,8 @@ impl Config {
         self.window.tab_opacity = self.window.tab_opacity.clamp(0.0, 1.0);
         self.window.padding = self.window.padding.clamp(0.0, 200.0);
         self.font.size = self.font.size.clamp(6.0, 96.0);
+        self.font.line_height = self.font.line_height.clamp(1.0, 2.0);
+        self.window.dim_inactive = self.window.dim_inactive.clamp(0.0, 0.8);
     }
 
     /// The file settings come from: the one named, or the default one.
@@ -200,6 +211,7 @@ impl Config {
 
     pub fn fonts(&self) -> Fonts {
         let mut f = Fonts::platform_default();
+        f.line_height = self.font.line_height;
         if let Some(name) = &self.font.family {
             f.mono = name.clone();
         }
@@ -211,7 +223,8 @@ impl Config {
 
     /// The built-in theme with this file's colours applied.
     pub fn theme(&self) -> Theme {
-        let (mut t, c) = (Theme::midnight(), &self.theme);
+        let c = &self.theme;
+        let mut t = c.name.as_deref().and_then(crate::theme::Preset::find).map_or_else(Theme::midnight, |p| p.theme());
         if let Some(Hex(v)) = c.background {
             t.term_bg = v;
         }
@@ -226,6 +239,11 @@ impl Config {
                 *slot = rgb(v);
             }
         }
+        for (name, slot) in crate::theme::PALETTE_NAMES.iter().zip(&mut t.palette) {
+            if let Some(Hex(v)) = c.palette.get(*name) {
+                *slot = *v;
+            }
+        }
         t
     }
 }
@@ -233,6 +251,14 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_text_colours_change_the_theme() {
+        let c = Config::parse("[theme]\nname = \"ember\"\n[theme.palette]\nred = \"#ff0000\"\nbright-white = \"#fefefe\"\n").unwrap();
+        let (theme, ember) = (c.theme(), crate::theme::Preset::find("ember").unwrap().theme());
+        assert_eq!((theme.palette[1], theme.palette[15]), (0xff0000, 0xfefefe));
+        assert_eq!(theme.palette[2], ember.palette[2], "the rest stays the theme's");
+    }
 
     #[test]
     fn empty_file_gives_defaults() {

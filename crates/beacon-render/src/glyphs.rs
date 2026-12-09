@@ -48,16 +48,18 @@ pub struct Fonts {
     pub mono: String,
     pub ui: String,
     pub icons: String,
+    /// Height of a terminal line, as a multiple of the font size.
+    pub line_height: f32,
 }
 
 impl Fonts {
     pub fn platform_default() -> Self {
         if cfg!(windows) {
-            Fonts { mono: "Cascadia Mono".into(), ui: "Segoe UI Variable".into(), icons: "Segoe Fluent Icons".into() }
+            Fonts { mono: "Cascadia Mono".into(), ui: "Segoe UI Variable".into(), icons: "Segoe Fluent Icons".into(), line_height: 1.3 }
         } else if cfg!(target_os = "macos") {
-            Fonts { mono: "Menlo".into(), ui: "Helvetica Neue".into(), icons: "Apple Symbols".into() }
+            Fonts { mono: "Menlo".into(), ui: "Helvetica Neue".into(), icons: "Apple Symbols".into(), line_height: 1.3 }
         } else {
-            Fonts { mono: "DejaVu Sans Mono".into(), ui: "DejaVu Sans".into(), icons: "DejaVu Sans".into() }
+            Fonts { mono: "DejaVu Sans Mono".into(), ui: "DejaVu Sans".into(), icons: "DejaVu Sans".into(), line_height: 1.3 }
         }
     }
 }
@@ -142,7 +144,7 @@ impl Glyphs {
             let (_, db) = fonts.into_locale_and_db();
             fonts = FontSystem::new_with_locale_and_db(wanted, db);
         }
-        let cell_h = (font_px * 1.3).round();
+        let cell_h = (font_px * families.line_height.clamp(1.0, 2.0)).round();
         let mut buf = Buffer::new(&mut fonts, Metrics::new(font_px, cell_h));
         buf.set_text("M", &Attrs::new().family(Family::Name(&families.mono)), Shaping::Advanced, None);
         buf.shape_until_scroll(&mut fonts, false);
