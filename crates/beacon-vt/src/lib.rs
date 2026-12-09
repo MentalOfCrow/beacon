@@ -118,6 +118,68 @@ impl Terminal {
         Some(String::from_utf8_lossy(bytes).into_owned())
     }
 
+    fn get<T>(&self, what: sys::GhosttyTerminalData, out: &mut T) -> bool {
+        unsafe { sys::ghostty_terminal_get(self.raw, what, out as *mut T as *mut c_void) == sys::GHOSTTY_SUCCESS }
+    }
+
+    /// Scroll the viewport through the scrollback. Negative is up.
+    pub fn scroll_rows(&mut self, delta: isize) {
+        let mut b = sys::GhosttyTerminalScrollViewport { tag: sys::GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA, ..Default::default() };
+        b.value.delta = delta;
+        unsafe { sys::ghostty_terminal_scroll_viewport(self.raw, b) };
+    }
+
+    /// Return the viewport to the live screen.
+    pub fn scroll_to_bottom(&mut self) {
+        let b = sys::GhosttyTerminalScrollViewport { tag: sys::GHOSTTY_TERMINAL_SCROLL_VIEWPORT_BOTTOM, ..Default::default() };
+        unsafe { sys::ghostty_terminal_scroll_viewport(self.raw, b) };
+    }
+
+    /// Scroll position: rows in total, the viewport's first row, and the
+    /// viewport's height in rows.
+    pub fn scrollbar(&self) -> Option<Scrollbar> {
+        let mut sb = sys::GhosttyTerminalScrollbar { total: 0, offset: 0, len: 0 };
+        self.get(sys::GHOSTTY_TERMINAL_DATA_SCROLLBAR, &mut sb).then_some(Scrollbar { total: sb.total, offset: sb.offset, len: sb.len })
+    }
+
+    /// Whether a DEC private mode (`CSI ? n h`) is set.
+    pub fn dec_mode(&self, number: u16) -> bool {
+        let mut q = sys::GhosttyTerminalModeConfig { mode: number & 0x7fff, value: false };
+        self.get(sys::GHOSTTY_TERMINAL_DATA_MODE, &mut q) && q.value
+    }
+
+    /// Whether the running program asked for mouse events.
+    pub fn mouse_tracking(&self) -> bool {
+        let mut on = false;
+        self.get(sys::GHOSTTY_TERMINAL_DATA_MOUSE_TRACKING, &mut on) && on
+    }
+
+    /// Whether the alternate screen (full-screen programs) is showing.
+    pub fn alt_screen(&self) -> bool {
+        let mut screen: sys::GhosttyTerminalScreen = sys::GHOSTTY_TERMINAL_SCREEN_PRIMARY;
+        self.get(sys::GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN, &mut screen) && screen == sys::GHOSTTY_TERMINAL_SCREEN_ALTERNATE
+    }
+
+    /// Bytes to send to the program for pasted `text`: unsafe control
+    /// bytes are stripped, and the text is wrapped in bracketed-paste
+    /// markers when the program enabled them.
+    pub fn encode_paste(&self, text: &str) -> Vec<u8> {
+        let bracketed = self.dec_mode(2004);
+        let mut data = text.as_bytes().to_vec();
+        let mut out = vec![0u8; data.len() + 16];
+        let mut written = 0usize;
+        let mut r = unsafe { sys::ghostty_paste_encode(data.as_mut_ptr().cast(), data.len(), bracketed, out.as_mut_ptr(), out.len(), &mut written) };
+        if r == sys::GHOSTTY_OUT_OF_SPACE {
+            out.resize(written, 0);
+            r = unsafe { sys::ghostty_paste_encode(data.as_mut_ptr().cast(), data.len(), bracketed, out.as_mut_ptr(), out.len(), &mut written) };
+        }
+        if r != sys::GHOSTTY_SUCCESS {
+            return Vec::new();
+        }
+        out.truncate(written);
+        out
+    }
+
     pub fn plain_text(&self) -> Result<String> {
         Ok(String::from_utf8_lossy(&self.format(Format::Plain)?).into_owned())
     }
@@ -407,6 +469,137 @@ pub struct KeyInput<'a> {
 
 /// Turns key events into the bytes the running program expects, following
 /// the terminal's current modes (cursor keys, Kitty keyboard protocol, ...).
+/// Scrollback position, in rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Scrollbar {
+    pub total: u64,
+    pub offset: u64,
+    pub len: u64,
+}
+
+impl Scrollbar {
+    /// Whether the viewport shows the live screen.
+    pub fn at_bottom(&self) -> bool {
+        self.offset + self.len >= self.total
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseAction {
+    Press,
+    Release,
+    Motion,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+    WheelUp,
+    WheelDown,
+}
+
+/// A mouse event in pane pixels (origin at the pane's top-left corner).
+#[derive(Clone, Copy, Debug)]
+pub struct MouseInput {
+    pub action: MouseAction,
+    pub button: Option<MouseButton>,
+    pub mods: u16,
+    pub x: f32,
+    pub y: f32,
+    /// Whether any button is held down (for drag reporting).
+    pub any_pressed: bool,
+}
+
+/// Pane size, cell size and padding, in pixels.
+#[derive(Clone, Copy, Debug)]
+pub struct MouseGeometry {
+    pub width: u32,
+    pub height: u32,
+    pub cell_width: u32,
+    pub cell_height: u32,
+    pub padding: u32,
+}
+
+/// Turns mouse events into the bytes a program asked for via mouse
+/// tracking modes. Keeps the last reported cell to avoid duplicate motion.
+pub struct MouseEncoder {
+    enc: sys::GhosttyMouseEncoder,
+    ev: sys::GhosttyMouseEvent,
+}
+
+impl MouseEncoder {
+    pub fn new() -> Result<Self> {
+        let mut enc: sys::GhosttyMouseEncoder = ptr::null_mut();
+        check(unsafe { sys::ghostty_mouse_encoder_new(ptr::null(), &mut enc) })?;
+        let mut ev: sys::GhosttyMouseEvent = ptr::null_mut();
+        if let Err(e) = check(unsafe { sys::ghostty_mouse_event_new(ptr::null(), &mut ev) }) {
+            unsafe { sys::ghostty_mouse_encoder_free(enc) };
+            return Err(e);
+        }
+        let track = true;
+        unsafe { sys::ghostty_mouse_encoder_set(enc, sys::GHOSTTY_MOUSE_ENCODER_OPT_TRACK_LAST_CELL, &track as *const bool as *const c_void) };
+        Ok(MouseEncoder { enc, ev })
+    }
+
+    /// Append the encoding of `input` to `out`. Appends nothing when the
+    /// program is not tracking this kind of event.
+    pub fn encode(&mut self, term: &Terminal, geometry: MouseGeometry, input: &MouseInput, out: &mut Vec<u8>) -> Result<()> {
+        let action = match input.action {
+            MouseAction::Press => sys::GHOSTTY_MOUSE_ACTION_PRESS,
+            MouseAction::Release => sys::GHOSTTY_MOUSE_ACTION_RELEASE,
+            MouseAction::Motion => sys::GHOSTTY_MOUSE_ACTION_MOTION,
+        };
+        let size = sys::GhosttyMouseEncoderSize {
+            size: std::mem::size_of::<sys::GhosttyMouseEncoderSize>(),
+            screen_width: geometry.width,
+            screen_height: geometry.height,
+            cell_width: geometry.cell_width,
+            cell_height: geometry.cell_height,
+            padding_top: geometry.padding,
+            padding_bottom: geometry.padding,
+            padding_right: geometry.padding,
+            padding_left: geometry.padding,
+        };
+        unsafe {
+            check(sys::ghostty_mouse_encoder_set_from_terminal(self.enc, term.raw))?;
+            check(sys::ghostty_mouse_encoder_set(self.enc, sys::GHOSTTY_MOUSE_ENCODER_OPT_SIZE, &size as *const _ as *const c_void))?;
+            check(sys::ghostty_mouse_encoder_set(self.enc, sys::GHOSTTY_MOUSE_ENCODER_OPT_ANY_BUTTON_PRESSED, &input.any_pressed as *const bool as *const c_void))?;
+            check(sys::ghostty_mouse_event_set_action(self.ev, action))?;
+            match input.button {
+                None => check(sys::ghostty_mouse_event_clear_button(self.ev))?,
+                Some(b) => check(sys::ghostty_mouse_event_set_button(
+                    self.ev,
+                    match b {
+                        MouseButton::Left => sys::GHOSTTY_MOUSE_BUTTON_LEFT,
+                        MouseButton::Right => sys::GHOSTTY_MOUSE_BUTTON_RIGHT,
+                        MouseButton::Middle => sys::GHOSTTY_MOUSE_BUTTON_MIDDLE,
+                        MouseButton::WheelUp => sys::GHOSTTY_MOUSE_BUTTON_FOUR,
+                        MouseButton::WheelDown => sys::GHOSTTY_MOUSE_BUTTON_FIVE,
+                    },
+                ))?,
+            }
+            check(sys::ghostty_mouse_event_set_mods(self.ev, input.mods as sys::GhosttyMods))?;
+            check(sys::ghostty_mouse_event_set_position(self.ev, sys::GhosttyMousePosition { x: input.x, y: input.y }))?;
+        }
+        let mut buf = [0u8; 64];
+        let mut written = 0usize;
+        check(unsafe { sys::ghostty_mouse_encoder_encode(self.enc, self.ev, buf.as_mut_ptr(), buf.len(), &mut written) })?;
+        out.extend_from_slice(&buf[..written.min(buf.len())]);
+        Ok(())
+    }
+}
+
+impl Drop for MouseEncoder {
+    fn drop(&mut self) {
+        unsafe {
+            sys::ghostty_mouse_event_free(self.ev);
+            sys::ghostty_mouse_encoder_free(self.enc);
+        }
+    }
+}
+
 pub struct KeyEncoder {
     enc: sys::GhosttyKeyEncoder,
     ev: sys::GhosttyKeyEvent,
@@ -501,6 +694,54 @@ mod tests {
         assert_eq!(seen[1].3, Some(Rgb { r: 10, g: 20, b: 30 }));
         assert_eq!(seen[2].2, "ç");
         assert_eq!(seen[2].4, Some(Rgb { r: 1, g: 2, b: 3 }));
+    }
+
+    #[test]
+    fn scrollback_moves_the_viewport() {
+        let mut t = Terminal::new(20, 4).unwrap();
+        for i in 0..30 {
+            t.write(format!("line {i}\r\n").as_bytes());
+        }
+        let live = t.scrollbar().unwrap();
+        assert!(live.at_bottom() && live.total > live.len, "{live:?}");
+        t.scroll_rows(-5);
+        let up = t.scrollbar().unwrap();
+        assert_eq!(up.offset + 5, live.offset);
+        assert!(!up.at_bottom());
+        t.scroll_to_bottom();
+        assert!(t.scrollbar().unwrap().at_bottom());
+    }
+
+    #[test]
+    fn paste_is_bracketed_only_when_requested() {
+        let mut t = Terminal::new(20, 4).unwrap();
+        assert_eq!(t.encode_paste("a\nb"), b"a\rb");
+        assert_eq!(t.encode_paste("x\x1b[31my"), b"x [31my", "escape is neutralised");
+        t.write(b"\x1b[?2004h");
+        assert!(t.dec_mode(2004));
+        assert_eq!(t.encode_paste("hi"), b"\x1b[200~hi\x1b[201~");
+    }
+
+    #[test]
+    fn mouse_is_reported_only_when_tracked() {
+        let mut t = Terminal::new(80, 24).unwrap();
+        let mut enc = MouseEncoder::new().unwrap();
+        let geo = MouseGeometry { width: 800, height: 480, cell_width: 10, cell_height: 20, padding: 0 };
+        let click = MouseInput { action: MouseAction::Press, button: Some(MouseButton::Left), mods: 0, x: 25.0, y: 45.0, any_pressed: true };
+        let mut out = Vec::new();
+        enc.encode(&t, geo, &click, &mut out).unwrap();
+        assert!(out.is_empty() && !t.mouse_tracking());
+        t.write(b"\x1b[?1000h\x1b[?1006h");
+        assert!(t.mouse_tracking());
+        enc.encode(&t, geo, &click, &mut out).unwrap();
+        assert_eq!(out, b"\x1b[<0;3;3M", "SGR press at column 3, row 3");
+        out.clear();
+        let wheel = MouseInput { action: MouseAction::Press, button: Some(MouseButton::WheelUp), ..click };
+        enc.encode(&t, geo, &wheel, &mut out).unwrap();
+        assert_eq!(out, b"\x1b[<64;3;3M");
+        assert!(!t.alt_screen());
+        t.write(b"\x1b[?1049h");
+        assert!(t.alt_screen());
     }
 
     #[test]

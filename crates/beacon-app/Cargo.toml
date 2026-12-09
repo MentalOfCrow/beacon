@@ -22,3 +22,4 @@ png = "0.18.1"
 beacon-ui.workspace = true
 serde = { version = "1.0.230", features = ["derive"] }
 toml = "1.2.3"
+arboard = { version = "3.7.0", default-features = false }

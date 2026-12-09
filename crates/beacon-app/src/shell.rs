@@ -6,7 +6,7 @@ use crate::{config::Config, theme::Theme};
 use beacon_pty::{Pty, SpawnOptions};
 use beacon_render::{Font, Instance, PaneDraw, PaneSurface, Painter, Renderer};
 use beacon_ui::{self as ui, El, Frame, Id, TextInput};
-use beacon_vt::{KeyEncoder, KeyInput, RenderState, Terminal};
+use beacon_vt::{KeyAction, KeyEncoder, KeyInput, MouseAction, MouseButton, MouseEncoder, MouseGeometry, MouseInput, RenderState, Terminal, mods, sys};
 use std::{
     io::{Read, Write},
     sync::{Arc, mpsc},
@@ -65,6 +65,7 @@ pub struct Session {
     pub term: Terminal,
     frame: RenderState,
     keys: KeyEncoder,
+    mouse: MouseEncoder,
     pub pty: Pty,
     writer: Box<dyn Write + Send>,
     rx: mpsc::Receiver<Vec<u8>>,
@@ -94,7 +95,7 @@ impl Session {
         });
         let mut term = Terminal::new(grid.0, grid.1).map_err(std::io::Error::other)?;
         term.write(format!("\x1b]10;#{:06x}\x07\x1b]11;#{:06x}\x07", theme.term_fg, theme.term_bg).as_bytes());
-        Ok(Session { term, frame: RenderState::new().map_err(std::io::Error::other)?, keys: KeyEncoder::new().map_err(std::io::Error::other)?, pty, writer, rx, grid })
+        Ok(Session { term, frame: RenderState::new().map_err(std::io::Error::other)?, keys: KeyEncoder::new().map_err(std::io::Error::other)?, mouse: MouseEncoder::new().map_err(std::io::Error::other)?, pty, writer, rx, grid })
     }
 
     /// Feed pending PTY output to the terminal. Returns true if any arrived.
@@ -118,8 +119,28 @@ impl Session {
     pub fn key(&mut self, input: &KeyInput<'_>) {
         let mut bytes = Vec::new();
         if self.keys.encode(&self.term, input, &mut bytes).is_ok() && !bytes.is_empty() {
+            self.term.scroll_to_bottom(); // typing returns to the live screen
             let _ = self.writer.write_all(&bytes);
         }
+    }
+
+    /// Send clipboard text to the program, bracketed if it asked for that.
+    fn paste(&mut self, text: &str) {
+        let bytes = self.term.encode_paste(text);
+        if !bytes.is_empty() {
+            self.term.scroll_to_bottom();
+            let _ = self.writer.write_all(&bytes);
+        }
+    }
+
+    /// Report a mouse event to the program. Returns true if it wanted it.
+    fn mouse(&mut self, geometry: MouseGeometry, input: &MouseInput) -> bool {
+        let mut bytes = Vec::new();
+        if self.mouse.encode(&self.term, geometry, input, &mut bytes).is_err() || bytes.is_empty() {
+            return false;
+        }
+        let _ = self.writer.write_all(&bytes);
+        true
     }
 
     /// Send text that did not come from a key press (input method commit).
@@ -171,6 +192,12 @@ pub struct Shell {
     frame: Frame,
     overlay_frame: Frame,
     pub pointer: Option<(f32, f32)>,
+    /// Where the terminal pane was drawn in the last frame.
+    pane_rect: ui::Rect,
+    /// Mouse buttons currently held down over the pane.
+    buttons_down: u32,
+    /// Fraction of a row left over from smooth wheel scrolling.
+    wheel_rest: f32,
     pub shader_on: bool,
     /// Opacity of the window and terminal background, 0.0 to 1.0.
     pub opacity: f32,
@@ -201,6 +228,9 @@ impl Shell {
             frame: Frame::default(),
             overlay_frame: Frame::default(),
             pointer: None,
+            pane_rect: ui::Rect::default(),
+            buttons_down: 0,
+            wheel_rest: 0.0,
             shader_on: config.window.shader,
             opacity: config.window.opacity,
             tab_opacity: config.window.tab_opacity,
@@ -267,6 +297,86 @@ impl Shell {
             changed = true;
         }
         changed
+    }
+
+    // -------------------------------------------------------------- mouse
+
+    /// The pointer position relative to the pane, if it is over the pane
+    /// and nothing modal covers it.
+    fn pane_pointer(&self) -> Option<(f32, f32)> {
+        let (x, y) = self.pointer?;
+        (self.palette.is_none() && self.pane_rect.contains(x, y)).then_some((x - self.pane_rect.x, y - self.pane_rect.y))
+    }
+
+    fn mouse_geometry(&self) -> MouseGeometry {
+        let m = self.painter.glyphs.metrics;
+        MouseGeometry { width: self.pane_rect.w as u32, height: self.pane_rect.h as u32, cell_width: m.w as u32, cell_height: m.h as u32, padding: (self.padding * self.scale).round() as u32 }
+    }
+
+    /// A button press, release or pointer motion. Returns true if the
+    /// running program asked for mouse events and received this one.
+    /// Holding Shift keeps the mouse for Beacon itself.
+    pub fn mouse(&mut self, action: MouseAction, button: Option<MouseButton>, mod_bits: u16) -> bool {
+        match action {
+            MouseAction::Press => self.buttons_down += 1,
+            MouseAction::Release => self.buttons_down = self.buttons_down.saturating_sub(1),
+            MouseAction::Motion => {}
+        }
+        let Some((x, y)) = self.pane_pointer() else { return false };
+        if mod_bits & mods::SHIFT != 0 {
+            return false;
+        }
+        let (geometry, any_pressed) = (self.mouse_geometry(), self.buttons_down > 0);
+        let Some(s) = self.active_session() else { return false };
+        s.term.mouse_tracking() && s.mouse(geometry, &MouseInput { action, button, mods: mod_bits, x, y, any_pressed })
+    }
+
+    /// The wheel turned by `rows` (positive is up, towards older output).
+    /// Goes to the program if it tracks the mouse, becomes arrow keys in
+    /// full-screen programs that ask for that, and otherwise scrolls the
+    /// scrollback.
+    pub fn wheel(&mut self, rows: f32, mod_bits: u16) {
+        let Some((x, y)) = self.pane_pointer() else { return };
+        let total = rows + self.wheel_rest;
+        let steps = total.trunc();
+        self.wheel_rest = total - steps;
+        let (steps, up) = ((steps.abs() as usize).min(50), steps > 0.0);
+        if steps == 0 {
+            return;
+        }
+        let geometry = self.mouse_geometry();
+        let Some(s) = self.active_session() else { return };
+        if s.term.mouse_tracking() && mod_bits & mods::SHIFT == 0 {
+            let button = Some(if up { MouseButton::WheelUp } else { MouseButton::WheelDown });
+            for _ in 0..steps {
+                s.mouse(geometry, &MouseInput { action: MouseAction::Press, button, mods: mod_bits, x, y, any_pressed: false });
+            }
+        } else if s.term.alt_screen() && s.term.dec_mode(1007) {
+            let key = if up { sys::GHOSTTY_KEY_ARROW_UP } else { sys::GHOSTTY_KEY_ARROW_DOWN };
+            for _ in 0..steps {
+                s.key(&KeyInput { key, action: KeyAction::Press, mods: 0, consumed_mods: 0, text: None, unshifted: '\0' });
+            }
+        } else {
+            s.term.scroll_rows(if up { -(steps as isize) } else { steps as isize });
+        }
+    }
+
+    /// Scroll the scrollback by whole pages (negative is up).
+    pub fn scroll_pages(&mut self, pages: isize) {
+        if let Some(s) = self.active_session() {
+            let rows = (s.grid.1 as isize - 1).max(1);
+            s.term.scroll_rows(pages * rows);
+        }
+    }
+
+    /// Paste text into whatever has keyboard focus.
+    pub fn paste(&mut self, text: &str) {
+        if let Some(p) = &mut self.palette {
+            p.input.insert(&text.replace(['\r', '\n'], " "));
+            p.selected = 0;
+        } else if let Some(s) = self.active_session() {
+            s.paste(text);
+        }
     }
 
     // ------------------------------------------------------------ palette
@@ -481,13 +591,27 @@ impl Shell {
         self.chrome.clear();
         let chrome_pointer = if self.palette.is_some() { None } else { self.pointer };
         self.frame = ui::render(&tree, window, chrome_pointer, &mut self.painter.glyphs, &mut self.chrome);
+        let pane_rect = self.frame.slot(ID_PANE).unwrap_or_default();
+        self.pane_rect = pane_rect;
         self.overlay.clear();
+
+        // Scrollbar thumb, shown while there is scrollback to move through.
+        if let Some(sb) = self.tabs.get(self.active).and_then(|t| t.session.term.scrollbar())
+            && sb.total > sb.len
+        {
+            let s = self.scale;
+            let track = pane_rect.h - 8.0 * s;
+            let thumb = (track * sb.len as f32 / sb.total as f32).max(24.0 * s).min(track);
+            let y = pane_rect.y + 4.0 * s + (track - thumb) * sb.offset as f32 / (sb.total - sb.len) as f32;
+            let alpha = if sb.at_bottom() { 0.25 } else { 0.6 };
+            let c = self.theme.text_dim;
+            self.overlay.push(Instance { pos: [pane_rect.x + pane_rect.w - 9.0 * s, y.round()], size: [5.0 * s, thumb.round()], uv_pos: [2.5 * s, 0.0], uv_size: [0.0; 2], color: [c[0], c[1], c[2], alpha], kind: beacon_render::KIND_ROUNDED });
+        }
         self.overlay_frame = Frame::default();
         if let Some(p) = &self.palette {
             let tree = self.palette_tree(p);
             self.overlay_frame = ui::render(&tree, window, self.pointer, &mut self.painter.glyphs, &mut self.overlay);
         }
-        let pane_rect = self.frame.slot(ID_PANE).unwrap_or_default();
         let pane_size = (pane_rect.w.max(1.0) as u32, pane_rect.h.max(1.0) as u32);
 
         // 2. Active terminal: fit the grid to the pane and paint its cells.

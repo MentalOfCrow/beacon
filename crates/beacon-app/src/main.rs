@@ -3,7 +3,7 @@
 //!   beacon                       interactive window
 //!   beacon --snapshot out.png    headless: render one frame of the whole window and save it
 //!     [--cmd "<command line>"] [--wait-ms N] [--size WxH] [--tabs N] [--active N]
-//!     [--hover X,Y] [--shader on|off] [--feed file] [--palette "query"]
+//!     [--hover X,Y] [--shader on|off] [--feed file] [--palette "query"] [--scroll rows]
 //!
 //! Settings come from the config file (see config.example.toml);
 //! `--config <file>` picks another one and `--config-path` prints the
@@ -16,7 +16,9 @@
 //!
 //! Shortcuts (temporary, until keybindings are configurable):
 //!   Ctrl+Shift+P command palette, Ctrl+Shift+T new tab, Ctrl+Shift+W close tab, Ctrl+Tab / Ctrl+Shift+Tab switch,
-//!   F12 toggle the post-process shader.
+//!   F12 toggle the post-process shader, Ctrl+Shift+V or Shift+Insert paste,
+//!   Shift+PageUp / Shift+PageDown scroll. Hold Shift to keep the mouse from
+//!   a program that tracks it.
 
 mod config;
 mod keymap;
@@ -34,7 +36,7 @@ use std::{
 };
 use winit::{
     application::ApplicationHandler,
-    event::{ElementState, Ime, MouseButton, WindowEvent},
+    event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent},
     event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy},
     keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey},
     platform::modifier_supplement::KeyEventExtModifierSupplement,
@@ -63,6 +65,8 @@ struct SnapshotArgs {
     feed: Option<Vec<u8>>,
     /// Open the command palette with this query typed in.
     palette: Option<String>,
+    /// Rows to scroll up into the scrollback before the final frame.
+    scroll: isize,
     config: Config,
 }
 
@@ -106,6 +110,11 @@ fn snapshot(a: SnapshotArgs) {
             shell.pump();
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+    if a.scroll != 0
+        && let Some(s) = shell.active_session()
+    {
+        s.term.scroll_rows(-a.scroll);
     }
     if let Some(query) = &a.palette {
         shell.toggle_palette();
@@ -181,6 +190,20 @@ struct App {
     modifiers: ModifiersState,
     last_title_click: Option<Instant>,
     started: Instant,
+}
+
+fn mod_bits(modifiers: ModifiersState) -> u16 {
+    let mut m = 0;
+    for (on, bit) in [(modifiers.shift_key(), mods::SHIFT), (modifiers.control_key(), mods::CTRL), (modifiers.alt_key(), mods::ALT), (modifiers.super_key(), mods::SUPER)] {
+        if on {
+            m |= bit;
+        }
+    }
+    m
+}
+
+fn clipboard_text() -> Option<String> {
+    arboard::Clipboard::new().and_then(|mut c| c.get_text()).ok().filter(|t| !t.is_empty())
 }
 
 /// Translate a winit key event into libghostty's terms.
@@ -388,6 +411,7 @@ impl ApplicationHandler<()> for App {
                 let border = 6.0 * g.window.scale_factor() as f32;
                 let dir = if g.window.is_maximized() { None } else { resize_direction(pos, (g.config.width, g.config.height), border) };
                 g.window.set_cursor(dir.map(resize_cursor).unwrap_or(CursorIcon::Default));
+                g.shell.mouse(beacon_vt::MouseAction::Motion, None, mod_bits(self.modifiers));
                 g.window.request_redraw();
             }
             WindowEvent::CursorLeft { .. } => {
@@ -405,7 +429,27 @@ impl ApplicationHandler<()> for App {
                 }
                 if let Some(action) = g.shell.action_at(pos.0, pos.1) {
                     self.perform(el, action);
+                } else {
+                    g.shell.mouse(beacon_vt::MouseAction::Press, Some(beacon_vt::MouseButton::Left), mod_bits(self.modifiers));
                 }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let button = match button {
+                    MouseButton::Left => beacon_vt::MouseButton::Left,
+                    MouseButton::Right => beacon_vt::MouseButton::Right,
+                    MouseButton::Middle => beacon_vt::MouseButton::Middle,
+                    _ => return,
+                };
+                let action = if state == ElementState::Pressed { beacon_vt::MouseAction::Press } else { beacon_vt::MouseAction::Release };
+                g.shell.mouse(action, Some(button), mod_bits(self.modifiers));
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let rows = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y * 3.0,
+                    MouseScrollDelta::PixelDelta(p) => p.y as f32 / g.shell.painter.glyphs.metrics.h,
+                };
+                g.shell.wheel(rows, mod_bits(self.modifiers));
+                g.window.request_redraw();
             }
             WindowEvent::Ime(Ime::Commit(text)) => {
                 g.shell.text(&text);
@@ -455,6 +499,23 @@ impl ApplicationHandler<()> for App {
                     let shortcut = match event.physical_key {
                         PhysicalKey::Code(KeyCode::KeyT) if ctrl && shift => Some(Action::NewTab),
                         PhysicalKey::Code(KeyCode::KeyW) if ctrl && shift => Some(Action::CloseTab(g.shell.active)),
+                        PhysicalKey::Code(KeyCode::KeyV) if ctrl && shift => {
+                            if let Some(text) = clipboard_text() {
+                                g.shell.paste(&text);
+                            }
+                            return;
+                        }
+                        PhysicalKey::Code(KeyCode::Insert) if shift && !ctrl => {
+                            if let Some(text) = clipboard_text() {
+                                g.shell.paste(&text);
+                            }
+                            return;
+                        }
+                        PhysicalKey::Code(code @ (KeyCode::PageUp | KeyCode::PageDown)) if shift && !ctrl => {
+                            g.shell.scroll_pages(if code == KeyCode::PageUp { -1 } else { 1 });
+                            g.window.request_redraw();
+                            return;
+                        }
                         PhysicalKey::Code(KeyCode::Tab) if ctrl => {
                             g.shell.next_tab(if shift { -1 } else { 1 });
                             g.window.request_redraw();
@@ -546,6 +607,7 @@ fn main() {
             hover: get("--hover").and_then(|s| pair(s, ',')),
             feed: get("--feed").map(|p| std::fs::read(p).expect("read --feed file")),
             palette: get("--palette"),
+            scroll: get("--scroll").and_then(|s| s.parse().ok()).unwrap_or(0),
             config,
         });
         return;
