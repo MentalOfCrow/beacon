@@ -3,27 +3,28 @@
 //!   beacon                       interactive window
 //!   beacon --snapshot out.png    headless: render one frame of the whole window and save it
 //!     [--cmd "<command line>"] [--wait-ms N] [--size WxH] [--tabs N] [--active N]
-//!     [--hover X,Y] [--shader on|off] [--feed file]
+//!     [--hover X,Y] [--shader on|off] [--feed file] [--palette "query"]
 //!
 //! Shortcuts (temporary, until keybindings are configurable):
-//!   Ctrl+Shift+T new tab, Ctrl+Shift+W close tab, Ctrl+Tab / Ctrl+Shift+Tab switch,
+//!   Ctrl+Shift+P command palette, Ctrl+Shift+T new tab, Ctrl+Shift+W close tab, Ctrl+Tab / Ctrl+Shift+Tab switch,
 //!   F12 toggle the post-process shader.
 
 mod keymap;
 mod shell;
+mod theme;
 
 use beacon_render::Renderer;
 use beacon_vt::{KeyAction, KeyInput, mods};
-use shell::{Action, Shell};
+use shell::{Action, EditKey, Shell};
 use std::{
     sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
 use winit::{
     application::ApplicationHandler,
-    event::{ElementState, MouseButton, WindowEvent},
+    event::{ElementState, Ime, MouseButton, WindowEvent},
     event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy},
-    keyboard::{Key, KeyCode, ModifiersState, PhysicalKey},
+    keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey},
     platform::modifier_supplement::KeyEventExtModifierSupplement,
     window::{CursorIcon, ResizeDirection, Window, WindowId},
 };
@@ -50,6 +51,8 @@ struct SnapshotArgs {
     shader: bool,
     /// Bytes fed straight to the active terminal, bypassing the PTY.
     feed: Option<Vec<u8>>,
+    /// Open the command palette with this query typed in.
+    palette: Option<String>,
 }
 
 fn snapshot(a: SnapshotArgs) {
@@ -93,6 +96,10 @@ fn snapshot(a: SnapshotArgs) {
             shell.pump();
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+    if let Some(query) = &a.palette {
+        shell.toggle_palette();
+        shell.text(query);
     }
     let t = Instant::now();
     shell.render(&device, &queue, &mut renderer, &view, a.size, 0.0);
@@ -223,7 +230,14 @@ fn resize_cursor(dir: ResizeDirection) -> CursorIcon {
 impl App {
     fn perform(&mut self, el: &ActiveEventLoop, action: Action) {
         let Some(g) = &mut self.gfx else { return };
+        if action != Action::TogglePalette {
+            g.shell.palette = None; // running anything dismisses the palette
+        }
         match action {
+            Action::TogglePalette => g.shell.toggle_palette(),
+            Action::NextTab => g.shell.next_tab(1),
+            Action::PrevTab => g.shell.next_tab(-1),
+            Action::ToggleShader => g.shell.shader_on = !g.shell.shader_on,
             Action::NewTab => g.shell.new_tab(None),
             Action::SelectTab(i) => g.shell.select(i),
             Action::CloseTab(i) => g.shell.close_tab(i),
@@ -261,6 +275,7 @@ impl ApplicationHandler<()> for App {
             attrs = attrs.with_undecorated_shadow(true);
         }
         let window = Arc::new(el.create_window(attrs).unwrap());
+        window.set_ime_allowed(true);
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let surface = instance.create_surface(window.clone()).unwrap();
         let (adapter, device, queue) = pollster::block_on(device(&instance, Some(&surface)));
@@ -335,9 +350,51 @@ impl ApplicationHandler<()> for App {
                     self.perform(el, action);
                 }
             }
+            WindowEvent::Ime(Ime::Commit(text)) => {
+                g.shell.text(&text);
+                g.window.request_redraw();
+            }
+            WindowEvent::Ime(Ime::Preedit(text, _)) => {
+                g.shell.preedit(&text);
+                g.window.request_redraw();
+            }
             WindowEvent::KeyboardInput { event, .. } => {
+                let (ctrl, shift) = (self.modifiers.control_key(), self.modifiers.shift_key());
+                if event.state == ElementState::Pressed && ctrl && shift && event.physical_key == PhysicalKey::Code(KeyCode::KeyP) {
+                    self.perform(el, Action::TogglePalette);
+                    return;
+                }
+                if g.shell.palette.is_some() {
+                    // The palette has keyboard focus; nothing reaches the terminal.
+                    if event.state != ElementState::Pressed {
+                        return;
+                    }
+                    let key = match &event.logical_key {
+                        Key::Named(NamedKey::Escape) => Some(EditKey::Escape),
+                        Key::Named(NamedKey::Enter) => Some(EditKey::Enter),
+                        Key::Named(NamedKey::ArrowUp) => Some(EditKey::Up),
+                        Key::Named(NamedKey::ArrowDown) => Some(EditKey::Down),
+                        Key::Named(NamedKey::ArrowLeft) => Some(EditKey::Left),
+                        Key::Named(NamedKey::ArrowRight) => Some(EditKey::Right),
+                        Key::Named(NamedKey::Home) => Some(EditKey::Home),
+                        Key::Named(NamedKey::End) => Some(EditKey::End),
+                        Key::Named(NamedKey::Backspace) => Some(EditKey::Backspace),
+                        Key::Named(NamedKey::Delete) => Some(EditKey::Delete),
+                        _ => None,
+                    };
+                    let mut action = None;
+                    if let Some(key) = key {
+                        action = g.shell.palette_key(key);
+                    } else if let Some(text) = event.text.as_deref().filter(|t| t.chars().all(|c| !c.is_control())) {
+                        g.shell.text(text);
+                    }
+                    g.window.request_redraw();
+                    if let Some(action) = action {
+                        self.perform(el, action);
+                    }
+                    return;
+                }
                 if event.state == ElementState::Pressed {
-                    let (ctrl, shift) = (self.modifiers.control_key(), self.modifiers.shift_key());
                     let shortcut = match event.physical_key {
                         PhysicalKey::Code(KeyCode::KeyT) if ctrl && shift => Some(Action::NewTab),
                         PhysicalKey::Code(KeyCode::KeyW) if ctrl && shift => Some(Action::CloseTab(g.shell.active)),
@@ -404,6 +461,7 @@ fn main() {
             hover: get("--hover").and_then(|s| pair(s, ',')),
             shader: get("--shader").as_deref() == Some("on"),
             feed: get("--feed").map(|p| std::fs::read(p).expect("read --feed file")),
+            palette: get("--palette"),
         });
         return;
     }

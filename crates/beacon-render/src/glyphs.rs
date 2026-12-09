@@ -5,7 +5,7 @@
 //! cell metrics) and UI text runs (a whole string in a proportional font).
 
 use crate::{Instance, KIND_COLOR, KIND_MASK, sprites};
-use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Style, SwashCache, SwashContent, Weight};
+use cosmic_text::{Attrs, Buffer, CacheKey, Family, FontSystem, Metrics, Shaping, Style, SwashCache, SwashContent, Weight};
 use std::collections::HashMap;
 
 pub const ATLAS_SIZE: u32 = 2048;
@@ -77,6 +77,17 @@ struct RunKey {
     bold: bool,
 }
 
+/// One rasterised glyph in the atlas, shared by every run that uses it.
+#[derive(Clone, Copy)]
+struct Raster {
+    left: i32,
+    top: i32,
+    w: u32,
+    h: u32,
+    uv: [f32; 4],
+    kind: u32,
+}
+
 struct Run {
     quads: Vec<GlyphQuad>,
     width: f32,
@@ -91,6 +102,7 @@ pub struct Glyphs {
     pub metrics: CellMetrics,
     cells: HashMap<CellKey, Vec<GlyphQuad>>,
     runs: HashMap<RunKey, Run>,
+    rasters: HashMap<CacheKey, Option<Raster>>,
     curly: Option<GlyphQuad>,
     pixels: Vec<u8>,
     shelf_x: u32,
@@ -122,6 +134,7 @@ impl Glyphs {
             metrics: CellMetrics { w: w.round(), h: cell_h, baseline: baseline.round(), line: (font_px / 14.0).round().max(1.0) },
             cells: HashMap::new(),
             runs: HashMap::new(),
+            rasters: HashMap::new(),
             curly: None,
             pixels: vec![0; (ATLAS_SIZE * ATLAS_SIZE * 4) as usize],
             shelf_x: 1,
@@ -193,7 +206,7 @@ impl Glyphs {
         let mut line_y = px;
         let mut glyphs = Vec::new();
         if let Some(run) = buf.layout_runs().next() {
-            width = run.line_w;
+            width = run.glyphs.iter().map(|g| g.x + g.w).fold(0.0, f32::max);
             line_y = run.line_y;
             glyphs.extend(run.glyphs.iter().map(|g| g.physical((0.0, 0.0), 1.0)));
         }
@@ -201,35 +214,42 @@ impl Glyphs {
 
         let mut quads = Vec::new();
         for phys in glyphs {
-            let Some(image) = self.swash.get_image(&mut self.fonts, phys.cache_key).clone() else { continue };
-            let (w, h) = (image.placement.width, image.placement.height);
-            if w == 0 || h == 0 {
-                continue;
-            }
-            let Some((ax, ay)) = self.alloc(w, h) else { continue };
-            let kind = if matches!(image.content, SwashContent::Color) { KIND_COLOR } else { KIND_MASK };
-            for row in 0..h {
-                for col in 0..w {
-                    let dst = (((ay + row) * ATLAS_SIZE + ax + col) * 4) as usize;
-                    let i = (row * w + col) as usize;
-                    let px = match image.content {
-                        SwashContent::Mask => [255, 255, 255, image.data[i]],
-                        SwashContent::Color => [image.data[i * 4], image.data[i * 4 + 1], image.data[i * 4 + 2], image.data[i * 4 + 3]],
-                        SwashContent::SubpixelMask => [255, 255, 255, image.data[i * 4 + 1]],
-                    };
-                    self.pixels[dst..dst + 4].copy_from_slice(&px);
+            let raster = match self.rasters.get(&phys.cache_key) {
+                Some(r) => *r,
+                None => {
+                    let r = self.raster_glyph(phys.cache_key);
+                    self.rasters.insert(phys.cache_key, r);
+                    r
                 }
-            }
-            quads.push(GlyphQuad {
-                dx: (phys.x + image.placement.left) as f32,
-                dy: base + (phys.y - image.placement.top) as f32,
-                w: w as f32,
-                h: h as f32,
-                uv: Self::uv(ax, ay, w, h),
-                kind,
-            });
+            };
+            let Some(r) = raster else { continue };
+            quads.push(GlyphQuad { dx: (phys.x + r.left) as f32, dy: base + (phys.y - r.top) as f32, w: r.w as f32, h: r.h as f32, uv: r.uv, kind: r.kind });
         }
         (quads, width)
+    }
+
+    /// Rasterise one glyph into the atlas. None for blank glyphs or a full atlas.
+    fn raster_glyph(&mut self, key: CacheKey) -> Option<Raster> {
+        let image = self.swash.get_image(&mut self.fonts, key).clone()?;
+        let (w, h) = (image.placement.width, image.placement.height);
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let (ax, ay) = self.alloc(w, h)?;
+        let kind = if matches!(image.content, SwashContent::Color) { KIND_COLOR } else { KIND_MASK };
+        for row in 0..h {
+            for col in 0..w {
+                let dst = (((ay + row) * ATLAS_SIZE + ax + col) * 4) as usize;
+                let i = (row * w + col) as usize;
+                let px = match image.content {
+                    SwashContent::Mask => [255, 255, 255, image.data[i]],
+                    SwashContent::Color => [image.data[i * 4], image.data[i * 4 + 1], image.data[i * 4 + 2], image.data[i * 4 + 3]],
+                    SwashContent::SubpixelMask => [255, 255, 255, image.data[i * 4 + 1]],
+                };
+                self.pixels[dst..dst + 4].copy_from_slice(&px);
+            }
+        }
+        Some(Raster { left: image.placement.left, top: image.placement.top, w, h, uv: Self::uv(ax, ay, w, h), kind })
     }
 
     fn rasterize_cell(&mut self, key: &CellKey) -> Vec<GlyphQuad> {

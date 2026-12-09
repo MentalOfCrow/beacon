@@ -107,10 +107,8 @@ impl Canvas {
                 let cov = if in_x && in_y {
                     let d = ((x - ax).powi(2) + (y - ay).powi(2)).sqrt();
                     (t / 2.0 + 0.5 - (d - r).abs()).clamp(0.0, 1.0)
-                } else if !in_y && (x - cx).abs() < t / 2.0 {
-                    1.0 // straight vertical run to the cell edge
-                } else if !in_x && (y - cy).abs() < t / 2.0 {
-                    1.0 // straight horizontal run to the cell edge
+                } else if (!in_y && (x - cx).abs() < t / 2.0) || (!in_x && (y - cy).abs() < t / 2.0) {
+                    1.0 // straight vertical or horizontal run to the cell edge
                 } else {
                     0.0
                 };

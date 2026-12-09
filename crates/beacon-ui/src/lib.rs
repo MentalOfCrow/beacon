@@ -6,6 +6,9 @@
 //! interactive elements and embedded slots (terminal panes) ended up.
 //! Application state lives in the application; this layer keeps none.
 
+mod input;
+pub use input::TextInput;
+
 use beacon_render::{Font, Glyphs, Instance, KIND_ROUNDED, KIND_ROUNDED_STROKE, KIND_SOLID};
 use taffy::prelude::*;
 
@@ -60,6 +63,7 @@ pub struct El {
     text: Option<Text>,
     id: Option<Id>,
     slot: Option<Id>,
+    truncate: bool,
     children: Vec<El>,
 }
 
@@ -181,6 +185,30 @@ impl El {
         self
     }
 
+    pub fn min_w(mut self, px: f32) -> Self {
+        self.style.min_size.width = length(px);
+        self
+    }
+
+    /// Allow the element to get narrower than its content when space runs out.
+    pub fn shrink(mut self) -> Self {
+        self.style.flex_shrink = 1.0;
+        self.style.min_size.width = length(0.0);
+        self
+    }
+
+    /// Centre children across the container's cross axis only.
+    pub fn align_center(mut self) -> Self {
+        self.style.align_items = AlignItems::CENTER;
+        self
+    }
+
+    /// For text: shrink with the available space and end in an ellipsis.
+    pub fn truncate(mut self) -> Self {
+        self.truncate = true;
+        self.shrink()
+    }
+
     pub fn bold(mut self) -> Self {
         if let Some(t) = &mut self.text {
             t.bold = true;
@@ -236,6 +264,22 @@ struct PaintCtx<'a> {
     pointer: Option<(f32, f32)>,
 }
 
+/// The longest prefix of the text that fits `max_w` with an ellipsis.
+fn fit(glyphs: &mut Glyphs, t: &Text, max_w: f32) -> String {
+    let chars: Vec<char> = t.content.chars().collect();
+    let candidate = |n: usize| format!("{}\u{2026}", chars[..n].iter().collect::<String>().trim_end());
+    let (mut lo, mut hi) = (0, chars.len());
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if glyphs.measure(&candidate(mid), t.font, t.px, t.bold).0 <= max_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if lo == 0 && glyphs.measure("\u{2026}", t.font, t.px, t.bold).0 > max_w { String::new() } else { candidate(lo) }
+}
+
 fn paint(ctx: &mut PaintCtx<'_>, el: &El, node: NodeId, ox: f32, oy: f32, inherited_fg: Option<Color>) {
     let l = ctx.tree.layout(node).expect("layout");
     let r = Rect { x: (ox + l.location.x).round(), y: (oy + l.location.y).round(), w: l.size.width.round(), h: l.size.height.round() };
@@ -251,7 +295,13 @@ fn paint(ctx: &mut PaintCtx<'_>, el: &El, node: NodeId, ox: f32, oy: f32, inheri
     }
     let fg = if hovered { el.hover_fg.or(inherited_fg) } else { inherited_fg };
     if let Some(t) = &el.text {
-        ctx.glyphs.push_run(&t.content, t.font, t.px, t.bold, r.x, r.y, fg.unwrap_or(t.color), ctx.out);
+        let fitted;
+        let mut shown = t.content.as_str();
+        if el.truncate && ctx.glyphs.measure(shown, t.font, t.px, t.bold).0 > r.w + 0.5 {
+            fitted = fit(ctx.glyphs, t, r.w);
+            shown = &fitted;
+        }
+        ctx.glyphs.push_run(shown, t.font, t.px, t.bold, r.x, r.y, fg.unwrap_or(t.color), ctx.out);
     }
     if let Some(id) = el.id {
         ctx.frame.hits.push((id, r));
@@ -297,6 +347,15 @@ mod tests {
         assert_eq!(f.hit(10.0, 10.0), Some(1));
         assert_eq!(f.hit(780.0, 10.0), Some(2));
         assert_eq!(f.hit(400.0, 300.0), None);
+    }
+
+    #[test]
+    fn long_text_is_truncated_to_its_box() {
+        let ui = row().child(row().w(90.0).h(30.0).child(text("a very long title that cannot possibly fit", 13.0, rgb(0xffffff)).truncate())).child(spacer());
+        let mut out = Vec::new();
+        render(&ui, (400.0, 30.0), None, &mut glyphs(), &mut out);
+        assert!(!out.is_empty());
+        assert!(out.iter().all(|i| i.pos[0] + i.size[0] <= 91.0), "glyphs stay inside the 90px box");
     }
 
     #[test]
