@@ -32,6 +32,12 @@ shader = false
 # format Ghostty and Shadertoy use (a mainImage function; iChannel0 is the
 # terminal). Relative paths start at this file's directory.
 # shader-file = "shaders/glow.glsl"
+# Or one of the effects that come with Beacon, as "builtin:<name>":
+#   glow, scanlines, amber, green, night, greyscale, vignette, grain, pixels,
+#   reading-line, spotlight, breathe, cursor-trail, cursor-glow, cursor-ripple,
+#   matrix, starfield, aurora, plasma, rain, snow, embers, fireflies, rainbow,
+#   synthwave, underwater, heat-haze, glitch, vhs, hologram
+# shader-file = "builtin:aurora"
 # Space between the pane's edge and the terminal grid.
 padding = 10.0
 # How much split panes without keyboard focus are darkened, 0.0 to 0.8.
@@ -135,3 +141,9 @@ command = "cmd.exe /k claude"
 #
 # "alt+left" = "none"
 # "ctrl+alt+left" = "focus-left"
+
+# Profiles are whole copies of this file, kept in a "profiles" folder beside
+# it. Settings, Profiles saves the settings under a name and loads them
+# back; loading keeps what the settings were as "Last settings".
+# `beacon --profile Work` opens a window with a profile's settings, and
+# changes made in that window go to that profile.

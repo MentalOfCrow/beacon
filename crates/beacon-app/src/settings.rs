@@ -29,6 +29,25 @@ pub struct Edit {
     pub value: Option<Val>,
 }
 
+/// The first key of an [`Edit`] that is no change to the file but
+/// something to do with a profile: `[PROFILE, what, name]`, where what
+/// is "save", "load" or "delete". No key of the file can look like it.
+const PROFILE: &str = "\u{0}profile";
+
+fn profile_edit(what: &str, name: &str) -> Edit {
+    Edit { path: vec![PROFILE.into(), what.into(), name.into()], value: None }
+}
+
+impl Edit {
+    /// What this edit asks to do with which profile, if it is one of those.
+    pub fn profile(&self) -> Option<(&str, &str)> {
+        match self.path.as_slice() {
+            [first, what, name] if first == PROFILE => Some((what, name)),
+            _ => None,
+        }
+    }
+}
+
 /// A value the dialog writes to the config file.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Val {
@@ -130,16 +149,18 @@ pub enum Page {
     Text,
     Terminal,
     Agents,
+    Profiles,
     Keys,
 }
 
 /// Pages in sidebar order: name, icon (Segoe Fluent Icons), and what is on them.
-const PAGES: [(Page, &str, &str, &str); 6] = [
+const PAGES: [(Page, &str, &str, &str); 7] = [
     (Page::Appearance, "Appearance", "\u{E771}", "Theme, window and effects"),
-    (Page::Colors, "Colours", "\u{E790}", "Change single colours of the theme"),
+    (Page::Colors, "Colours", "\u{E790}", "Text colours for folders, links and errors, and the colours of the window"),
     (Page::Text, "Text", "\u{E8D2}", "Fonts and sizes"),
     (Page::Terminal, "Terminal", "\u{E756}", "The shell and how long it lives"),
     (Page::Agents, "Agents", "\u{E99A}", "Coding agents in worktrees of their own"),
+    (Page::Profiles, "Profiles", "\u{E8F1}", "Whole sets of settings, saved under a name"),
     (Page::Keys, "Shortcuts", "\u{E765}", "Keys for every action"),
 ];
 
@@ -240,6 +261,8 @@ enum Field {
     /// The filter of the open drop-down list.
     Filter,
     AgentRepo,
+    /// The name to save a profile under.
+    Profile,
     Color(usize),
 }
 
@@ -329,7 +352,7 @@ impl Drop {
                 let run = |program: &str| if cfg!(windows) { format!("cmd.exe /k {program}") } else { program.to_string() };
                 vec![("Claude Code".to_string(), run("claude")), ("Codex".to_string(), run("codex")), ("Gemini CLI".to_string(), run("gemini")), ("Aider".to_string(), run("aider")), ("A plain shell".to_string(), cx.config.shell.clone())]
             }
-            Drop::Shader => std::iter::once(("Built-in effect".to_string(), String::new())).chain(cx.shaders.iter().map(|file| (file.rsplit(['/', '\\']).next().unwrap_or(file).to_string(), file.clone()))).collect(),
+            Drop::Shader => std::iter::once(("Old monitor".to_string(), String::new())).chain(crate::effects::EFFECTS.iter().map(|e| (e.name.to_string(), format!("{}{}", crate::effects::PREFIX, e.id)))).chain(cx.shaders.iter().map(|file| (file.rsplit(['/', '\\']).next().unwrap_or(file).to_string(), file.clone()))).collect(),
         };
         // What is set by hand is offered too, so it can be chosen again.
         let now = self.value(cx);
@@ -413,6 +436,8 @@ fn pack(c: Color) -> u32 {
 /// Colours are numbered: the entries of [`COLORS`], then the sixteen
 /// text colours of the terminal.
 const TEXT_COLORS: usize = COLORS.len();
+/// What programs mostly print in each of the eight text colours, plain and bright.
+const USES: [&str; 8] = ["shadows", "errors", "programs", "warnings", "folders", "pictures", "links", "text"];
 const ALL_COLORS: usize = TEXT_COLORS + 16;
 
 /// Where colour `i` is set in the config file.
@@ -564,6 +589,12 @@ enum Ctl {
     /// Remove binding number n of the list being shown.
     KeyRemove(usize),
     KeysReset,
+    /// Save the settings under the name typed.
+    ProfileSave,
+    /// Load, save over or delete profile number n of the list.
+    ProfileLoad(usize),
+    ProfileUpdate(usize),
+    ProfileDelete(usize),
     /// Show the config file in the file manager.
     ShowFile,
     ClearSearch,
@@ -593,6 +624,8 @@ pub struct Cx<'a> {
     pub shells: &'a [(String, String)],
     /// Shader files found beside the config file.
     pub shaders: &'a [String],
+    /// The profiles saved beside the settings file.
+    pub profiles: &'a [crate::profiles::Profile],
     /// Where the settings are saved.
     pub file: &'a str,
 }
@@ -646,6 +679,11 @@ pub struct Settings {
     over_list: bool,
     /// The action a shortcut is being recorded for.
     recording: Option<usize>,
+    /// The name typed for a new profile, and what is wrong with it.
+    profile_name: String,
+    profile_problem: Option<&'static str>,
+    /// The profile whose Delete was clicked once.
+    profile_ask: Option<usize>,
     /// The row holding the open picker or list, and whether it was just
     /// opened and should be scrolled into view.
     popup_row: Option<usize>,
@@ -681,6 +719,9 @@ impl Settings {
             list_marked: 0,
             over_list: false,
             recording: None,
+            profile_name: String::new(),
+            profile_problem: None,
+            profile_ask: None,
             popup_row: None,
             reveal: false,
             closed: false,
@@ -724,6 +765,7 @@ impl Settings {
                 Page::Agents => list(&mut st, Drop::Agent),
                 Page::Appearance => list(&mut st, Drop::Shader),
                 Page::Keys => st.recording = Some(1),
+                Page::Profiles => {}
             }
         }
         st
@@ -769,6 +811,7 @@ impl Settings {
             Field::Search => self.query.clone(),
             Field::Filter => String::new(),
             Field::AgentRepo => cx.config.agent.repo.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+            Field::Profile => self.profile_name.clone(),
             Field::Color(i) => format!("#{:06x}", color_now(i, cx.theme)),
         }
     }
@@ -787,6 +830,11 @@ impl Settings {
                 }
                 None => Vec::new(), // not a colour: keep the old one
             },
+            // Kept until Save is pressed: leaving the field saves nothing.
+            Field::Profile => {
+                self.profile_name = text.to_string();
+                Vec::new()
+            }
             Field::Search | Field::Filter => Vec::new(),
         }
     }
@@ -872,7 +920,12 @@ impl Settings {
         if !matches!(ctl, Some(Ctl::KeyAdd(_))) {
             self.recording = None;
         }
-        let Some(ctl) = ctl else { return edits };
+        // A click anywhere else takes back the question about deleting.
+        let mut asked = None;
+        let Some(ctl) = ctl else {
+            self.profile_ask = None;
+            return edits;
+        };
         match ctl {
             Ctl::Scrim | Ctl::Close => self.closed = true,
             Ctl::Panel => {}
@@ -936,6 +989,25 @@ impl Settings {
                 }
             }
             Ctl::KeysReset => edits.push(unset(&["keys"])),
+            Ctl::ProfileSave => {
+                self.profile_problem = crate::profiles::name_problem(&self.profile_name);
+                if self.profile_problem.is_none() {
+                    edits.push(profile_edit("save", self.profile_name.trim()));
+                    self.profile_name.clear();
+                }
+            }
+            Ctl::ProfileLoad(n) | Ctl::ProfileUpdate(n) => {
+                if let Some(profile) = cx.profiles.get(n) {
+                    edits.push(profile_edit(if ctl == Ctl::ProfileLoad(n) { "load" } else { "save" }, &profile.name));
+                }
+            }
+            // Deleting takes a second click on the same button.
+            Ctl::ProfileDelete(n) if self.profile_ask == Some(n) => {
+                if let Some(profile) = cx.profiles.get(n) {
+                    edits.push(profile_edit("delete", &profile.name));
+                }
+            }
+            Ctl::ProfileDelete(n) => asked = Some(n),
             Ctl::ShowFile => self.show_file = true,
             Ctl::ListArea | Ctl::PickerArea => {}
             Ctl::Scroll => {
@@ -945,6 +1017,7 @@ impl Settings {
                 }
             }
         }
+        self.profile_ask = asked;
         edits
     }
 
@@ -1098,6 +1171,11 @@ impl Settings {
                 return Vec::new();
             }
             Some(EditKey::Enter) if field == Field::Filter => return self.choose(self.list_marked, cx),
+            // Enter in the name saves the profile.
+            Some(EditKey::Enter) if field == Field::Profile => {
+                self.commit();
+                return self.act(Some(Ctl::ProfileSave), None, cx);
+            }
             Some(EditKey::Enter) => return self.commit(),
             Some(EditKey::Up) if listing => self.list_marked = self.list_marked.saturating_sub(1),
             Some(EditKey::Down) if listing => self.list_marked = (self.list_marked + 1).min(count.saturating_sub(1)),
@@ -1379,7 +1457,9 @@ impl Settings {
         let control = self.toggle(Toggle::Shader, cx);
         rows.push(self.item("Shader effect", "Post-process the terminal with a shader (F12 switches it too)", control, Some(Slot::Toggle(Toggle::Shader)), cx));
         let control = self.dropdown(Drop::Shader, cx);
-        rows.push(self.item("Shader", "A GLSL file from the shaders folder, or a path you type", control, Some(Slot::Drop(Drop::Shader)), cx));
+        // The effect chosen says what it does.
+        let about = cx.config.window.shader_file.as_deref().and_then(crate::effects::named).flatten().map_or("An effect that comes with Beacon, or a GLSL file of your own", |e| e.about);
+        rows.push(self.item("Shader", about, control, Some(Slot::Drop(Drop::Shader)), cx));
         if self.open == Some(Drop::Shader) {
             self.popup_row = Some(rows.len() - 1);
         }
@@ -1400,21 +1480,15 @@ impl Settings {
 
     fn colors(&mut self, cx: &Cx<'_>) -> Vec<Row> {
         let (s, t) = (cx.s, cx.theme);
-        let mut rows = vec![Self::heading("Window and terminal", cx)];
-        for (i, (_, name, about)) in COLORS.iter().enumerate() {
-            let control = self.color_control(i, cx);
-            rows.push(self.item(name, about, control, Some(Slot::Color(i)), cx));
-            if self.color_open == Some(i) {
-                self.popup_row = Some(rows.len() - 1);
-            }
-        }
+        // First what most people come for: the colours of the text that
+        // programs print, such as folders and links in a listing.
+        let mut rows = vec![Self::heading("Text colours", cx), Self::listing(cx), Self::note("Programs choose among these sixteen colours; which one a folder or a link gets is the program's choice", cx)];
         // The sixteen colours programs print text in: eight to a row,
         // each a tile that opens its colour under the row.
-        rows.push(Self::heading("Text colours", cx));
         for (line, title) in ["Normal", "Bright"].into_iter().enumerate() {
             let first = TEXT_COLORS + line * 8;
             let mut tiles = ui::row().gap(8.0 * s);
-            let mut words = format!("text colours palette ansi sixteen {title}");
+            let mut words = format!("text colours palette ansi sixteen font folders directories files links errors warnings {title}");
             for i in first..first + 8 {
                 let (name, open, changed) = (color_name(i), self.color_open == Some(i), color_set(i, cx.config));
                 words.push(' ');
@@ -1426,10 +1500,12 @@ impl Settings {
                 if changed {
                     caption = caption.child(El::default().w(5.0 * s).h(5.0 * s).radius(2.5 * s).bg(t.accent));
                 }
-                let tile = ui::col().id(self.id(Ctl::Swatch(i))).grow().pad(4.0 * s, 4.0 * s).gap(3.0 * s).radius(7.0 * s).hover_bg(t.hover_strong).border(if open { 2.0 } else { 1.0 }, if open { t.accent } else { t.panel_border }).child(sample).child(caption);
+                // What programs mostly print in it.
+                let usual = ui::row().h(14.0 * s).center().child(ui::text(USES[(i - TEXT_COLORS) % 8], 10.0 * s, t.text_dim).truncate());
+                let tile = ui::col().id(self.id(Ctl::Swatch(i))).grow().pad(4.0 * s, 4.0 * s).gap(3.0 * s).radius(7.0 * s).hover_bg(t.hover_strong).border(if open { 2.0 } else { 1.0 }, if open { t.accent } else { t.panel_border }).child(sample).child(caption).child(usual);
                 tiles = tiles.child(tile);
             }
-            let h = 98.0 * s;
+            let h = 120.0 * s;
             let card = ui::col().h(h - 6.0 * s).pad(14.0 * s, 9.0 * s).gap(7.0 * s).radius(8.0 * s).bg(t.raised).border(1.0, t.panel_border).child(ui::text(title, 12.0 * s, t.text)).child(tiles);
             rows.push(Row { h, el: ui::col().h(h).child(card), words, heading: false, ids: self.ids() });
             if let Some(i) = self.color_open.filter(|i| (first..first + 8).contains(i)) {
@@ -1440,7 +1516,32 @@ impl Settings {
                 self.popup_row = Some(rows.len() - 1);
             }
         }
+        rows.push(Self::heading("Window and terminal", cx));
+        for (i, (_, name, about)) in COLORS.iter().enumerate() {
+            let control = self.color_control(i, cx);
+            rows.push(self.item(name, about, control, Some(Slot::Color(i)), cx));
+            if self.color_open == Some(i) {
+                self.popup_row = Some(rows.len() - 1);
+            }
+        }
         rows
+    }
+
+    /// A file listing as a shell would print it, in the theme's text
+    /// colours: what the tiles below it change.
+    fn listing(cx: &Cx<'_>) -> Row {
+        let (s, t) = (cx.s, cx.theme);
+        let ink = |n: usize| ui::rgb(t.palette[n]);
+        let word = |text: &str, color: ui::Color| ui::text(text, 12.5 * s, color).font(Font::Mono);
+        let plain = ui::rgb(t.term_fg);
+        let lines = [
+            vec![("~/app", ink(4)), (" $ ", ink(2)), ("ls", plain)],
+            vec![("src/", ink(12)), ("  docs/", ink(12)), ("  build.exe", ink(10)), ("  latest", ink(14)), (" -> ", ink(8)), ("build.exe", ink(10)), ("  logo.png", ink(13)), ("  notes.txt", plain)],
+            vec![("error:", ink(9)), (" no such file", plain), ("   warning:", ink(11)), (" unused", plain), ("   # a comment", ink(8))],
+        ];
+        let h = 92.0 * s;
+        let card = ui::col().h(h - 6.0 * s).pad(16.0 * s, 10.0 * s).gap(5.0 * s).radius(8.0 * s).bg(ui::rgb(t.term_bg)).border(1.0, t.panel_border).children(lines.into_iter().map(|line| ui::row().children(line.into_iter().map(|(text, color)| word(text, color)))));
+        Row { h, el: ui::col().h(h).child(card), words: "text colours folders directories files links errors warnings preview listing".into(), heading: false, ids: (0, 0) }
     }
 
     /// The colour picker, which floats under its swatch: a strip of
@@ -1546,6 +1647,39 @@ impl Settings {
         rows
     }
 
+    fn profiles(&mut self, cx: &Cx<'_>) -> Vec<Row> {
+        let (s, t) = (cx.s, cx.theme);
+        let mut rows = vec![Self::heading("Save", cx)];
+        let save = ui::row().gap(8.0 * s).child(self.field(Field::Profile, 220.0 * s, "a name, such as Work", None, cx)).child(self.button(Ctl::ProfileSave, "Save", cx));
+        rows.push(self.item("Save these settings as a profile", "Everything as it is now: theme, colours, fonts, shell, shortcuts", save, None, cx));
+        if let Some(problem) = self.profile_problem {
+            rows.push(Self::note(problem, cx));
+        }
+        rows.push(Self::heading("Saved profiles", cx));
+        if cx.profiles.is_empty() {
+            rows.push(Self::note("No profiles yet. Save one above, then come back to it at any time.", cx));
+        }
+        for (n, profile) in cx.profiles.iter().enumerate() {
+            let last = profile.name == crate::profiles::LAST;
+            let mut buttons = ui::row().gap(8.0 * s);
+            if profile.in_use {
+                buttons = buttons.child(ui::row().h(24.0 * s).pad(9.0 * s, 0.0).radius(12.0 * s).bg(t.selected).child(ui::text("In use", 11.0 * s, t.text)));
+            } else {
+                buttons = buttons.child(self.button(Ctl::ProfileLoad(n), "Load", cx));
+                if !last {
+                    buttons = buttons.child(self.button(Ctl::ProfileUpdate(n), "Save over", cx));
+                }
+            }
+            let asking = self.profile_ask == Some(n);
+            buttons = buttons.child(self.button(Ctl::ProfileDelete(n), if asking { "Really delete?" } else { "Delete" }, cx));
+            let about = if last { "What the settings were before the last profile was loaded" } else if profile.in_use { "The settings are this profile, unchanged" } else { "Load replaces the settings with this profile" };
+            rows.push(self.item(&profile.name, about, buttons, None, cx));
+        }
+        rows.push(Self::note("Loading a profile keeps what the settings were as \u{201c}Last settings\u{201d}.", cx));
+        rows.push(Self::note("beacon --profile Work opens a window on a profile without changing the settings.", cx));
+        rows
+    }
+
     fn keys(&mut self, cx: &Cx<'_>) -> Vec<Row> {
         let (s, t) = (cx.s, cx.theme);
         let reset = self.button(Ctl::KeysReset, "Restore the built-in shortcuts", cx);
@@ -1579,6 +1713,7 @@ impl Settings {
             Page::Text => self.text(cx),
             Page::Terminal => self.terminal(cx),
             Page::Agents => self.agents(cx),
+            Page::Profiles => self.profiles(cx),
             Page::Keys => self.keys(cx),
         }
     }
@@ -1677,7 +1812,7 @@ impl Settings {
             order.push(Ctl::ClearSearch);
         }
         for ctl in rows.iter().flat_map(|r| &self.hits[r.ids.0..r.ids.1]) {
-            let stop = matches!(ctl, Ctl::Theme(_) | Ctl::Toggle(_) | Ctl::Slider(_) | Ctl::Backdrop(_) | Ctl::Choice(..) | Ctl::Field(Field::AgentRepo | Field::Color(_)) | Ctl::Swatch(_) | Ctl::Reset(_) | Ctl::DropOpen(_) | Ctl::KeyAdd(_) | Ctl::KeyRemove(_) | Ctl::KeysReset);
+            let stop = matches!(ctl, Ctl::Theme(_) | Ctl::Toggle(_) | Ctl::Slider(_) | Ctl::Backdrop(_) | Ctl::Choice(..) | Ctl::Field(Field::AgentRepo | Field::Profile | Field::Color(_)) | Ctl::ProfileSave | Ctl::ProfileLoad(_) | Ctl::ProfileUpdate(_) | Ctl::ProfileDelete(_) | Ctl::Swatch(_) | Ctl::Reset(_) | Ctl::DropOpen(_) | Ctl::KeyAdd(_) | Ctl::KeyRemove(_) | Ctl::KeysReset);
             if stop && !order.contains(ctl) {
                 order.push(*ctl);
             }
@@ -1743,6 +1878,7 @@ mod tests {
         all: Vec<String>,
         shells: Vec<(String, String)>,
         shaders: Vec<String>,
+        profiles: Vec<crate::profiles::Profile>,
         fonts: Fonts,
         glyphs: beacon_render::Glyphs,
         frame: Frame,
@@ -1750,7 +1886,7 @@ mod tests {
 
     macro_rules! cx {
         ($r:ident) => {
-            Cx { s: 1.0, theme: &$r.theme, config: &$r.config, window: (1200.0, 780.0), bindings: &$r.bindings, mono_fonts: &$r.mono, all_fonts: &$r.all, fonts: &$r.fonts, shells: &$r.shells, shaders: &$r.shaders, file: "config.toml" }
+            Cx { s: 1.0, theme: &$r.theme, config: &$r.config, window: (1200.0, 780.0), bindings: &$r.bindings, mono_fonts: &$r.mono, all_fonts: &$r.all, fonts: &$r.fonts, shells: &$r.shells, shaders: &$r.shaders, profiles: &$r.profiles, file: "config.toml" }
         };
     }
 
@@ -1769,6 +1905,7 @@ mod tests {
                 all: names(&["Arial", "Cascadia Mono", "Consolas", "Courier New", "Segoe UI"]),
                 shells: vec![("PowerShell 7".into(), "pwsh.exe".into()), ("Command Prompt".into(), "cmd.exe".into())],
                 shaders: names(&["shaders/glow.glsl"]),
+                profiles: Vec::new(),
                 fonts: Fonts::platform_default(),
                 glyphs: beacon_render::Glyphs::new(16.0, Fonts::platform_default()),
                 frame: Frame::default(),
@@ -1921,6 +2058,7 @@ mod tests {
         rig.type_text("#102030");
         // Clicking elsewhere saves the field.
         assert_eq!(rig.click(Ctl::Panel), vec![set(&["theme", "background"], "#102030")]);
+        rig.press_key(EditKey::Escape); // the click landed on a tile and opened its picker
 
         assert!(rig.st.id_of(Ctl::Reset(Slot::Color(0))).is_none(), "nothing to reset while the file sets no colour");
         rig.load("[theme]\nbackground = \"#102030\"\n");
@@ -2022,10 +2160,16 @@ mod tests {
         // The shader list: files of the shaders folder, and the built-in one as "nothing set".
         rig.load("[window]\nshader-file = \"shaders/glow.glsl\"\n");
         rig.click(Ctl::Page(Page::Appearance));
+        // The list is long now, with the effects that come with Beacon: found by typing.
         rig.click(Ctl::DropOpen(Drop::Shader));
-        assert_eq!(rig.click(Ctl::DropPick(0)), vec![unset(&["window", "shader-file"])]);
+        rig.type_text("old monitor");
+        assert_eq!(rig.press_key(EditKey::Enter), vec![unset(&["window", "shader-file"])]);
         rig.click(Ctl::DropOpen(Drop::Shader));
-        assert_eq!(rig.click(Ctl::DropPick(1)), vec![set(&["window", "shader-file"], "shaders/glow.glsl")]);
+        rig.type_text("glow.glsl");
+        assert_eq!(rig.press_key(EditKey::Enter), vec![set(&["window", "shader-file"], "shaders/glow.glsl")]);
+        rig.click(Ctl::DropOpen(Drop::Shader));
+        rig.type_text("synthwave");
+        assert_eq!(rig.press_key(EditKey::Enter), vec![set(&["window", "shader-file"], "builtin:synthwave")]);
     }
 
     #[test]
@@ -2298,6 +2442,40 @@ mod tests {
         assert_eq!(Slider::Opacity.edit(7.0), set(&["window", "opacity"], 1.0));
         assert_eq!(Slider::Padding.edit(12.4), set(&["window", "padding"], 12.0));
         assert_eq!(Slider::FontSize.edit(15.3), set(&["font", "size"], 15.5));
+    }
+
+    #[test]
+    fn profiles_are_saved_loaded_and_deleted_from_their_page() {
+        use crate::profiles::Profile;
+        let ops = |edits: Vec<Edit>| edits.iter().filter_map(|e| e.profile().map(|(what, name)| format!("{what} {name}"))).collect::<Vec<_>>();
+        let mut rig = Rig::new();
+        rig.click(Ctl::Page(Page::Profiles));
+        // A name is needed, and one a file cannot have is refused.
+        assert!(rig.click(Ctl::ProfileSave).is_empty());
+        rig.click(Ctl::Field(Field::Profile));
+        rig.type_text("a/b");
+        assert!(rig.press_key(EditKey::Enter).is_empty());
+        rig.click(Ctl::Field(Field::Profile));
+        for _ in 0..3 {
+            rig.press_key(EditKey::Backspace);
+        }
+        rig.type_text("Work");
+        // Leaving the field saves nothing; the button does.
+        assert!(rig.click(Ctl::Panel).is_empty());
+        assert_eq!(ops(rig.click(Ctl::ProfileSave)), ["save Work"]);
+
+        rig.profiles = vec![Profile { name: "Play".into(), in_use: false }, Profile { name: "Work".into(), in_use: true }];
+        rig.layout();
+        assert!(!rig.shown(Ctl::ProfileLoad(1)), "the one in use has nothing to load");
+        assert_eq!(ops(rig.click(Ctl::ProfileLoad(0))), ["load Play"]);
+        assert_eq!(ops(rig.click(Ctl::ProfileUpdate(0))), ["save Play"]);
+        // Deleting asks once; a click elsewhere takes the question back.
+        assert!(rig.click(Ctl::ProfileDelete(0)).is_empty());
+        assert!(rig.click(Ctl::Panel).is_empty());
+        assert!(rig.click(Ctl::ProfileDelete(0)).is_empty());
+        assert_eq!(ops(rig.click(Ctl::ProfileDelete(0))), ["delete Play"]);
+        // None of this is a change to the file.
+        assert_eq!(apply("", &[profile_edit("save", "Work")]).unwrap(), "");
     }
 
     #[test]

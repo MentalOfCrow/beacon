@@ -1,0 +1,82 @@
+# Beacon roadmap
+
+Beacon is a terminal built on libghostty, with its own interface drawn on
+winit and wgpu. Windows comes first; macOS and Linux follow. It is a closed
+commercial product, so every dependency is permissively licensed and every
+theme and shader is written for Beacon.
+
+Version 0.4.0, December 2026.
+
+## Done
+
+### Terminal
+- libghostty-vt 1.0 for the terminal itself, ConPTY for the shells.
+- Tabs and split panes, resized by dragging, with inactive panes dimmed.
+- Scrollback search with a find bar, and links opened with Ctrl+click
+  (OSC 8 links and plain web and mail addresses).
+- PowerShell and cmd report their directory, so Beacon knows where a pane is.
+- Bell as a flash or a sound, cursor blink, padding.
+
+### Sessions
+- A daemon keeps shells alive when a window closes (protocol version 6).
+- Each window is on a session of its own; sessions are listed, switched,
+  renamed and ended from the title bar or the palette, with a question
+  before one is ended.
+- `beacon --session <name>`, and `beacon ctl` to list, spawn, rename and end.
+
+### Look
+- Window opacity and Windows backdrops (Mica, Acrylic, Tabbed), changed
+  while the window is open.
+- Themes, with every window colour and the sixteen text colours editable.
+- Custom shaders in Shadertoy-style GLSL, and thirty effects that come
+  with Beacon (`shader-file = "builtin:<name>"`).
+- Interface text drawn with DirectWrite, with fallback fonts by language.
+- Resizing a window no longer blinks: its surface is kept as large as the
+  screen and is not remade.
+
+### Settings
+- A Settings dialog that writes the config file as you go: Appearance,
+  Colours, Text, Terminal, Agents, Profiles, Shortcuts, with search.
+- The config file is reloaded when it changes.
+- Profiles: whole sets of settings saved under a name, loaded, saved over
+  and deleted; `beacon --profile <name>`; "Load profile" in the palette.
+- Options set by a command-line flag are marked as such.
+- Shortcuts recorded in the dialog; a command palette.
+
+### Agents
+- Coding agents started in git worktrees of their own, in the directory
+  of the focused pane, with their status in the tab and a notice when one
+  ends.
+- An MCP server over the daemon: list sessions and panes, spawn panes.
+
+## Next
+
+- Try by hand what has only been tested by code and still pictures:
+  session switching, the find bar, links, shader animation, loading a
+  profile in a live window, shell integration with a real PowerShell
+  profile.
+- New tabs and splits open in the directory of the focused pane.
+- Find options: match case, whole words.
+- The find bar lets go of the keyboard while it stays open.
+- The effects that draw behind the text, checked on light themes.
+- `ctl end-session` asks before ending, like the window does.
+
+## Later
+
+- Packaging and an installer for Windows, with updates. Put off for now.
+- macOS and Linux: windowing, native text (Core Text, and FreeType with
+  HarfBuzz), translucency and blur on each.
+- Shell integration for bash, zsh, fish and nushell, and prompt marks to
+  jump between commands.
+- Images in the terminal (Kitty graphics), once libghostty offers them to
+  embedders.
+- A fuller agent workspace: an overview of all agents, their diffs, and
+  merging a worktree back.
+- Importing themes and settings from other terminals.
+- Licensing and the commercial release.
+
+## Known limits
+
+- Links need Ctrl+Shift in programs that track the mouse.
+- cmd's own `PROMPT` is replaced while "Follow the shell's directory" is on.
+- A daemon of an older protocol version is left running after an upgrade.

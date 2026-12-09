@@ -136,16 +136,23 @@ fn start_detached(launch: &Launch) -> io::Result<()> {
 
 async fn open(pipe: &str, launch: Option<&Launch>) -> io::Result<(NamedPipeClient, bool)> {
     let mut started = false;
+    let mut missing = 0;
     for _ in 0..200 {
         match ClientOptions::new().open(pipe) {
             Ok(c) => return Ok((c, started)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound && !started => match launch {
-                Some(launch) => {
-                    start_detached(launch)?;
-                    started = true;
+            // A running daemon has no pipe to offer for a moment each time
+            // it takes a connection, so one miss does not mean it is gone.
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !started => {
+                missing += 1;
+                match launch {
+                    Some(launch) if missing >= 3 => {
+                        start_detached(launch)?;
+                        started = true;
+                    }
+                    Some(_) => {}
+                    None => return Err(e),
                 }
-                None => return Err(e),
-            },
+            }
             Err(_) => {} // not up yet, or every pipe instance is busy
         }
         tokio::time::sleep(Duration::from_millis(25)).await;

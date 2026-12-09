@@ -130,6 +130,8 @@ pub enum Action {
     FindOlder,
     FindNewer,
     FindClose,
+    /// Make the profile at this place in the list the settings.
+    LoadProfile(usize),
     /// List the sessions, to go to one, start one or end one.
     Sessions,
     /// Show a new session in this window, leaving the one it shows running.
@@ -153,7 +155,7 @@ pub enum Action {
 /// What the settings dialog needs to know, from the shell's own fields.
 macro_rules! settings_cx {
     ($s:ident) => {
-        settings::Cx { s: $s.scale, theme: &$s.theme, config: &$s.config, window: ($s.size.0 as f32, $s.size.1 as f32), bindings: &$s.bindings, mono_fonts: &$s.font_lists.0, all_fonts: &$s.font_lists.1, fonts: &$s.fonts, shells: &$s.shells, shaders: &$s.shaders, file: &$s.config_file }
+        settings::Cx { s: $s.scale, theme: &$s.theme, config: &$s.config, window: ($s.size.0 as f32, $s.size.1 as f32), bindings: &$s.bindings, mono_fonts: &$s.font_lists.0, all_fonts: &$s.font_lists.1, fonts: &$s.fonts, shells: &$s.shells, shaders: &$s.shaders, profiles: &$s.profiles, file: &$s.config_file }
     };
 }
 
@@ -513,6 +515,8 @@ pub struct Shell {
     /// looked up each time the dialog opens.
     shells: Vec<(String, String)>,
     shaders: Vec<String>,
+    /// The profiles saved beside the settings file.
+    pub profiles: Vec<crate::profiles::Profile>,
     /// Whether new shells are started in the session daemon.
     keep_shells: bool,
     /// Whether the window has the keyboard; set by the application.
@@ -607,6 +611,7 @@ impl Shell {
             font_lists: Default::default(),
             shells: Vec::new(),
             shaders: Vec::new(),
+            profiles: Vec::new(),
             keep_shells: false,
             window_focused: true,
             rings: 0,
@@ -1655,6 +1660,7 @@ impl Shell {
     // ------------------------------------------------------------ palette
 
     pub fn toggle_palette(&mut self) {
+        self.refresh_profiles();
         self.palette = if self.palette.is_some() { None } else { Some(Palette::default()) };
     }
 
@@ -1671,12 +1677,18 @@ impl Shell {
         }
     }
 
+    /// Look again at which profiles there are and which is in use.
+    pub fn refresh_profiles(&mut self) {
+        self.profiles = if self.config_file.is_empty() { Vec::new() } else { crate::profiles::list(std::path::Path::new(&self.config_file)) };
+    }
+
     fn open_settings(&mut self, settings: Settings) {
         if self.font_lists.1.is_empty() {
             self.font_lists = self.painter.glyphs.families();
         }
         self.shells = settings::detect_shells();
         self.shaders = settings::list_shaders(self.config.dir.as_deref());
+        self.refresh_profiles();
         self.palette = None;
         self.settings = Some(settings);
     }
@@ -1858,6 +1870,7 @@ impl Shell {
         ];
         let mut all: Vec<Entry> = fixed.into_iter().map(|(label, action)| Entry { dot: None, label: label.into(), hint: self.hints.get(&action).cloned().unwrap_or_default(), action }).collect();
         all.extend(self.tabs.iter().enumerate().map(|(i, tab)| Entry { dot: None, label: format!("Go to tab {}: {}", i + 1, tab.title()), hint: String::new(), action: Action::SelectTab(i) }));
+        all.extend(self.profiles.iter().enumerate().filter(|(_, p)| !p.in_use).map(|(i, p)| Entry { dot: None, label: format!("Load profile: {}", p.name), hint: String::new(), action: Action::LoadProfile(i) }));
         all.retain(|e| matches(query, &e.label));
         all
     }

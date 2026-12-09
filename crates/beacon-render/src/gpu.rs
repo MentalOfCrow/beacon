@@ -84,6 +84,16 @@ void main() {
 }
 ";
 
+/// Whether `source` is a custom shader this renderer can use, without a
+/// graphics device: the compiler's complaint when it is not.
+pub fn check_custom_shader(source: &str) -> Result<(), String> {
+    use wgpu::naga;
+    let full = format!("{GLSL_PRELUDE}{source}{GLSL_POSTLUDE}");
+    let module = naga::front::glsl::Frontend::default().parse(&naga::front::glsl::Options::from(naga::ShaderStage::Fragment), &full).map_err(|e| format!("{e:?}"))?;
+    naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).map_err(|e| format!("{e:?}"))?;
+    Ok(())
+}
+
 /// What a custom shader is told about the pane's cursor. Rectangles are
 /// x, y of the top-left corner (y measured up from the pane's bottom),
 /// width and height, in pixels.
@@ -543,6 +553,9 @@ impl Renderer {
                 color_attachments: &[color_attachment(target, [0.0; 4])],
                 ..Default::default()
             });
+            // The target may be larger than what is drawn: a window's
+            // surface kept roomy so that resizing need not remake it.
+            pass.set_viewport(0.0, 0.0, tw, th, 0.0, 1.0);
             pass.set_pipeline(&self.cell_window);
             pass.set_bind_group(0, &self.ui.bind, &[]);
             pass.set_vertex_buffer(0, self.ui.instances.slice(..));

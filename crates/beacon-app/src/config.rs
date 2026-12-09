@@ -249,7 +249,7 @@ impl Config {
     /// The custom shader file, with `~` expanded and relative paths taken
     /// from the config file's directory.
     pub fn shader_path(&self) -> Option<PathBuf> {
-        let file = self.window.shader_file.as_ref()?;
+        let file = self.window.shader_file.as_ref().filter(|file| crate::effects::named(file).is_none())?;
         if let Ok(rest) = file.strip_prefix("~")
             && let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
         {

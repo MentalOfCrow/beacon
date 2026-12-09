@@ -6,6 +6,7 @@
 //!     [--hover X,Y] [--shader on|off] [--feed file] [--palette "query"] [--settings page] [--scroll rows] [--select c1,r1,c2,r2] [--split rdhjkl] [--scale N]
 //!
 //!   beacon --session <name>        a window on the session of that name, made if there is none
+//!   beacon --profile <name>        a window with the settings of that profile (see profiles.rs)
 //!   beacon --daemon [--pipe name]  the session daemon (normally started by a window)
 //!   beacon --end-sessions          end every shell the session daemon holds
 //!   beacon ctl <command>           script the session daemon (see ctl.rs)
@@ -32,12 +33,14 @@
 mod agent;
 mod config;
 mod ctl;
+mod effects;
 mod integration;
 mod keymap;
 mod keys;
 #[cfg(windows)]
 mod mcp;
 mod panes;
+mod profiles;
 mod settings;
 mod shell;
 mod theme;
@@ -48,7 +51,7 @@ use panes::{Dir, Move};
 use shell::{Action, EditKey, Shell};
 use config::Config;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
@@ -79,6 +82,14 @@ async fn device(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>) 
 /// Compile the configured shader file, if any. Problems are reported and
 /// the effect in use stays in place.
 fn load_shader(config: &Config, device: &wgpu::Device, renderer: &mut Renderer) -> Option<String> {
+    // One that comes with the program, by name.
+    if let Some(named) = config.window.shader_file.as_deref().and_then(effects::named) {
+        let result = match named {
+            Some(effect) => renderer.set_custom_shader(device, Some(effect.source)),
+            None => Err("There is no built-in effect of that name.".to_string()),
+        };
+        return result.err().map(|e| format!("Shader {}\n{e}\nThe effect is unchanged.", config.window.shader_file.as_ref().map(|f| f.display().to_string()).unwrap_or_default()));
+    }
     let Some(path) = config.shader_path() else {
         let _ = renderer.set_custom_shader(device, None);
         return None;
@@ -161,7 +172,7 @@ fn snapshot(a: SnapshotArgs) {
     let keymap = Keymap::new(&a.config.keys).0;
     shell.hints = keymap.hints();
     shell.bindings = keymap.bindings();
-    shell.config_file = Config::default_path().map(|p| p.display().to_string()).unwrap_or_default();
+    shell.config_file = Config::path(explicit_config(&std::env::args().collect::<Vec<_>>()).as_deref()).map(|p| p.display().to_string()).unwrap_or_default();
     open_tabs(&mut shell, &a.config);
     println!("tabs at start: {}{}", shell.tabs.len(), if shell.persistent() { " (session daemon)" } else { "" });
     for _ in 1..a.tabs {
@@ -325,6 +336,14 @@ struct Gfx {
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
+    /// The window's size in pixels. The surface can be larger: see `roomy`.
+    size: (u32, u32),
+    /// Whether the surface is kept as large as the screen. Remaking a
+    /// see-through window's surface empties it for a frame, which shows
+    /// as the whole window blinking while it is resized; a surface with
+    /// room to spare is not remade. Only the composition swap chain
+    /// shows a surface at its own size whatever the window's.
+    roomy: bool,
     device: wgpu::Device,
     queue: wgpu::Queue,
     renderer: Renderer,
@@ -460,7 +479,7 @@ impl App {
     /// Read the settings again and apply what can change while running.
     /// A file with mistakes leaves everything as it is.
     fn reload_config(&mut self, quiet: bool) {
-        let mut config = match Config::read(flag(&self.args, "--config").as_deref().map(Path::new)) {
+        let mut config = match Config::read(explicit_config(&self.args).as_deref()) {
             Ok(config) => config,
             Err(e) => return self.report(&format!("{e}\nKeeping the current settings."), true),
         };
@@ -499,12 +518,18 @@ impl App {
     }
 
     fn config_path(&self) -> Option<PathBuf> {
-        Config::path(flag(&self.args, "--config").as_deref().map(Path::new))
+        Config::path(explicit_config(&self.args).as_deref())
     }
 
     /// Make the settings dialog's changes: write them to the config file
     /// and apply the file. The file stays the one place settings live.
-    fn apply_edits(&mut self, edits: Vec<settings::Edit>) {
+    fn apply_edits(&mut self, mut edits: Vec<settings::Edit>) {
+        // What the dialog asks to do with profiles is not a change to the file.
+        let asks: Vec<(String, String)> = edits.iter().filter_map(|e| e.profile().map(|(what, name)| (what.to_string(), name.to_string()))).collect();
+        edits.retain(|e| e.profile().is_none());
+        for (what, name) in asks {
+            self.profile(&what, &name);
+        }
         if edits.is_empty() {
             return;
         }
@@ -531,6 +556,27 @@ impl App {
         self.reload_config(true);
     }
 
+    /// Save the settings as a profile, load one or delete one.
+    fn profile(&mut self, what: &str, name: &str) {
+        let Some(path) = self.config_path() else { return self.report("There is nowhere to save settings on this system.", true) };
+        let result = match what {
+            "save" => profiles::save(&path, name).map(|_| format!("Saved the profile {name}.")),
+            "delete" => profiles::delete(&path, name).map(|_| format!("Deleted the profile {name}.")),
+            _ => profiles::load(&path, name, |text| Config::parse(text).map(|_| ()).map_err(|e| e.to_string())).map(|text| {
+                self.own_write = Some(text);
+                self.reload_config(true);
+                format!("Loaded the profile {name}.")
+            }),
+        };
+        match result {
+            Ok(done) => self.report(&done, false),
+            Err(e) => self.report(&e, true),
+        }
+        if let Some(g) = &mut self.gfx {
+            g.shell.refresh_profiles();
+        }
+    }
+
     /// Draw the window now.
     fn draw(&mut self) {
         let Some(g) = &mut self.gfx else { return };
@@ -545,7 +591,7 @@ impl App {
             }
         };
         let view = frame.texture.create_view(&Default::default());
-        g.shell.render(&g.device, &g.queue, &mut g.renderer, &view, (g.config.width, g.config.height), self.started.elapsed().as_secs_f32());
+        g.shell.render(&g.device, &g.queue, &mut g.renderer, &view, g.size, self.started.elapsed().as_secs_f32());
         g.window.pre_present_notify();
         g.queue.present(frame);
         if g.shell.shader_on || animating {
@@ -626,6 +672,12 @@ impl App {
             Action::FindOlder => g.shell.find_step(true),
             Action::FindNewer => g.shell.find_step(false),
             Action::FindClose => g.shell.close_find(),
+            Action::LoadProfile(n) => {
+                if let Some(name) = g.shell.profiles.get(n).map(|p| p.name.clone()) {
+                    self.profile("load", &name);
+                    return;
+                }
+            }
             Action::Sessions => g.shell.prompt_sessions(),
             Action::NewSession => g.shell.switch_session(beacon_mux::ATTACH_NEW),
             Action::NewNamedSession => {
@@ -725,7 +777,9 @@ impl ApplicationHandler<()> for App {
         let size = window.inner_size();
         let caps = surface.get_capabilities(&adapter);
         let format = caps.formats.iter().copied().find(|f| f.remove_srgb_suffix() == *f).unwrap_or(caps.formats[0]);
-        let mut config = surface.get_default_config(&adapter, size.width.max(1), size.height.max(1)).unwrap();
+        let roomy = cfg!(windows) && adapter.get_info().backend == wgpu::Backend::Dx12 && caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::PreMultiplied);
+        let room = surface_size(&window, (size.width.max(1), size.height.max(1)), roomy, (0, 0));
+        let mut config = surface.get_default_config(&adapter, room.0, room.1).unwrap();
         config.format = format;
         config.present_mode = wgpu::PresentMode::AutoVsync;
         let mut opacity = look.opacity.clamp(0.0, 1.0);
@@ -762,7 +816,7 @@ impl ApplicationHandler<()> for App {
             eprintln!("beacon: {problem}");
             shell.notify(&problem, true);
         }
-        self.gfx = Some(Gfx { window, surface, config, device, queue, renderer, shell });
+        self.gfx = Some(Gfx { window, surface, config, size: (size.width.max(1), size.height.max(1)), roomy, device, queue, renderer, shell });
         // The window was created hidden: draw its first frame, then show
         // it, so it never appears as an empty white rectangle.
         self.draw();
@@ -822,17 +876,23 @@ impl ApplicationHandler<()> for App {
                 if size.width == 0 || size.height == 0 {
                     return;
                 }
-                g.config.width = size.width;
-                g.config.height = size.height;
-                g.surface.configure(&g.device, &g.config);
+                g.size = (size.width, size.height);
+                let room = surface_size(&g.window, g.size, g.roomy, (g.config.width, g.config.height));
+                if room != (g.config.width, g.config.height) {
+                    (g.config.width, g.config.height) = room;
+                    g.surface.configure(&g.device, &g.config);
+                }
                 g.shell.maximized = g.window.is_maximized();
-                g.window.request_redraw();
+                // Draw at the new size now, not at the next turn of the
+                // loop: until a frame is shown the resized surface is
+                // empty, and a see-through window shows that as a flicker.
+                self.draw();
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let pos = (position.x as f32, position.y as f32);
                 g.shell.pointer = Some(pos);
                 let border = 6.0 * g.window.scale_factor() as f32;
-                let dir = if g.window.is_maximized() { None } else { resize_direction(pos, (g.config.width, g.config.height), border) };
+                let dir = if g.window.is_maximized() { None } else { resize_direction(pos, g.size, border) };
                 let over_divider = g.shell.divider_hover().map(|d| if d == Dir::Right { CursorIcon::EwResize } else { CursorIcon::NsResize });
                 g.shell.mouse(beacon_vt::MouseAction::Motion, None, mod_bits(self.modifiers));
                 let over_link = g.shell.over_link().then_some(CursorIcon::Pointer);
@@ -849,7 +909,7 @@ impl ApplicationHandler<()> for App {
                 let Some(pos) = g.shell.pointer else { return };
                 let border = 6.0 * g.window.scale_factor() as f32;
                 if !g.window.is_maximized()
-                    && let Some(dir) = resize_direction(pos, (g.config.width, g.config.height), border)
+                    && let Some(dir) = resize_direction(pos, g.size, border)
                 {
                     let _ = g.window.drag_resize_window(dir);
                     return;
@@ -1009,6 +1069,26 @@ fn flag(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
 }
 
+/// How large to make the surface of a window `size` pixels large, whose
+/// surface is `now`. A roomy surface covers the screen the window is on
+/// and only ever grows; any other is the window's size.
+fn surface_size(window: &Window, size: (u32, u32), roomy: bool, now: (u32, u32)) -> (u32, u32) {
+    if !roomy {
+        return size;
+    }
+    let screen = window.current_monitor().map(|m| m.size()).map_or((0, 0), |s| (s.width, s.height));
+    (size.0.max(screen.0).max(now.0), size.1.max(screen.1).max(now.1))
+}
+
+/// The settings file the command line names: `--config <file>`, or the
+/// profile of `--profile <name>`. None for the usual file.
+fn explicit_config(args: &[String]) -> Option<PathBuf> {
+    flag(args, "--config").map(PathBuf::from).or_else(|| {
+        let name = flag(args, "--profile")?;
+        Some(profiles::dir_for(&Config::default_path()?).join(format!("{name}.toml")))
+    })
+}
+
 /// Settings given on the command line win over the file, also on reload.
 fn apply_flags(config: &mut Config, args: &[String]) {
     let get = |name: &str| flag(args, name);
@@ -1050,7 +1130,7 @@ fn apply_flags(config: &mut Config, args: &[String]) {
 
 /// The files whose changes should reload the settings.
 fn watched_files(config: &Config, args: &[String]) -> Vec<PathBuf> {
-    Config::path(flag(args, "--config").as_deref().map(Path::new)).into_iter().chain(config.shader_path()).collect()
+    Config::path(explicit_config(args).as_deref()).into_iter().chain(config.shader_path()).collect()
 }
 
 /// Whether any of `paths` changed since the last call. A path seen for
@@ -1132,7 +1212,7 @@ fn main() {
     }
     // The file first, then command-line flags on top of it.
     let mut problems = Vec::new();
-    let mut config = Config::read(flag(&args, "--config").as_deref().map(Path::new)).unwrap_or_else(|e| {
+    let mut config = Config::read(explicit_config(&args).as_deref()).unwrap_or_else(|e| {
         problems.push(format!("{e}\nUsing the default settings."));
         Config::default()
     });
