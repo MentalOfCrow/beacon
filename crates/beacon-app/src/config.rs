@@ -99,11 +99,13 @@ pub struct TerminalConfig {
     pub cursor: Cursor,
     pub cursor_blink: bool,
     pub bell: Bell,
+    /// Have PowerShell and cmd report the directory they are in.
+    pub shell_integration: bool,
 }
 
 impl Default for TerminalConfig {
     fn default() -> Self {
-        TerminalConfig { scrollback: 10_000, cursor: Cursor::Block, cursor_blink: false, bell: Bell::Flash }
+        TerminalConfig { scrollback: 10_000, cursor: Cursor::Block, cursor_blink: false, bell: Bell::Flash, shell_integration: true }
     }
 }
 
@@ -316,9 +318,9 @@ mod tests {
     #[test]
     fn terminal_options_are_read() {
         let c = Config::parse("").unwrap();
-        assert_eq!(c.terminal, TerminalConfig { scrollback: 10_000, cursor: Cursor::Block, cursor_blink: false, bell: Bell::Flash });
+        assert_eq!(c.terminal, TerminalConfig { scrollback: 10_000, cursor: Cursor::Block, cursor_blink: false, bell: Bell::Flash, shell_integration: true });
         let c = Config::parse("[terminal]\nscrollback = 99999999\ncursor = \"bar\"\ncursor-blink = true\nbell = \"both\"\n[theme]\nforeground = \"#eeeeee\"\n").unwrap();
-        assert_eq!(c.terminal, TerminalConfig { scrollback: 1_000_000, cursor: Cursor::Bar, cursor_blink: true, bell: Bell::Both });
+        assert_eq!(c.terminal, TerminalConfig { scrollback: 1_000_000, cursor: Cursor::Bar, cursor_blink: true, bell: Bell::Both, shell_integration: true });
         assert_eq!(c.theme().cursor, 0xeeeeee, "the cursor follows the text colour");
         assert_eq!(Config::parse("[theme]\ncursor = \"#ff8800\"\n").unwrap().theme().cursor, 0xff8800, "until it has one of its own");
         assert!(Config::parse("[terminal]\ncursor = \"beam\"\n").is_err());

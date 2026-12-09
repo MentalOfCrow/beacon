@@ -32,6 +32,7 @@
 mod agent;
 mod config;
 mod ctl;
+mod integration;
 mod keymap;
 mod keys;
 #[cfg(windows)]

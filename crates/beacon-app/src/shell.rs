@@ -741,6 +741,7 @@ impl Shell {
     fn spawn_pane_in(&mut self, cmd: Option<&str>, cwd: Option<&std::path::Path>, label: &str) -> Option<(PaneId, PaneState)> {
         let grid = self.tabs.get(self.active).and_then(|t| t.session()).map_or((80, 24), |s| s.grid);
         let cmd = cmd.unwrap_or(&self.default_cmd);
+        let cmd = &if self.config.terminal.shell_integration { crate::integration::integrate(cmd) } else { cmd.to_string() };
         // Shells already in the daemon stay there when keeping is switched
         // off; only where new ones start changes.
         let session = match self.mux.as_mut().filter(|_| self.keep_shells) {
@@ -2317,6 +2318,41 @@ mod tests {
         assert!(matches("tab new", "New tab"));
         assert!(matches("SHAD", "Turn shader effect on"));
         assert!(!matches("tab quit", "New tab"));
+    }
+
+    /// A shell started as a tab reports where it is, and where it goes.
+    fn follows(shell_cmd: &str, cd: &str) {
+        use std::time::{Duration, Instant};
+        let config = crate::config::Config { shell: shell_cmd.into(), ..Default::default() };
+        let mut shell = super::Shell::new(&config, 1.0, std::sync::Arc::new(|| {}));
+        shell.new_tab(None);
+        let same = |a: &std::path::Path, b: &std::path::Path| a.canonicalize().ok() == b.canonicalize().ok();
+        let wait = |shell: &mut super::Shell, want: &std::path::Path| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                shell.pump();
+                if shell.pane_dir().is_some_and(|dir| same(&dir, want)) {
+                    return;
+                }
+                let screen = shell.active_session().and_then(|s| s.term.plain_text().ok()).unwrap_or_default();
+                assert!(Instant::now() < deadline, "{shell_cmd} never said it was in {}; it says {:?}; screen:\n{screen}", want.display(), shell.pane_dir());
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        wait(&mut shell, &std::env::current_dir().unwrap());
+        let temp = std::env::temp_dir();
+        shell.active_session().unwrap().text(&format!("{cd} \"{}\"\r", temp.display()));
+        wait(&mut shell, &temp);
+    }
+
+    #[test]
+    fn cmd_reports_its_directory() {
+        follows("cmd.exe", "cd /d");
+    }
+
+    #[test]
+    fn powershell_reports_its_directory() {
+        follows("powershell.exe -NoLogo -NoProfile", "cd");
     }
 
     #[test]

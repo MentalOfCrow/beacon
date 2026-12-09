@@ -210,6 +210,7 @@ enum Toggle {
     Shader,
     Persist,
     Blink,
+    Integration,
 }
 
 impl Toggle {
@@ -218,6 +219,7 @@ impl Toggle {
             Toggle::Shader => ["window", "shader"],
             Toggle::Persist => ["session", "persist"],
             Toggle::Blink => ["terminal", "cursor-blink"],
+            Toggle::Integration => ["terminal", "shell-integration"],
         }
     }
 
@@ -226,6 +228,7 @@ impl Toggle {
             Toggle::Shader => c.window.shader,
             Toggle::Persist => c.session.persist,
             Toggle::Blink => c.terminal.cursor_blink,
+            Toggle::Integration => c.terminal.shell_integration,
         }
     }
 }
@@ -1513,6 +1516,8 @@ impl Settings {
     fn terminal(&mut self, cx: &Cx<'_>) -> Vec<Row> {
         let mut rows = vec![Self::heading("Shell", cx)];
         self.choice(Drop::Shell, "Shell", "What each new tab and pane starts. Pick one, or type a command", &mut rows, cx);
+        let control = self.toggle(Toggle::Integration, cx);
+        rows.push(self.item("Follow the shell's directory", "PowerShell and cmd tell Beacon where they are, so agents start there. For new shells", control, Some(Slot::Toggle(Toggle::Integration)), cx));
         rows.push(Self::heading("Cursor", cx));
         let control = self.choices_of(Choice::Cursor, cx);
         rows.push(self.item("Shape", "How the cursor looks until a program asks for another shape", control, Some(Slot::Choice(Choice::Cursor)), cx));
