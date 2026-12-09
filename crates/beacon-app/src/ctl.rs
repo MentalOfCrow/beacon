@@ -11,7 +11,10 @@
 //!                                       session it joins the newest window's
 //!   beacon ctl sessions [--json]        the sessions: name, shells, windows, status
 //!   beacon ctl rename-session <name> <new name>
-//!   beacon ctl end-session <name>       end a session's shells, and so the session
+//!   beacon ctl end-session <name> [--yes]
+//!                                       end a session's shells, and so the session. It
+//!                                       asks first; --yes answers for you, and is needed
+//!                                       where there is nobody to ask
 //!   beacon ctl kill <pane>              end a pane's shell
 //!   beacon ctl wait <pane> <text> [--timeout seconds]
 //!                                       wait until the pane shows the text
@@ -23,11 +26,35 @@
 
 use crate::mcp::tail;
 use beacon_mux::{Client, Launch};
-use std::io::ErrorKind;
+use std::io::{BufRead, ErrorKind, IsTerminal};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: beacon ctl list [--json] | read <pane> [--lines N] | send <pane> <text> [--enter] | spawn [command] [--session name] | sessions [--json] | rename-session <name> <new> | end-session <name> | kill <pane> | wait <pane> <text>|--idle [--timeout seconds]   (all: [--pipe name])";
+const USAGE: &str = "usage: beacon ctl list [--json] | read <pane> [--lines N] | send <pane> <text> [--enter] | spawn [command] [--session name] | sessions [--json] | rename-session <name> <new> | end-session <name> [--yes] | kill <pane> | wait <pane> <text>|--idle [--timeout seconds]   (all: [--pipe name])";
+
+/// What ending a session does, as the question to ask before it.
+fn ending(name: &str, shells: usize, windows: usize) -> String {
+    let shells = if shells == 1 { "its shell".to_string() } else { format!("its {shells} shells") };
+    let closes = match windows {
+        0 => "",
+        1 => ", and close its window",
+        _ => ", and close its windows",
+    };
+    format!("End session {name} and {shells}{closes}?")
+}
+
+/// Ask `question` of whoever is at the terminal, and return whether the
+/// answer read from `input` is yes. Where there is no terminal there is
+/// nobody to ask, and that is an error: not asking has to be said.
+fn agreed(question: &str, terminal: bool, input: &mut dyn BufRead) -> std::io::Result<bool> {
+    if !terminal {
+        return Err(std::io::Error::other("there is nobody to ask here; say --yes to end the session without being asked"));
+    }
+    eprint!("{question} [y/N] ");
+    let mut answer = String::new();
+    input.read_line(&mut answer)?;
+    Ok(matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes"))
+}
 
 /// Run a `ctl` command; `args` are the words after `ctl`. `shell` is the
 /// command `spawn` runs when none is given. Returns the exit code.
@@ -40,7 +67,7 @@ pub fn run(args: &[String], shell: &str) -> i32 {
     while i < args.len() {
         match args[i].as_str() {
             "--pipe" | "--lines" | "--timeout" | "--session" => i += 1,
-            "--json" | "--enter" | "--idle" => {}
+            "--json" | "--enter" | "--idle" | "--yes" => {}
             word => words.push(word.to_string()),
         }
         i += 1;
@@ -112,8 +139,12 @@ pub fn run(args: &[String], shell: &str) -> i32 {
                 client.rename_session(&words[1], &words[2])?;
             }
             ("end-session", _) if words.len() == 2 => {
-                if !client.sessions()?.iter().any(|s| s.name == words[1]) {
+                let Some(session) = client.sessions()?.into_iter().find(|s| s.name == words[1]) else {
                     return Err(std::io::Error::other(format!("there is no session {}", words[1])));
+                };
+                let stdin = std::io::stdin();
+                if !has("--yes") && !agreed(&ending(&session.name, session.panes as usize, session.windows as usize), stdin.is_terminal(), &mut stdin.lock())? {
+                    return Err(std::io::Error::other(format!("session {} was kept", session.name)));
                 }
                 client.end_session(&words[1]);
                 client.sessions()?; // an answer after the request proves it was taken
@@ -164,5 +195,29 @@ pub fn run(args: &[String], shell: &str) -> i32 {
             eprintln!("beacon: {e}");
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ending_a_session_takes_a_yes() {
+        let answer = |text: &str, terminal: bool| agreed("End it?", terminal, &mut text.as_bytes()).ok();
+        assert_eq!(answer("y\n", true), Some(true));
+        assert_eq!(answer(" YES \r\n", true), Some(true));
+        for no in ["n\n", "\n", "", "yeah\n", "no\n"] {
+            assert_eq!(answer(no, true), Some(false), "{no:?}");
+        }
+        // With nobody to ask, the answer is not taken from what is piped in.
+        assert_eq!(answer("y\n", false), None);
+    }
+
+    #[test]
+    fn the_question_says_what_ends() {
+        assert_eq!(ending("work", 1, 0), "End session work and its shell?");
+        assert_eq!(ending("work", 3, 1), "End session work and its 3 shells, and close its window?");
+        assert_eq!(ending("work", 2, 2), "End session work and its 2 shells, and close its windows?");
     }
 }

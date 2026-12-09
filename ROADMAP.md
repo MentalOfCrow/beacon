@@ -26,7 +26,8 @@ Version 0.4.0, December 2026.
 - Each window is on a session of its own; sessions are listed, switched,
   renamed and ended from the title bar or the palette, with a question
   before one is ended.
-- `beacon --session <name>`, and `beacon ctl` to list, spawn, rename and end.
+- `beacon --session <name>`, and `beacon ctl` to list, spawn, rename and
+  end, with a question before a session is ended (`--yes` answers it).
 
 ### Look
 - Window opacity and Windows backdrops (Mica, Acrylic, Tabbed), changed
@@ -60,7 +61,6 @@ Version 0.4.0, December 2026.
   profile in a live window, shell integration with a real PowerShell
   profile, and with zsh and fish inside Beacon.
 - The effects that draw behind the text, checked on light themes.
-- `ctl end-session` asks before ending, like the window does.
 
 ## Later
 
