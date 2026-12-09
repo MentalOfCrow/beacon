@@ -40,6 +40,11 @@ fn tools() -> Value {
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
+            "name": "list_sessions",
+            "description": "List Beacon's sessions. A session is a named set of panes that a window shows as tabs; it keeps running when no window shows it. Each has a name, a count of panes, a count of windows showing it, and the most pressing status among its panes.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
             "name": "read_pane",
             "description": "Read the text of a pane: its scrollback and screen, as plain text. Returns the last `lines` lines (100 unless given).",
             "inputSchema": { "type": "object", "properties": { "pane": pane, "lines": { "type": "integer", "minimum": 1, "description": "How many lines from the end to return" } }, "required": ["pane"] }
@@ -51,8 +56,8 @@ fn tools() -> Value {
         },
         {
             "name": "spawn_pane",
-            "description": "Start a new shell in a new pane and return its id. An open Beacon window shows it as a new tab. `command` is the command line to run instead of the user's default shell.",
-            "inputSchema": { "type": "object", "properties": { "command": { "type": "string" } } }
+            "description": "Start a new shell in a new pane and return its id. A Beacon window on its session shows it as a new tab. `command` is the command line to run instead of the user's default shell. `session` names the session it joins, made if there is none by that name; without it, the session of the newest window.",
+            "inputSchema": { "type": "object", "properties": { "command": { "type": "string" }, "session": { "type": "string" } } }
         },
         {
             "name": "start_agent",
@@ -107,7 +112,12 @@ impl Server {
         match name {
             "list_panes" => {
                 let panes = self.client(false)?.list()?;
-                let items: Vec<Value> = panes.iter().map(|p| json!({ "id": p.id, "cols": p.cols, "rows": p.rows, "status": p.status.name(), "title": p.title, "agent": p.label, "cwd": p.cwd })).collect();
+                let items: Vec<Value> = panes.iter().map(|p| json!({ "id": p.id, "cols": p.cols, "rows": p.rows, "status": p.status.name(), "title": p.title, "agent": p.label, "cwd": p.cwd, "session": p.session })).collect();
+                Ok(Value::Array(items).to_string())
+            }
+            "list_sessions" => {
+                let sessions = self.client(false)?.sessions()?;
+                let items: Vec<Value> = sessions.iter().map(|s| json!({ "name": s.name, "panes": s.panes, "windows": s.windows, "status": s.status.name() })).collect();
                 Ok(Value::Array(items).to_string())
             }
             "read_pane" => Ok(tail(&self.client(false)?.read(pane()?)?, lines(DEFAULT_LINES))),
@@ -125,7 +135,8 @@ impl Server {
             }
             "spawn_pane" => {
                 let command = args.get("command").and_then(Value::as_str).filter(|c| !c.trim().is_empty()).unwrap_or(&self.shell).to_string();
-                let pane = self.client(true)?.spawn_wait(&command, 120, 30)?;
+                let session = args.get("session").and_then(Value::as_str).unwrap_or_default().to_string();
+                let pane = self.client(true)?.spawn_wait_to(&command, 120, 30, "", "", &session)?;
                 Ok(json!({ "pane": pane }).to_string())
             }
             "start_agent" => {
@@ -276,7 +287,7 @@ mod tests {
 
         let listed = s.handle(&json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/list" })).unwrap();
         let names: Vec<&str> = listed["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["list_panes", "read_pane", "send_input", "spawn_pane", "start_agent", "kill_pane", "wait_for"]);
+        assert_eq!(names, ["list_panes", "list_sessions", "read_pane", "send_input", "spawn_pane", "start_agent", "kill_pane", "wait_for"]);
         for tool in listed["result"]["tools"].as_array().unwrap() {
             assert_eq!(tool["inputSchema"]["type"], "object", "{}", tool["name"]);
         }

@@ -5,6 +5,7 @@
 //!     [--cmd "<command line>"] [--wait-ms N] [--size WxH] [--tabs N] [--active N]
 //!     [--hover X,Y] [--shader on|off] [--feed file] [--palette "query"] [--settings page] [--scroll rows] [--select c1,r1,c2,r2] [--split rdhjkl] [--scale N]
 //!
+//!   beacon --session <name>        a window on the session of that name, made if there is none
 //!   beacon --daemon [--pipe name]  the session daemon (normally started by a window)
 //!   beacon --end-sessions          end every shell the session daemon holds
 //!   beacon ctl <command>           script the session daemon (see ctl.rs)
@@ -103,6 +104,9 @@ fn open_tabs(shell: &mut Shell, config: &Config) {
     if config.session.persist
         && let Some((pipe, launch)) = daemon(config)
     {
+        if let Some(name) = &config.session.attach {
+            shell.attach = name.clone();
+        }
         shell.connect_sessions(&pipe, launch);
     }
     if !shell.restore_sessions() {
@@ -231,8 +235,17 @@ fn snapshot(a: SnapshotArgs) {
         shell.notify("Settings reloaded", false);
     }
     if let Some(query) = &a.palette {
-        shell.toggle_palette();
-        shell.text(query);
+        // "sessions:words" opens the list of sessions instead of the commands.
+        match query.strip_prefix("sessions:") {
+            Some(words) => {
+                shell.prompt_sessions();
+                shell.text(words);
+            }
+            None => {
+                shell.toggle_palette();
+                shell.text(query);
+            }
+        }
     }
     if let Some(names) = &a.agents {
         shell.sidebar = true;
@@ -598,6 +611,21 @@ impl App {
                 }
             }
             Action::ToggleSidebar => g.shell.sidebar = !g.shell.sidebar,
+            Action::Sessions => g.shell.prompt_sessions(),
+            Action::NewSession => g.shell.switch_session(beacon_mux::ATTACH_NEW),
+            Action::NewNamedSession => {
+                if let Some(name) = typed {
+                    g.shell.switch_session(name.trim());
+                }
+            }
+            Action::AttachSession(n) => g.shell.attach_listed(n),
+            Action::EndSession(n) => g.shell.end_listed(n),
+            Action::RenameSession => g.shell.prompt_rename(),
+            Action::ApplyRename => {
+                if let Some(name) = typed {
+                    g.shell.rename_session(&name);
+                }
+            }
             Action::SelectAgent(n) => g.shell.select_agent(n),
         }
         if g.shell.tabs.is_empty() {
@@ -963,6 +991,11 @@ fn apply_flags(config: &mut Config, args: &[String]) {
         config.session.persist = s == "on";
     }
     config.session.pipe = get("--pipe");
+    // Asking for a session by name asks for sessions.
+    if let Some(name) = get("--session") {
+        config.session.persist = true;
+        config.session.attach = Some(name);
+    }
     config.normalize();
 }
 

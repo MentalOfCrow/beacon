@@ -10,7 +10,7 @@ use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Bumped whenever the messages change incompatibly.
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 
 /// Largest payload either side accepts.
 const MAX_FRAME: usize = 64 << 20;
@@ -30,14 +30,39 @@ pub struct PaneInfo {
     pub label: String,
     /// The directory the pane was started in, or empty for the daemon's own.
     pub cwd: String,
+    /// The session the pane belongs to.
+    pub session: String,
 }
+
+/// A session: a named set of shells with their arrangement, which a
+/// window shows. It lives on when no window does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionInfo {
+    pub name: String,
+    pub panes: u32,
+    /// How many windows are showing it.
+    pub windows: u32,
+    /// The most pressing status among its panes.
+    pub status: Status,
+}
+
+/// For [`ClientMsg::Hello`]: attach to the session most recently left
+/// without a window, or to a new one when there is none.
+pub const ATTACH_AUTO: &str = "+";
+/// For [`ClientMsg::Hello`]: attach to a new session.
+pub const ATTACH_NEW: &str = "+new";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClientMsg {
-    Hello { version: u32 },
+    /// `attach` says which session a window shows: a name (made if there
+    /// is none by it), [`ATTACH_AUTO`] or [`ATTACH_NEW`]. Empty for a
+    /// client that is not a window: it sees every session's panes.
+    Hello { version: u32, attach: String },
     /// Start a shell. `req` comes back in the answer.
     /// `cwd` and `label` may be empty: the daemon's directory, no name.
-    Spawn { req: u32, cols: u16, rows: u16, command: String, cwd: String, label: String },
+    /// An empty `session` is the client's own, or for a client without
+    /// one the session a window was last opened on.
+    Spawn { req: u32, cols: u16, rows: u16, command: String, cwd: String, label: String, session: String },
     /// Ask for a pane's current state and, from then on, its output.
     Attach { pane: PaneId },
     Input { pane: PaneId, bytes: Vec<u8> },
@@ -51,11 +76,18 @@ pub enum ClientMsg {
     Scrollback { lines: u32 },
     /// Ask for the current list of panes.
     List { req: u32 },
+    /// Ask for the sessions there are.
+    Sessions { req: u32 },
+    /// Give the session `name` the name `to`. Answered as Sessions is.
+    RenameSession { req: u32, name: String, to: String },
+    /// End every shell of a session, and so the session.
+    EndSession { name: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ServerMsg {
-    Hello { version: u32, layout: Vec<u8>, panes: Vec<PaneInfo> },
+    /// `session` is the one the client was attached to, or empty.
+    Hello { version: u32, session: String, layout: Vec<u8>, panes: Vec<PaneInfo> },
     Spawned { req: u32, pane: PaneId },
     Error { req: u32, message: String },
     /// Terminal output that rebuilds the pane's state in a fresh terminal
@@ -71,6 +103,10 @@ pub enum ServerMsg {
     Added { pane: PaneId, cols: u16, rows: u16, label: String },
     /// A pane became idle, busy or waiting.
     Status { pane: PaneId, status: Status },
+    /// The answer to Sessions and RenameSession.
+    Sessions { req: u32, sessions: Vec<SessionInfo> },
+    /// The session this window shows was given a new name.
+    Renamed { name: String },
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -107,10 +143,17 @@ impl<'a> Reader<'a> {
         let mut panes = Vec::new();
         while !self.0.is_empty() {
             let (id, cols, rows, status) = (self.u64()?, self.u16()?, self.u16()?, Status::from_u8(self.take(1)?[0]));
-            let (title, label, cwd) = (self.string()?, self.string()?, self.string()?);
-            panes.push(PaneInfo { id, cols, rows, title, status, label, cwd });
+            let (title, label, cwd, session) = (self.string()?, self.string()?, self.string()?, self.string()?);
+            panes.push(PaneInfo { id, cols, rows, title, status, label, cwd, session });
         }
         Ok(panes)
+    }
+    fn sessions(&mut self) -> io::Result<Vec<SessionInfo>> {
+        let mut sessions = Vec::new();
+        while !self.0.is_empty() {
+            sessions.push(SessionInfo { name: self.string()?, panes: self.u32()?, windows: self.u32()?, status: Status::from_u8(self.take(1)?[0]) });
+        }
+        Ok(sessions)
     }
     fn text(&mut self) -> io::Result<String> {
         String::from_utf8(self.rest()).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "text is not UTF-8"))
@@ -123,7 +166,7 @@ fn put_panes(p: &mut Vec<u8>, panes: &[PaneInfo]) {
         p.extend(pane.cols.to_le_bytes());
         p.extend(pane.rows.to_le_bytes());
         p.push(pane.status as u8);
-        for text in [&pane.title, &pane.label, &pane.cwd] {
+        for text in [&pane.title, &pane.label, &pane.cwd, &pane.session] {
             put_string(p, text);
         }
     }
@@ -142,15 +185,30 @@ impl ClientMsg {
     pub fn encode(&self) -> (u8, Vec<u8>) {
         let mut p = Vec::new();
         let ty = match self {
-            ClientMsg::Hello { version } => {
+            ClientMsg::Hello { version, attach } => {
                 p.extend(version.to_le_bytes());
+                p.extend(attach.as_bytes());
                 0
             }
-            ClientMsg::Spawn { req, cols, rows, command, cwd, label } => {
+            ClientMsg::Sessions { req } => {
+                p.extend(req.to_le_bytes());
+                20
+            }
+            ClientMsg::RenameSession { req, name, to } => {
+                p.extend(req.to_le_bytes());
+                put_string(&mut p, name);
+                put_string(&mut p, to);
+                21
+            }
+            ClientMsg::EndSession { name } => {
+                p.extend(name.as_bytes());
+                22
+            }
+            ClientMsg::Spawn { req, cols, rows, command, cwd, label, session } => {
                 p.extend(req.to_le_bytes());
                 p.extend(cols.to_le_bytes());
                 p.extend(rows.to_le_bytes());
-                for text in [command, cwd, label] {
+                for text in [command, cwd, label, session] {
                     put_string(&mut p, text);
                 }
                 1
@@ -199,8 +257,11 @@ impl ClientMsg {
     pub fn decode(ty: u8, payload: &[u8]) -> io::Result<Self> {
         let mut r = Reader(payload);
         Ok(match ty {
-            0 => ClientMsg::Hello { version: r.u32()? },
-            1 => ClientMsg::Spawn { req: r.u32()?, cols: r.u16()?, rows: r.u16()?, command: r.string()?, cwd: r.string()?, label: r.string()? },
+            0 => ClientMsg::Hello { version: r.u32()?, attach: r.text()? },
+            1 => ClientMsg::Spawn { req: r.u32()?, cols: r.u16()?, rows: r.u16()?, command: r.string()?, cwd: r.string()?, label: r.string()?, session: r.string()? },
+            20 => ClientMsg::Sessions { req: r.u32()? },
+            21 => ClientMsg::RenameSession { req: r.u32()?, name: r.string()?, to: r.string()? },
+            22 => ClientMsg::EndSession { name: r.text()? },
             2 => ClientMsg::Attach { pane: r.u64()? },
             3 => ClientMsg::Input { pane: r.u64()?, bytes: r.rest() },
             4 => ClientMsg::Resize { pane: r.u64()?, cols: r.u16()?, rows: r.u16()?, cell_w: r.u16()?, cell_h: r.u16()? },
@@ -218,8 +279,23 @@ impl ServerMsg {
     pub fn encode(&self) -> (u8, Vec<u8>) {
         let mut p = Vec::new();
         let ty = match self {
-            ServerMsg::Hello { version, layout, panes } => {
+            ServerMsg::Sessions { req, sessions } => {
+                p.extend(req.to_le_bytes());
+                for session in sessions {
+                    put_string(&mut p, &session.name);
+                    p.extend(session.panes.to_le_bytes());
+                    p.extend(session.windows.to_le_bytes());
+                    p.push(session.status as u8);
+                }
+                30
+            }
+            ServerMsg::Renamed { name } => {
+                p.extend(name.as_bytes());
+                31
+            }
+            ServerMsg::Hello { version, session, layout, panes } => {
                 p.extend(version.to_le_bytes());
+                put_string(&mut p, session);
                 p.extend((layout.len() as u32).to_le_bytes());
                 p.extend(layout);
                 put_panes(&mut p, panes);
@@ -281,9 +357,11 @@ impl ServerMsg {
         let mut r = Reader(payload);
         Ok(match ty {
             10 => {
-                let (version, layout) = (r.u32()?, r.sized()?.to_vec());
-                ServerMsg::Hello { version, layout, panes: r.panes()? }
+                let (version, session, layout) = (r.u32()?, r.string()?, r.sized()?.to_vec());
+                ServerMsg::Hello { version, session, layout, panes: r.panes()? }
             }
+            30 => ServerMsg::Sessions { req: r.u32()?, sessions: r.sessions()? },
+            31 => ServerMsg::Renamed { name: r.text()? },
             11 => ServerMsg::Spawned { req: r.u32()?, pane: r.u64()? },
             12 => ServerMsg::Error { req: r.u32()?, message: r.text()? },
             13 => ServerMsg::Replay { pane: r.u64()?, cols: r.u16()?, rows: r.u16()?, bytes: r.rest() },
@@ -326,9 +404,13 @@ mod tests {
     #[test]
     fn every_message_survives_the_wire() {
         let client = [
-            ClientMsg::Hello { version: VERSION },
-            ClientMsg::Spawn { req: 7, cols: 120, rows: 40, command: "pwsh.exe -NoLogo".into(), cwd: String::new(), label: String::new() },
-            ClientMsg::Spawn { req: 8, cols: 80, rows: 24, command: "claude".into(), cwd: r"C:\work\app.worktrees\fix-login".into(), label: "fix-login".into() },
+            ClientMsg::Hello { version: VERSION, attach: String::new() },
+            ClientMsg::Hello { version: VERSION, attach: "work".into() },
+            ClientMsg::Sessions { req: 11 },
+            ClientMsg::RenameSession { req: 12, name: "1".into(), to: "work \u{11f}".into() },
+            ClientMsg::EndSession { name: "work".into() },
+            ClientMsg::Spawn { req: 7, cols: 120, rows: 40, command: "pwsh.exe -NoLogo".into(), cwd: String::new(), label: String::new(), session: String::new() },
+            ClientMsg::Spawn { req: 8, cols: 80, rows: 24, command: "claude".into(), cwd: r"C:\work\app.worktrees\fix-login".into(), label: "fix-login".into(), session: "work".into() },
             ClientMsg::Attach { pane: 3 },
             ClientMsg::Input { pane: 3, bytes: b"dir\r".to_vec() },
             ClientMsg::Resize { pane: 3, cols: 80, rows: 24, cell_w: 9, cell_h: 18 },
@@ -343,15 +425,18 @@ mod tests {
             assert_eq!(ClientMsg::decode(ty, &p).unwrap(), m);
         }
         let server = [
-            ServerMsg::Hello { version: VERSION, layout: vec![1, 2, 3], panes: vec![PaneInfo { id: 1, cols: 80, rows: 24, title: "pwsh".into(), status: Status::Busy, label: "fix-login".into(), cwd: r"C:\work".into() }, PaneInfo { id: 9, cols: 200, rows: 60, title: String::new(), status: Status::Idle, label: String::new(), cwd: String::new() }] },
-            ServerMsg::Hello { version: VERSION, layout: vec![], panes: vec![] },
+            ServerMsg::Hello { version: VERSION, session: "1".into(), layout: vec![1, 2, 3], panes: vec![PaneInfo { id: 1, cols: 80, rows: 24, title: "pwsh".into(), status: Status::Busy, label: "fix-login".into(), cwd: r"C:\work".into(), session: "1".into() }, PaneInfo { id: 9, cols: 200, rows: 60, title: String::new(), status: Status::Idle, label: String::new(), cwd: String::new(), session: "work".into() }] },
+            ServerMsg::Hello { version: VERSION, session: String::new(), layout: vec![], panes: vec![] },
+            ServerMsg::Sessions { req: 11, sessions: vec![SessionInfo { name: "1".into(), panes: 3, windows: 1, status: Status::Waiting }, SessionInfo { name: "work".into(), panes: 0, windows: 0, status: Status::Idle }] },
+            ServerMsg::Sessions { req: 12, sessions: vec![] },
+            ServerMsg::Renamed { name: "work".into() },
             ServerMsg::Spawned { req: 7, pane: 4 },
             ServerMsg::Error { req: 7, message: "no such program".into() },
             ServerMsg::Replay { pane: 4, cols: 80, rows: 24, bytes: b"\x1b[2Jhello".to_vec() },
             ServerMsg::Output { pane: 4, bytes: vec![0, 255, 27] },
             ServerMsg::Exited { pane: 4 },
             ServerMsg::Text { req: 9, text: "prompt> \u{11f}".into() },
-            ServerMsg::Panes { req: 10, panes: vec![PaneInfo { id: 2, cols: 80, rows: 24, title: "top \u{2014} 1".into(), status: Status::Waiting, label: String::new(), cwd: String::new() }] },
+            ServerMsg::Panes { req: 10, panes: vec![PaneInfo { id: 2, cols: 80, rows: 24, title: "top \u{2014} 1".into(), status: Status::Waiting, label: String::new(), cwd: String::new(), session: "work".into() }] },
             ServerMsg::Status { pane: 2, status: Status::Waiting },
             ServerMsg::Added { pane: 5, cols: 100, rows: 30, label: "fix-login".into() },
         ];
@@ -365,7 +450,7 @@ mod tests {
     fn damaged_messages_are_errors() {
         assert!(ClientMsg::decode(2, &[1, 2, 3]).is_err(), "too short");
         assert!(ClientMsg::decode(99, &[]).is_err(), "unknown type");
-        assert!(ServerMsg::decode(10, &[1, 0, 0, 0, 200, 0, 0, 0]).is_err(), "length runs past the end");
+        assert!(ServerMsg::decode(10, &[1, 0, 0, 0, 0, 0, 0, 0, 200, 0, 0, 0]).is_err(), "length runs past the end");
         assert!(ServerMsg::decode(12, &[0, 0, 0, 0, 0xff]).is_err(), "bad text");
     }
 }

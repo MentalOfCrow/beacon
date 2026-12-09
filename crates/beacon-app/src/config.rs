@@ -59,6 +59,9 @@ pub struct SessionConfig {
     /// The daemon's pipe, when not the user's default one.
     #[serde(skip)]
     pub pipe: Option<String>,
+    /// The session the window asks for, when the command line names one.
+    #[serde(skip)]
+    pub attach: Option<String>,
 }
 
 /// The shape of the terminal's cursor.

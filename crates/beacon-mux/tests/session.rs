@@ -6,10 +6,16 @@ use beacon_vt::{Status, Terminal};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// Connect as a script would: not a window, seeing every session.
 fn connect(pipe: &str) -> Client {
+    window(pipe, "")
+}
+
+/// Connect as a window asking for the session `attach`.
+fn window(pipe: &str, attach: &str) -> Client {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        match Client::connect(pipe, None, Arc::new(|| {})) {
+        match Client::connect_as(pipe, None, attach, Arc::new(|| {})) {
             Ok(c) => return c,
             Err(e) if Instant::now() > deadline => panic!("could not connect: {e}"),
             Err(_) => std::thread::sleep(Duration::from_millis(20)),
@@ -43,8 +49,9 @@ fn shells_outlive_their_clients() {
     };
 
     // First client: start a shell and run something in it.
-    let mut first = connect(&pipe);
+    let mut first = window(&pipe, beacon_mux::ATTACH_AUTO);
     assert!(first.panes.is_empty() && first.layout.is_empty());
+    assert_eq!(first.session, "1", "the first window gets a session of its own");
     let req = first.spawn("cmd.exe /d /q /k prompt $G", 80, 24);
     let pane = loop {
         match first.wait(Duration::from_secs(10)).expect("an answer to spawn") {
@@ -61,7 +68,17 @@ fn shells_outlive_their_clients() {
     drop(first); // the window closes
 
     // Second client: the shell is still there, with what it showed.
-    let mut second = connect(&pipe);
+    // (Once the daemon has seen the first one go.)
+    let mut watcher = connect(&pipe);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while watcher.sessions().unwrap().iter().any(|s| s.windows > 0) {
+        assert!(Instant::now() < deadline, "the daemon never noticed the window closing");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(watcher.sessions().unwrap().iter().map(|s| (s.name.as_str(), s.panes, s.windows)).collect::<Vec<_>>(), vec![("1", 1, 0)]);
+    drop(watcher);
+    let mut second = window(&pipe, beacon_mux::ATTACH_AUTO);
+    assert_eq!(second.session, "1", "the next window comes back to the session that was left");
     assert_eq!(second.panes.iter().map(|p| (p.id, p.cols, p.rows)).collect::<Vec<_>>(), vec![(pane, 80, 24)]);
     assert_eq!(second.layout, b"one tab");
     second.attach(pane);
@@ -96,6 +113,61 @@ fn shells_outlive_their_clients() {
     while !script.read(extra).unwrap().to_lowercase().contains(&home.to_lowercase()) {
         assert!(Instant::now() < deadline, "the pane is not in {home}: {:?}", script.read(extra));
         std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // Sessions. A window opened while another is showing a session gets
+    // a new one, with nothing in it and nothing of the first's to see.
+    let mut other = window(&pipe, beacon_mux::ATTACH_AUTO);
+    assert_eq!((other.session.as_str(), other.panes.len(), other.layout.len()), ("2", 0, 0));
+    let theirs = other.spawn_wait("cmd.exe /d /q /k prompt $G", 70, 20).unwrap();
+    other.set_layout(b"their tab");
+    assert_eq!(other.list().unwrap().iter().map(|p| p.id).collect::<Vec<_>>(), vec![theirs], "a window sees its own session");
+    assert_eq!(second.list().unwrap().iter().map(|p| p.id).collect::<Vec<_>>(), vec![pane, extra]);
+    let all = script.list().unwrap();
+    assert_eq!(all.iter().map(|p| (p.id, p.session.as_str())).collect::<Vec<_>>(), vec![(pane, "1"), (extra, "1"), (theirs, "2")], "a script sees them all, and where they are");
+    // A session is renamed for everyone, and its windows are told.
+    assert!(script.rename_session("2", "1").is_err(), "the name is taken");
+    assert!(script.rename_session("9", "work").is_err(), "no such session");
+    let sessions = script.rename_session("2", "work").unwrap();
+    assert_eq!(sessions.iter().map(|s| (s.name.as_str(), s.panes, s.windows)).collect::<Vec<_>>(), vec![("1", 2, 1), ("work", 1, 1)]);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match other.wait(Duration::from_millis(200)) {
+            Some(Event::Renamed { name }) if name == "work" => break,
+            _ => assert!(Instant::now() < deadline, "the window was not told its session's new name"),
+        }
+    }
+    // A script starts a pane in a session by name; only that session's window hears.
+    let sent = script.spawn_wait_to("cmd.exe /d /q /k prompt $G", 50, 12, "", "", "work").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match other.wait(Duration::from_millis(200)) {
+            Some(Event::Added { pane: p, .. }) if p == sent => break,
+            _ => assert!(Instant::now() < deadline, "the session's window did not hear of the new pane"),
+        }
+    }
+    while let Some(event) = second.wait(Duration::from_millis(50)) {
+        assert!(!matches!(event, Event::Added { .. }), "the other session's window heard of it: {event:?}");
+    }
+    // A window can ask for a session by name, and shows what another window shows.
+    let mirror = window(&pipe, "work");
+    assert_eq!((mirror.session.as_str(), mirror.panes.len(), mirror.layout.as_slice()), ("work", 2, &b"their tab"[..]));
+    drop(mirror);
+    // Ending a session ends its shells; with its window gone it is forgotten.
+    script.end_session("work");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut gone = 0;
+    while gone < 2 {
+        match other.wait(Duration::from_millis(200)) {
+            Some(Event::Exited { pane: p }) if p == theirs || p == sent => gone += 1,
+            _ => assert!(Instant::now() < deadline, "the session's shells did not end"),
+        }
+    }
+    drop(other);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while script.sessions().unwrap().len() != 1 {
+        assert!(Instant::now() < deadline, "the ended session is still listed: {:?}", script.sessions());
+        std::thread::sleep(Duration::from_millis(20));
     }
 
     // Status: a bell makes the pane wait for the user, and everyone is

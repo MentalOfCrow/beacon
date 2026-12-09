@@ -2,7 +2,7 @@
 //! they keep running when no window is open, and any number of clients
 //! can look at and type into them.
 
-use crate::protocol::{ClientMsg, PaneId, PaneInfo, ServerMsg, VERSION, read_frame, write_frame};
+use crate::protocol::{ATTACH_AUTO, ATTACH_NEW, ClientMsg, PaneId, PaneInfo, ServerMsg, SessionInfo, VERSION, read_frame, write_frame};
 use beacon_pty::{Pty, SpawnOptions};
 use beacon_vt::{Status, Terminal, status::Tracker};
 use std::collections::HashMap;
@@ -15,6 +15,17 @@ use tokio::sync::mpsc;
 const IDLE_START: Duration = Duration::from_secs(30);
 
 type ClientId = u64;
+type SessionId = u64;
+
+/// A named set of panes with the arrangement the last window gave them.
+struct Session {
+    id: SessionId,
+    name: String,
+    layout: Vec<u8>,
+    /// Counts up each time a window leaves a session: the largest is
+    /// the session most recently left.
+    left: u64,
+}
 
 struct Pane {
     pty: Pty,
@@ -28,6 +39,7 @@ struct Pane {
     status: Status,
     label: String,
     cwd: String,
+    session: SessionId,
 }
 
 enum Event {
@@ -40,7 +52,11 @@ enum Event {
 struct Daemon {
     panes: HashMap<PaneId, Pane>,
     clients: HashMap<ClientId, mpsc::UnboundedSender<ServerMsg>>,
-    layout: Vec<u8>,
+    sessions: Vec<Session>,
+    /// The session each window shows. Clients that are not windows are not here.
+    windows: HashMap<ClientId, SessionId>,
+    next_session: SessionId,
+    leaves: u64,
     next_pane: PaneId,
     /// Lines of history a pane keeps; the last window to say so decides.
     scrollback: usize,
@@ -54,7 +70,65 @@ impl Daemon {
         }
     }
 
-    fn spawn(&mut self, cols: u16, rows: u16, command: &str, cwd: String, label: String) -> io::Result<PaneId> {
+    fn session_id(&self, name: &str) -> Option<SessionId> {
+        self.sessions.iter().find(|s| s.name == name).map(|s| s.id)
+    }
+
+    fn session_name(&self, id: SessionId) -> String {
+        self.sessions.iter().find(|s| s.id == id).map(|s| s.name.clone()).unwrap_or_default()
+    }
+
+    /// A new session: under `name`, or under the smallest number no session has.
+    fn new_session(&mut self, name: Option<&str>) -> SessionId {
+        let name = match name {
+            Some(name) => name.to_string(),
+            None => (1u32..).map(|n| n.to_string()).find(|n| self.session_id(n).is_none()).unwrap_or_default(),
+        };
+        let id = self.next_session;
+        self.next_session += 1;
+        self.sessions.push(Session { id, name, layout: Vec::new(), left: 0 });
+        id
+    }
+
+    /// The session a window asking for `attach` gets.
+    fn attach(&mut self, attach: &str) -> SessionId {
+        match attach.trim() {
+            ATTACH_NEW => self.new_session(None),
+            // The one most recently left with no window on it now.
+            ATTACH_AUTO => {
+                let free = self.sessions.iter().filter(|s| !self.windows.values().any(|w| *w == s.id)).max_by_key(|s| s.left).map(|s| s.id);
+                free.unwrap_or_else(|| self.new_session(None))
+            }
+            // Names starting with + are kept for asks like the two above.
+            name if name.starts_with('+') => self.new_session(None),
+            name => self.session_id(name).unwrap_or_else(|| self.new_session(Some(name))),
+        }
+    }
+
+    /// Where a pane goes when its client names no session and has none:
+    /// the session of the newest window, else the one last left.
+    fn default_session(&mut self) -> SessionId {
+        let newest = self.windows.iter().max_by_key(|(client, _)| **client).map(|(_, session)| *session);
+        newest.or_else(|| self.sessions.iter().max_by_key(|s| s.left).map(|s| s.id)).unwrap_or_else(|| self.new_session(None))
+    }
+
+    /// Forget sessions with no panes that no window shows.
+    fn prune(&mut self) {
+        let (panes, windows) = (&self.panes, &self.windows);
+        self.sessions.retain(|s| panes.values().any(|p| p.session == s.id) || windows.values().any(|w| *w == s.id));
+    }
+
+    fn session_list(&self) -> Vec<SessionInfo> {
+        self.sessions
+            .iter()
+            .map(|s| {
+                let panes = self.panes.values().filter(|p| p.session == s.id);
+                SessionInfo { name: s.name.clone(), panes: panes.clone().count() as u32, windows: self.windows.values().filter(|w| **w == s.id).count() as u32, status: panes.map(|p| p.status).max_by_key(|status| *status as u8).unwrap_or(Status::Idle) }
+            })
+            .collect()
+    }
+
+    fn spawn(&mut self, cols: u16, rows: u16, command: &str, cwd: String, label: String, session: SessionId) -> io::Result<PaneId> {
         let (cols, rows) = (cols.max(2), rows.max(1));
         let mut pty = Pty::spawn(&SpawnOptions {
             command_line: command.into(),
@@ -79,7 +153,7 @@ impl Daemon {
             }
             let _ = events.send(Event::Closed(id));
         });
-        self.panes.insert(id, Pane { pty, input, term, size: (cols, rows), watchers: Vec::new(), tracker: Tracker::new(), status: Status::Idle, label, cwd });
+        self.panes.insert(id, Pane { pty, input, term, size: (cols, rows), watchers: Vec::new(), tracker: Tracker::new(), status: Status::Idle, label, cwd, session });
         Ok(id)
     }
 
@@ -97,16 +171,56 @@ impl Daemon {
         }
     }
 
-    fn list(&self) -> Vec<PaneInfo> {
-        let mut panes: Vec<PaneInfo> = self.panes.iter().map(|(id, p)| PaneInfo { id: *id, cols: p.size.0, rows: p.size.1, title: p.term.title().unwrap_or_default(), status: p.status, label: p.label.clone(), cwd: p.cwd.clone() }).collect();
+    /// The panes a client sees: those of its session if it is a window,
+    /// all of them otherwise.
+    fn list(&self, client: ClientId) -> Vec<PaneInfo> {
+        let only = self.windows.get(&client);
+        let mut panes: Vec<PaneInfo> = self.panes.iter().filter(|(_, p)| only.is_none_or(|s| *s == p.session)).map(|(id, p)| PaneInfo { id: *id, cols: p.size.0, rows: p.size.1, title: p.term.title().unwrap_or_default(), status: p.status, label: p.label.clone(), cwd: p.cwd.clone(), session: self.session_name(p.session) }).collect();
         panes.sort_by_key(|p| p.id);
         panes
     }
 
     fn handle(&mut self, client: ClientId, msg: ClientMsg) {
         match msg {
-            ClientMsg::Hello { .. } => self.send(client, ServerMsg::Hello { version: VERSION, layout: self.layout.clone(), panes: self.list() }),
-            ClientMsg::List { req } => self.send(client, ServerMsg::Panes { req, panes: self.list() }),
+            ClientMsg::Hello { attach, .. } => {
+                let (mut name, mut layout) = (String::new(), Vec::new());
+                if !attach.is_empty() {
+                    let id = self.attach(&attach);
+                    self.windows.insert(client, id);
+                    if let Some(s) = self.sessions.iter().find(|s| s.id == id) {
+                        (name, layout) = (s.name.clone(), s.layout.clone());
+                    }
+                }
+                self.send(client, ServerMsg::Hello { version: VERSION, session: name, layout, panes: self.list(client) });
+            }
+            ClientMsg::List { req } => self.send(client, ServerMsg::Panes { req, panes: self.list(client) }),
+            ClientMsg::Sessions { req } => self.send(client, ServerMsg::Sessions { req, sessions: self.session_list() }),
+            ClientMsg::RenameSession { req, name, to } => {
+                let to = to.trim().to_string();
+                let answer = match self.session_id(&name) {
+                    None => ServerMsg::Error { req, message: format!("there is no session {name}") },
+                    Some(_) if to.is_empty() || to.starts_with('+') || to.chars().any(char::is_control) => ServerMsg::Error { req, message: "a session's name cannot be empty or start with +".into() },
+                    Some(id) if self.session_id(&to).is_some_and(|other| other != id) => ServerMsg::Error { req, message: format!("there is already a session {to}") },
+                    Some(id) => {
+                        if let Some(s) = self.sessions.iter_mut().find(|s| s.id == id) {
+                            s.name = to.clone();
+                        }
+                        // The windows showing it learn their new name.
+                        for (window, _) in self.windows.iter().filter(|(_, s)| **s == id) {
+                            self.send(*window, ServerMsg::Renamed { name: to.clone() });
+                        }
+                        ServerMsg::Sessions { req, sessions: self.session_list() }
+                    }
+                };
+                self.send(client, answer);
+            }
+            ClientMsg::EndSession { name } => {
+                if let Some(id) = self.session_id(&name) {
+                    for p in self.panes.values().filter(|p| p.session == id) {
+                        let _ = p.pty.kill();
+                    }
+                }
+            }
             ClientMsg::Scrollback { lines } => {
                 self.scrollback = lines as usize;
                 for pane in self.panes.values_mut() {
@@ -120,15 +234,18 @@ impl Daemon {
                 };
                 self.send(client, answer);
             }
-            ClientMsg::Spawn { req, cols, rows, command, cwd, label } => {
-                let answer = match self.spawn(cols, rows, &command, cwd, label.clone()) {
+            ClientMsg::Spawn { req, cols, rows, command, cwd, label, session } => {
+                let session = match (session.as_str(), self.windows.get(&client)) {
+                    ("", Some(own)) => *own,
+                    ("", None) => self.default_session(),
+                    (name, _) => self.session_id(name).unwrap_or_else(|| self.new_session(Some(name))),
+                };
+                let answer = match self.spawn(cols, rows, &command, cwd, label.clone(), session) {
                     Ok(pane) => {
-                        // Other clients hear of it, so an open window can show it.
+                        // The other windows on its session hear of it, and show it.
                         let size = self.panes[&pane].size;
-                        for (other, tx) in &self.clients {
-                            if *other != client {
-                                let _ = tx.send(ServerMsg::Added { pane, cols: size.0, rows: size.1, label: label.clone() });
-                            }
+                        for (other, _) in self.windows.iter().filter(|(other, s)| **other != client && **s == session) {
+                            self.send(*other, ServerMsg::Added { pane, cols: size.0, rows: size.1, label: label.clone() });
                         }
                         ServerMsg::Spawned { req, pane }
                     }
@@ -170,7 +287,12 @@ impl Daemon {
                     let _ = p.pty.kill();
                 }
             }
-            ClientMsg::SetLayout(bytes) => self.layout = bytes,
+            ClientMsg::SetLayout(bytes) => {
+                let own = self.windows.get(&client).copied();
+                if let Some(s) = self.sessions.iter_mut().find(|s| Some(s.id) == own) {
+                    s.layout = bytes;
+                }
+            }
         }
     }
 
@@ -189,6 +311,7 @@ impl Daemon {
                         let _ = tx.send(ServerMsg::Exited { pane: id });
                     }
                 }
+                self.prune();
             }
             Event::Client(id, Some(msg)) => self.handle(id, msg),
             Event::Client(id, None) => {
@@ -196,6 +319,14 @@ impl Daemon {
                 for p in self.panes.values_mut() {
                     p.watchers.retain(|c| *c != id);
                 }
+                // The session a window leaves is the first to come back.
+                if let Some(session) = self.windows.remove(&id) {
+                    self.leaves += 1;
+                    if let Some(s) = self.sessions.iter_mut().find(|s| s.id == session) {
+                        s.left = self.leaves;
+                    }
+                }
+                self.prune();
             }
         }
     }
@@ -207,7 +338,7 @@ impl Daemon {
 pub async fn serve(pipe: &str) -> io::Result<()> {
     let mut server = ServerOptions::new().first_pipe_instance(true).create(pipe)?;
     let (events, mut inbox) = mpsc::unbounded_channel();
-    let mut d = Daemon { panes: HashMap::new(), clients: HashMap::new(), layout: Vec::new(), next_pane: 1, scrollback: 10_000, events: events.clone() };
+    let mut d = Daemon { panes: HashMap::new(), clients: HashMap::new(), sessions: Vec::new(), windows: HashMap::new(), next_session: 1, leaves: 0, next_pane: 1, scrollback: 10_000, events: events.clone() };
     let (mut next_client, mut served) = (1u64, false);
     let started = Instant::now();
     // ConPTY does not close its output when the shell exits, so watch the

@@ -13,7 +13,7 @@ pub mod daemon;
 pub mod protocol;
 
 pub use client::{Client, Event, Launch, PaneHandle};
-pub use protocol::{PaneId, PaneInfo};
+pub use protocol::{ATTACH_AUTO, ATTACH_NEW, PaneId, PaneInfo, SessionInfo};
 
 /// The pipe the current user's daemon listens on.
 pub fn default_pipe() -> String {

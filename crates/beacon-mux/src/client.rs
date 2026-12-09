@@ -1,7 +1,7 @@
 //! The client side: a connection to the daemon that a window (or a test,
 //! or a script) drives with plain calls and reads events from.
 
-use crate::protocol::{ClientMsg, PaneId, PaneInfo, ServerMsg, VERSION, read_frame, write_frame};
+use crate::protocol::{ClientMsg, PaneId, PaneInfo, ServerMsg, SessionInfo, VERSION, read_frame, write_frame};
 use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
@@ -30,6 +30,10 @@ pub enum Event {
     Added { pane: PaneId, cols: u16, rows: u16, label: String },
     /// A pane became idle, busy or waiting.
     Status { pane: PaneId, status: beacon_vt::Status },
+    /// An answer to [`Client::sessions`] or [`Client::rename_session`].
+    Sessions { req: u32, sessions: Vec<SessionInfo> },
+    /// The session this window shows was given a new name.
+    Renamed { name: String },
     /// The daemon went away; nothing more will arrive.
     Disconnected,
 }
@@ -73,6 +77,8 @@ pub struct Client {
     /// What the daemon had when we connected.
     pub panes: Vec<PaneInfo>,
     pub layout: Vec<u8>,
+    /// The session this connection shows as a window, or empty.
+    pub session: String,
     /// Whether this connection had to start the daemon.
     pub started_daemon: bool,
 }
@@ -152,9 +158,18 @@ impl Client {
     /// is not running. `wake` is called, from another thread, whenever
     /// events are waiting.
     pub fn connect(pipe: &str, launch: Option<Launch>, wake: Arc<dyn Fn() + Send + Sync>) -> io::Result<Client> {
+        Self::connect_as(pipe, launch, "", wake)
+    }
+
+    /// Connect as a window showing a session: one by name (made if there
+    /// is none), [`crate::ATTACH_AUTO`] for the one most recently left
+    /// without a window, or [`crate::ATTACH_NEW`]. An empty `attach` is
+    /// a client that is not a window, which sees every session's panes.
+    pub fn connect_as(pipe: &str, launch: Option<Launch>, attach: &str, wake: Arc<dyn Fn() + Send + Sync>) -> io::Result<Client> {
+        let attach = attach.to_string();
         let (out, mut outbox) = async_mpsc::unbounded_channel::<ClientMsg>();
         let (event_tx, events) = mpsc::channel();
-        let (hello_tx, hello_rx) = mpsc::channel::<io::Result<(Vec<PaneInfo>, Vec<u8>, bool)>>();
+        let (hello_tx, hello_rx) = mpsc::channel::<io::Result<(Vec<PaneInfo>, Vec<u8>, String, bool)>>();
         let pipe = pipe.to_string();
         std::thread::spawn(move || {
             let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
@@ -162,17 +177,17 @@ impl Client {
                 let hello = async {
                     let (stream, started) = open(&pipe, launch.as_ref()).await?;
                     let (mut r, mut w) = tokio::io::split(stream);
-                    write_frame(&mut w, ClientMsg::Hello { version: VERSION }.encode()).await?;
+                    write_frame(&mut w, ClientMsg::Hello { version: VERSION, attach }.encode()).await?;
                     let (ty, payload) = read_frame(&mut r).await?;
                     match ServerMsg::decode(ty, &payload)? {
-                        ServerMsg::Hello { version, layout, panes } if version == VERSION => Ok((r, w, panes, layout, started)),
+                        ServerMsg::Hello { version, session, layout, panes } if version == VERSION => Ok((r, w, panes, layout, session, started)),
                         ServerMsg::Hello { version, .. } => Err(io::Error::other(format!("the running session daemon speaks version {version}, this program version {VERSION}; close all Beacon windows and shells to restart it"))),
                         _ => Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected answer from the session daemon")),
                     }
                 };
                 let (mut r, mut w) = match hello.await {
-                    Ok((r, w, panes, layout, started)) => {
-                        let _ = hello_tx.send(Ok((panes, layout, started)));
+                    Ok((r, w, panes, layout, session, started)) => {
+                        let _ = hello_tx.send(Ok((panes, layout, session, started)));
                         (r, w)
                     }
                     Err(e) => {
@@ -192,6 +207,8 @@ impl Client {
                             Ok(ServerMsg::Panes { req, panes }) => Event::Panes { req, panes },
                             Ok(ServerMsg::Added { pane, cols, rows, label }) => Event::Added { pane, cols, rows, label },
                             Ok(ServerMsg::Status { pane, status }) => Event::Status { pane, status },
+                            Ok(ServerMsg::Sessions { req, sessions }) => Event::Sessions { req, sessions },
+                            Ok(ServerMsg::Renamed { name }) => Event::Renamed { name },
                             Ok(ServerMsg::Hello { .. }) => continue,
                             Err(_) => {
                                 let _ = event_tx.send(Event::Disconnected);
@@ -220,8 +237,8 @@ impl Client {
                 }
             });
         });
-        let (panes, layout, started_daemon) = hello_rx.recv().map_err(|_| io::Error::other("the connection thread ended early"))??;
-        Ok(Client { out, events, backlog: Default::default(), next_req: 1, panes, layout, started_daemon })
+        let (panes, layout, session, started_daemon) = hello_rx.recv().map_err(|_| io::Error::other("the connection thread ended early"))??;
+        Ok(Client { out, events, backlog: Default::default(), next_req: 1, panes, layout, session, started_daemon })
     }
 
     fn send(&self, msg: ClientMsg) {
@@ -236,8 +253,14 @@ impl Client {
     /// Start a shell in the directory `cwd` under the name `label`;
     /// either may be empty. The answer arrives as an event.
     pub fn spawn_in(&mut self, command: &str, cols: u16, rows: u16, cwd: &str, label: &str) -> u32 {
+        self.spawn_to(command, cols, rows, cwd, label, "")
+    }
+
+    /// As [`Client::spawn_in`], into the session `session` (made if
+    /// there is none by that name); empty for this client's own.
+    pub fn spawn_to(&mut self, command: &str, cols: u16, rows: u16, cwd: &str, label: &str, session: &str) -> u32 {
         let req = self.request();
-        self.send(ClientMsg::Spawn { req, cols, rows, command: command.into(), cwd: cwd.into(), label: label.into() });
+        self.send(ClientMsg::Spawn { req, cols, rows, command: command.into(), cwd: cwd.into(), label: label.into(), session: session.into() });
         req
     }
 
@@ -268,7 +291,12 @@ impl Client {
 
     /// As [`Client::spawn_in`], waiting for the daemon's answer.
     pub fn spawn_wait_in(&mut self, command: &str, cols: u16, rows: u16, cwd: &str, label: &str) -> io::Result<PaneId> {
-        let req = self.spawn_in(command, cols, rows, cwd, label);
+        self.spawn_wait_to(command, cols, rows, cwd, label, "")
+    }
+
+    /// As [`Client::spawn_to`], waiting for the daemon's answer.
+    pub fn spawn_wait_to(&mut self, command: &str, cols: u16, rows: u16, cwd: &str, label: &str, session: &str) -> io::Result<PaneId> {
+        let req = self.spawn_to(command, cols, rows, cwd, label, session);
         self.answer(req, |event| match event {
             Event::Spawned { req: r, pane } if r == req => Ok(Ok(pane)),
             other => Err(other),
@@ -283,6 +311,32 @@ impl Client {
             Event::Text { req: r, text } if r == req => Ok(Ok(text)),
             other => Err(other),
         })
+    }
+
+    /// The sessions the daemon has now.
+    pub fn sessions(&mut self) -> io::Result<Vec<SessionInfo>> {
+        let req = self.request();
+        self.send(ClientMsg::Sessions { req });
+        self.sessions_answer(req)
+    }
+
+    /// Give the session `name` the name `to`; the sessions afterwards.
+    pub fn rename_session(&mut self, name: &str, to: &str) -> io::Result<Vec<SessionInfo>> {
+        let req = self.request();
+        self.send(ClientMsg::RenameSession { req, name: name.into(), to: to.into() });
+        self.sessions_answer(req)
+    }
+
+    fn sessions_answer(&self, req: u32) -> io::Result<Vec<SessionInfo>> {
+        self.answer(req, |event| match event {
+            Event::Sessions { req: r, sessions } if r == req => Ok(Ok(sessions)),
+            other => Err(other),
+        })
+    }
+
+    /// End every shell of a session, and with them the session.
+    pub fn end_session(&self, name: &str) {
+        self.send(ClientMsg::EndSession { name: name.into() });
     }
 
     /// Have every pane keep this many lines of history, from now on.

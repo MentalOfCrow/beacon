@@ -34,6 +34,7 @@ const ID_SCRIM: Id = 7;
 const ID_PALETTE: Id = 8;
 const ID_SETTINGS: Id = 9;
 const ID_AGENT_NEW: Id = 10;
+const ID_SESSIONS: Id = 11;
 const ID_AGENT: Id = 6_000_000;
 const ID_TAB: Id = 1_000;
 const ID_TAB_CLOSE: Id = 2_000_000;
@@ -119,6 +120,20 @@ pub enum Action {
     /// Start the agent named in the prompt.
     StartAgent,
     ToggleSidebar,
+    /// List the sessions, to go to one, start one or end one.
+    Sessions,
+    /// Show a new session in this window, leaving the one it shows running.
+    NewSession,
+    /// As NewSession, under the name typed in the prompt.
+    NewNamedSession,
+    /// Show the session at this place in the list.
+    AttachSession(usize),
+    /// End every shell of the session at this place in the list.
+    EndSession(usize),
+    /// Ask for a new name for the session this window shows.
+    RenameSession,
+    /// Give the session the name typed in the prompt.
+    ApplyRename,
     /// Go to an agent's pane, by its place in the sidebar.
     SelectAgent(usize),
 }
@@ -404,11 +419,25 @@ impl Tab {
 pub struct Palette {
     pub input: TextInput,
     selected: usize,
-    /// Asking for a new agent's name instead of listing commands.
-    agent: bool,
+    mode: Mode,
+}
+
+/// What the palette is asking for.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Mode {
+    #[default]
+    Commands,
+    /// A new agent's name.
+    Agent,
+    /// A session to go to, start or end.
+    Sessions,
+    /// A new name for this window's session.
+    Rename,
 }
 
 struct Entry {
+    /// A dot before the label, telling what a session's shells are doing.
+    dot: Option<Status>,
     label: String,
     /// The shortcut bound to the action, if any.
     hint: String,
@@ -466,6 +495,14 @@ pub struct Shell {
     notice_frame: Frame,
     /// The session daemon, when shells are kept there.
     mux: Option<beacon_mux::Client>,
+    /// Where the daemon is and how to start it, once that is known.
+    mux_at: Option<(String, beacon_mux::Launch)>,
+    /// The session to ask the daemon for: a name, or one of its two asks.
+    pub attach: String,
+    /// The session this window shows; empty without the daemon.
+    session_name: String,
+    /// The sessions there were when the list was last opened.
+    sessions: Vec<beacon_mux::SessionInfo>,
     /// The layout last given to the daemon.
     saved_layout: Vec<u8>,
     /// Shortcut text shown beside palette commands, by action.
@@ -539,6 +576,10 @@ impl Shell {
             font_zoom: 0.0,
             notice_frame: Frame::default(),
             mux: None,
+            mux_at: None,
+            attach: beacon_mux::ATTACH_AUTO.into(),
+            session_name: String::new(),
+            sessions: Vec::new(),
             saved_layout: Vec::new(),
             hints: Default::default(),
             chrome: Vec::new(),
@@ -679,9 +720,11 @@ impl Shell {
     /// Keep shells in the session daemon from now on, starting it if it
     /// is not running. On failure shells stay in this process.
     pub fn connect_sessions(&mut self, pipe: &str, launch: beacon_mux::Launch) {
-        match beacon_mux::Client::connect(pipe, Some(launch), self.wake.clone()) {
+        self.mux_at = Some((pipe.to_string(), launch.clone()));
+        match beacon_mux::Client::connect_as(pipe, Some(launch), &self.attach, self.wake.clone()) {
             Ok(client) => {
                 client.set_scrollback(self.config.terminal.scrollback);
+                self.session_name = client.session.clone();
                 self.mux = Some(client);
                 self.keep_shells = true;
             }
@@ -761,6 +804,129 @@ impl Shell {
         !self.tabs.is_empty()
     }
 
+    // ----------------------------------------------------------- sessions
+
+    /// The name of the session this window shows, if it shows one.
+    pub fn session_name(&self) -> Option<&str> {
+        self.persistent().then_some(self.session_name.as_str())
+    }
+
+    /// Ask the daemon what sessions there are. Says why when it cannot.
+    fn refresh_sessions(&mut self) -> bool {
+        let keep = self.keep_shells;
+        match self.mux.as_mut().filter(|_| keep).map(|mux| mux.sessions()) {
+            Some(Ok(sessions)) => {
+                self.sessions = sessions;
+                true
+            }
+            Some(Err(e)) => {
+                self.notify(&format!("Could not list the sessions: {e}"), true);
+                false
+            }
+            None => {
+                self.notify("Sessions need shells that keep running when the window closes.\nTurn that on under Settings, Terminal.", false);
+                false
+            }
+        }
+    }
+
+    /// Show the list of sessions.
+    pub fn prompt_sessions(&mut self) {
+        if self.refresh_sessions() {
+            self.settings = None;
+            self.palette = Some(Palette { mode: Mode::Sessions, ..Palette::default() });
+        }
+    }
+
+    /// Ask for a new name for this window's session.
+    pub fn prompt_rename(&mut self) {
+        if self.refresh_sessions() {
+            self.settings = None;
+            self.palette = Some(Palette { mode: Mode::Rename, ..Palette::default() });
+        }
+    }
+
+    pub fn rename_session(&mut self, to: &str) {
+        let (from, to) = (self.session_name.clone(), to.trim().to_string());
+        match self.mux.as_mut().map(|mux| mux.rename_session(&from, &to)) {
+            Some(Ok(_)) => self.session_name = to,
+            Some(Err(e)) => self.notify(&format!("Could not rename the session: {e}"), true),
+            None => {}
+        }
+    }
+
+    /// Show another session in this window: one by name, or one of the
+    /// daemon's two asks. The session shown until now keeps running,
+    /// with its tabs as they are, for a window to come back to.
+    pub fn switch_session(&mut self, attach: &str) {
+        if !self.refresh_sessions() || attach == self.session_name {
+            return;
+        }
+        let Some((pipe, launch)) = self.mux_at.clone() else { return };
+        self.save_layout();
+        let client = match beacon_mux::Client::connect_as(&pipe, Some(launch), attach, self.wake.clone()) {
+            Ok(client) => client,
+            Err(e) => return self.notify(&format!("Could not open the session: {e}"), true),
+        };
+        client.set_scrollback(self.config.terminal.scrollback);
+        // Tabs with shells of this window's own stay; the rest belong to
+        // the session being left, and letting go of them ends nothing.
+        let own: Vec<Tab> = std::mem::take(&mut self.tabs).into_iter().filter(|tab| tab.tree.leaves().iter().all(|(_, _, pane)| pane.session.remote_id().is_none())).collect();
+        self.session_name = client.session.clone();
+        self.mux = Some(client);
+        self.saved_layout.clear();
+        self.restore_sessions();
+        self.tabs.extend(own);
+        if self.tabs.is_empty() {
+            self.new_tab(None);
+        }
+    }
+
+    /// Show the session at `index` of the list last asked for.
+    pub fn attach_listed(&mut self, index: usize) {
+        if let Some(name) = self.sessions.get(index).map(|s| s.name.clone()) {
+            self.switch_session(&name);
+        }
+    }
+
+    /// End the session at `index` of the list last asked for. When it is
+    /// the one this window shows, the window closes with its last shell.
+    pub fn end_listed(&mut self, index: usize) {
+        if let (Some(session), Some(mux)) = (self.sessions.get(index), &self.mux) {
+            mux.end_session(&session.name);
+        }
+    }
+
+    /// The entries of the session list matching `query`.
+    fn session_entries(&self, query: &str) -> Vec<Entry> {
+        let shells = |n: u32| if n == 1 { "1 shell".to_string() } else { format!("{n} shells") };
+        let entry = |label: String, hint: &str, action| Entry { dot: None, label, hint: hint.into(), action };
+        let mut all: Vec<Entry> = Vec::new();
+        for (i, s) in self.sessions.iter().enumerate() {
+            let hint = if s.name == self.session_name {
+                "this window"
+            } else if s.windows > 0 {
+                "open in another window"
+            } else {
+                ""
+            };
+            all.push(Entry { dot: Some(s.status), ..entry(format!("{}  \u{2014}  {}", s.name, shells(s.panes)), hint, Action::AttachSession(i)) });
+        }
+        all.push(entry("New session".into(), "", Action::NewSession));
+        all.push(entry(format!("Rename session {}\u{2026}", self.session_name), "", Action::RenameSession));
+        for (i, s) in self.sessions.iter().enumerate() {
+            let label = if s.name == self.session_name { format!("End session {} and close this window", s.name) } else { format!("End session {} ({})", s.name, shells(s.panes)) };
+            all.push(entry(label, "", Action::EndSession(i)));
+        }
+        all.retain(|e| matches(query, &e.label));
+        // A name that no session has starts one.
+        let name = query.trim();
+        if !name.is_empty() && !name.starts_with('+') && !self.sessions.iter().any(|s| s.name == name) {
+            all.push(entry(format!("New session \u{201c}{name}\u{201d}"), "", Action::NewNamedSession));
+        }
+        all
+    }
+
     /// Whether shells are kept in the session daemon.
     pub fn persistent(&self) -> bool {
         self.mux.is_some() && self.keep_shells
@@ -786,6 +952,10 @@ impl Shell {
             if matches!(event, Event::Disconnected) {
                 eprintln!("beacon: the session daemon went away");
                 self.mux = None;
+            }
+            if let Event::Renamed { name } = &event {
+                self.session_name = name.clone();
+                continue;
             }
             // A pane started from outside this window gets a tab here.
             if let (Event::Added { pane, cols, rows, label }, Some(mux)) = (&event, &self.mux)
@@ -1362,7 +1532,7 @@ impl Shell {
     /// Ask for the name of a new agent.
     pub fn prompt_agent(&mut self) {
         self.settings = None;
-        self.palette = Some(Palette { agent: true, ..Palette::default() });
+        self.palette = Some(Palette { mode: Mode::Agent, ..Palette::default() });
     }
 
     /// Start an agent under `name`: give it a git worktree of its own in
@@ -1418,10 +1588,14 @@ impl Shell {
 
     /// The commands matching `query`, in display order.
     fn entries(&self, query: &str) -> Vec<Entry> {
-        if self.palette.as_ref().is_some_and(|p| p.agent) {
-            // The prompt for an agent's name: one thing to do with it.
-            let name = query.trim();
-            return if name.is_empty() { Vec::new() } else { vec![Entry { label: format!("Start agent \u{201c}{name}\u{201d} in its own worktree"), hint: "Enter".into(), action: Action::StartAgent }] };
+        // The prompts for a name: one thing to do with it.
+        let name = query.trim();
+        let one = |label: String, action| if name.is_empty() { Vec::new() } else { vec![Entry { dot: None, label, hint: "Enter".into(), action }] };
+        match self.palette.as_ref().map(|p| p.mode).unwrap_or_default() {
+            Mode::Agent => return one(format!("Start agent \u{201c}{name}\u{201d} in its own worktree"), Action::StartAgent),
+            Mode::Rename => return one(format!("Rename session {} to \u{201c}{name}\u{201d}", self.session_name), Action::ApplyRename),
+            Mode::Sessions => return self.session_entries(query),
+            Mode::Commands => {}
         }
         let fixed = [
             ("New tab", Action::NewTab),
@@ -1442,11 +1616,14 @@ impl Shell {
             ("Minimize window", Action::Minimize),
             ("Settings", Action::ToggleSettings),
             ("New agent\u{2026}", Action::NewAgent),
+            ("Sessions\u{2026}", Action::Sessions),
+            ("New session", Action::NewSession),
+            ("Rename session\u{2026}", Action::RenameSession),
             (if self.sidebar { "Hide agents" } else { "Show agents" }, Action::ToggleSidebar),
             ("Quit Beacon", Action::CloseWindow),
         ];
-        let mut all: Vec<Entry> = fixed.into_iter().map(|(label, action)| Entry { label: label.into(), hint: self.hints.get(&action).cloned().unwrap_or_default(), action }).collect();
-        all.extend(self.tabs.iter().enumerate().map(|(i, tab)| Entry { label: format!("Go to tab {}: {}", i + 1, tab.title()), hint: String::new(), action: Action::SelectTab(i) }));
+        let mut all: Vec<Entry> = fixed.into_iter().map(|(label, action)| Entry { dot: None, label: label.into(), hint: self.hints.get(&action).cloned().unwrap_or_default(), action }).collect();
+        all.extend(self.tabs.iter().enumerate().map(|(i, tab)| Entry { dot: None, label: format!("Go to tab {}: {}", i + 1, tab.title()), hint: String::new(), action: Action::SelectTab(i) }));
         all.retain(|e| matches(query, &e.label));
         all
     }
@@ -1517,6 +1694,7 @@ impl Shell {
         Some(match self.frame.hit(x, y)? {
             ID_NEW_TAB => Action::NewTab,
             ID_SETTINGS => Action::ToggleSettings,
+            ID_SESSIONS => Action::Sessions,
             ID_AGENT_NEW => Action::NewAgent,
             id if id >= ID_AGENT => Action::SelectAgent((id - ID_AGENT) as usize),
             ID_DRAG => Action::DragWindow,
@@ -1544,7 +1722,10 @@ impl Shell {
         // of the rest.
         let n = self.tabs.len();
         let gap = 4.0 * s;
-        let mut avail = self.size.0 as f32 - 290.0 * s;
+        // The session's name, when there are sessions: a button to the list.
+        let session = self.session_name().map(|name| name.chars().take(24).collect::<String>());
+        let chip_w = session.as_ref().map_or(0.0, |name| (48.0 + 7.5 * name.chars().count() as f32) * s);
+        let mut avail = self.size.0 as f32 - 290.0 * s - chip_w;
         let compact = avail / (n.max(1) as f32) < 110.0 * s;
         // The active tab keeps room for some of its title and its close button.
         let active_extra = if compact { 52.0 * s } else { 0.0 };
@@ -1595,6 +1776,8 @@ impl Shell {
             .children(more)
             .child(ui::row().id(ID_NEW_TAB).w(30.0 * s).h(30.0 * s).center().radius(7.0 * s).hover_bg(t.hover).child(self.icon("\u{E710}", 10.0, t.text_dim)))
             .child(ui::spacer().min_w(48.0 * s).fill_h().id(ID_DRAG))
+            .children(session.map(|name| ui::row().id(ID_SESSIONS).h(28.0 * s).pad(10.0 * s, 0.0).gap(8.0 * s).radius(7.0 * s).hover_bg(t.hover).child(self.icon("\u{E7C4}", 11.0, t.text_dim)).child(ui::text(name, 12.0 * s, t.text_dim))))
+            .child(El::default().w(if chip_w > 0.0 { 6.0 * s } else { 0.0 }))
             .child(window_button(ID_SETTINGS, "\u{E713}", t.hover))
             .child(window_button(ID_MINIMIZE, "\u{E921}", t.hover))
             .child(window_button(ID_MAXIMIZE, if self.maximized { "\u{E923}" } else { "\u{E922}" }, t.hover))
@@ -1650,7 +1833,16 @@ impl Shell {
         }
         field = field.child(El::default().w((1.5 * s).round().max(1.0)).h(18.0 * s).bg(t.accent));
         if empty {
-            field = field.child(El::default().w(2.0 * s)).child(ui::text(if p.agent { "Name the new agent, such as fix-login" } else { "Type a command" }, 14.0 * s, t.text_dim).truncate());
+            field = field.child(El::default().w(2.0 * s)).child(ui::text(
+                match p.mode {
+                    Mode::Agent => "Name the new agent, such as fix-login",
+                    Mode::Sessions => "Go to a session, or type a name for a new one",
+                    Mode::Rename => "The session's new name",
+                    Mode::Commands => "Type a command",
+                },
+                14.0 * s,
+                t.text_dim,
+            ).truncate());
         } else if !p.input.after_caret().is_empty() {
             field = field.child(ui::text(p.input.after_caret(), 14.0 * s, t.text).truncate());
         }
@@ -1660,7 +1852,15 @@ impl Shell {
         let shown = PALETTE_ROWS.min(room);
         let first = (p.selected + 1).saturating_sub(shown);
         let rows = entries.iter().enumerate().skip(first).take(shown).map(|(i, e)| {
-            let mut row = ui::row().id(ID_PALETTE_ITEM + i as Id).h(34.0 * s).pad(12.0 * s, 0.0).gap(12.0 * s).radius(6.0 * s).hover_bg(t.hover).child(ui::text(e.label.as_str(), 13.0 * s, t.text).truncate()).child(ui::spacer());
+            let mut row = ui::row().id(ID_PALETTE_ITEM + i as Id).h(34.0 * s).pad(12.0 * s, 0.0).gap(12.0 * s).radius(6.0 * s).hover_bg(t.hover);
+            if let Some(status) = e.dot {
+                row = row.child(El::default().w(7.0 * s).h(7.0 * s).radius(3.5 * s).bg(match status {
+                    Status::Waiting => t.waiting,
+                    Status::Busy => t.accent,
+                    Status::Idle => [t.text_dim[0], t.text_dim[1], t.text_dim[2], 0.6],
+                }));
+            }
+            row = row.child(ui::text(e.label.as_str(), 13.0 * s, t.text).truncate()).child(ui::spacer());
             if !e.hint.is_empty() {
                 row = row.child(ui::text(e.hint.as_str(), 11.5 * s, t.text_dim));
             }
@@ -1671,7 +1871,15 @@ impl Shell {
         });
         let mut list = ui::col().pad(6.0 * s, 6.0 * s).gap(2.0 * s).children(rows);
         if entries.is_empty() {
-            list = list.child(ui::row().h(34.0 * s).pad(12.0 * s, 0.0).child(ui::text(if p.agent { "The agent gets a branch and a worktree of that name" } else { "No matching commands" }, 13.0 * s, t.text_dim)));
+            list = list.child(ui::row().h(34.0 * s).pad(12.0 * s, 0.0).child(ui::text(
+                match p.mode {
+                    Mode::Agent => "The agent gets a branch and a worktree of that name",
+                    Mode::Rename => "Shells and tabs stay as they are",
+                    Mode::Sessions | Mode::Commands => "Nothing matches",
+                },
+                13.0 * s,
+                t.text_dim,
+            )));
         }
 
         let panel = ui::col().id(ID_PALETTE).w(width).bg(t.panel).radius(10.0 * s).border(1.0, t.panel_border).child(field).child(El::default().h(1.0).bg(t.panel_border)).child(list);
@@ -1822,5 +2030,103 @@ mod tests {
         assert!(matches("tab new", "New tab"));
         assert!(matches("SHAD", "Turn shader effect on"));
         assert!(!matches("tab quit", "New tab"));
+    }
+
+    /// A window on the daemon at `pipe`, as the program opens one.
+    fn window(pipe: &str, attach: &str) -> super::Shell {
+        let config = crate::config::Config { shell: "cmd.exe /d /q /k prompt $G".into(), ..Default::default() };
+        let mut shell = super::Shell::new(&config, 1.0, std::sync::Arc::new(|| {}));
+        shell.attach = attach.into();
+        shell.connect_sessions(pipe, beacon_mux::Launch { program: "no-such-program".into(), args: Vec::new() });
+        if !shell.restore_sessions() {
+            shell.new_tab(None);
+        }
+        shell
+    }
+
+    #[test]
+    fn each_window_gets_a_session_and_can_go_to_another() {
+        use std::time::{Duration, Instant};
+        let pipe = format!(r"\\.\pipe\beacon-shell-test-{}", std::process::id());
+        let daemon = {
+            let pipe = pipe.clone();
+            std::thread::spawn(move || beacon_mux::daemon::run(&pipe))
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut script = loop {
+            match beacon_mux::Client::connect(&pipe, None, std::sync::Arc::new(|| {})) {
+                Ok(client) => break client,
+                Err(e) => assert!(Instant::now() < deadline, "no daemon: {e}"),
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        // What the daemon has, once it has caught up with windows coming and going.
+        let mut settled = |want: &[(&str, u32, u32)]| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let have = script.sessions().unwrap();
+                if have.iter().map(|s| (s.name.as_str(), s.panes, s.windows)).collect::<Vec<_>>() == want {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "wanted {want:?}, the daemon has {have:?}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+
+        // Two windows: a session each, a tab each.
+        let first = window(&pipe, beacon_mux::ATTACH_AUTO);
+        let mut second = window(&pipe, beacon_mux::ATTACH_AUTO);
+        assert_eq!((first.session_name(), first.tabs.len()), (Some("1"), 1));
+        assert_eq!((second.session_name(), second.tabs.len()), (Some("2"), 1));
+        settled(&[("1", 1, 1), ("2", 1, 1)]);
+
+        // The list tells them apart, and offers the rest.
+        second.prompt_sessions();
+        let labels = |shell: &super::Shell, query: &str| shell.entries(query).iter().map(|e| (e.label.clone(), e.hint.clone())).collect::<Vec<_>>();
+        let listed = labels(&second, "");
+        assert_eq!(listed[0], ("1  \u{2014}  1 shell".to_string(), "open in another window".to_string()));
+        assert_eq!(listed[1], ("2  \u{2014}  1 shell".to_string(), "this window".to_string()));
+        assert_eq!(listed.iter().map(|l| l.0.as_str()).skip(2).collect::<Vec<_>>(), ["New session", "Rename session 2\u{2026}", "End session 1 (1 shell)", "End session 2 and close this window"]);
+        assert_eq!(labels(&second, "work").iter().map(|l| l.0.as_str()).collect::<Vec<_>>(), ["New session \u{201c}work\u{201d}"], "a name no session has starts one");
+        second.palette = None;
+
+        // A new session in the second window: the one it showed keeps its shell.
+        second.split(crate::panes::Dir::Right);
+        second.pump();
+        second.switch_session("work");
+        assert_eq!((second.session_name(), second.tabs.len()), (Some("work"), 1));
+        settled(&[("1", 1, 1), ("2", 2, 0), ("work", 1, 1)]);
+        // Going back finds the tab as it was left, split in two.
+        second.switch_session("2");
+        assert_eq!((second.session_name(), second.tabs.len()), (Some("2"), 1));
+        assert_eq!(second.tabs[0].tree.leaves().len(), 2, "the split came back");
+        settled(&[("1", 1, 1), ("2", 2, 1), ("work", 1, 0)]);
+
+        // A name: taken ones are refused, with a notice.
+        second.rename_session("1");
+        assert_eq!((second.session_name(), second.notices.len()), (Some("2"), 1));
+        second.rename_session(" notes ");
+        assert_eq!(second.session_name(), Some("notes"));
+        settled(&[("1", 1, 1), ("notes", 2, 1), ("work", 1, 0)]);
+
+        // Closing a window leaves its session; the next window takes the
+        // one left last, not one that a window is showing.
+        drop(first);
+        settled(&[("1", 1, 0), ("notes", 2, 1), ("work", 1, 0)]);
+        let third = window(&pipe, beacon_mux::ATTACH_AUTO);
+        assert_eq!((third.session_name(), third.tabs.len()), (Some("1"), 1));
+
+        // Ending everything ends the daemon.
+        drop((second, third));
+        for name in ["1", "notes", "work"] {
+            script.end_session(name);
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !script.sessions().unwrap_or_default().is_empty() {
+            assert!(Instant::now() < deadline, "the sessions did not end");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(script);
+        daemon.join().unwrap().unwrap();
     }
 }

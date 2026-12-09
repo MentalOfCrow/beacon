@@ -124,6 +124,9 @@ const ACTIONS: &[(&str, Action)] = &[
     ("settings", Action::ToggleSettings),
     ("new-agent", Action::NewAgent),
     ("toggle-sidebar", Action::ToggleSidebar),
+    ("sessions", Action::Sessions),
+    ("new-session", Action::NewSession),
+    ("rename-session", Action::RenameSession),
 ];
 
 /// Bindings in effect when the config file says nothing.
@@ -152,6 +155,7 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("ctrl+comma", "settings"),
     ("ctrl+shift+a", "new-agent"),
     ("ctrl+shift+b", "toggle-sidebar"),
+    ("ctrl+shift+s", "sessions"),
 ];
 
 /// A shortcut in effect.
