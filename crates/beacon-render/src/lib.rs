@@ -1,0 +1,147 @@
+//! Terminal renderer.
+//!
+//! [`Painter`] turns a libghostty render state into draw instances;
+//! [`Renderer`] draws them into an offscreen frame and runs the
+//! post-process shader into the final target.
+
+mod glyphs;
+mod gpu;
+mod sprites;
+
+pub use glyphs::{CellMetrics, Glyphs};
+pub use gpu::Renderer;
+
+use beacon_vt::{CellStyle, RenderState, Rgb, Underline};
+use bytemuck::{Pod, Zeroable};
+
+/// One instanced quad.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct Instance {
+    pub pos: [f32; 2],
+    pub size: [f32; 2],
+    pub uv_pos: [f32; 2],
+    pub uv_size: [f32; 2],
+    pub color: [f32; 4],
+    pub kind: u32,
+}
+
+pub const KIND_SOLID: u32 = 0;
+pub(crate) const KIND_MASK: u32 = 1;
+pub(crate) const KIND_COLOR: u32 = 2;
+
+fn rgba(c: Rgb) -> [f32; 4] {
+    [c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0, 1.0]
+}
+
+fn solid(x: f32, y: f32, w: f32, h: f32, color: [f32; 4]) -> Instance {
+    Instance { pos: [x, y], size: [w, h], uv_pos: [0.0; 2], uv_size: [0.0; 2], color, kind: KIND_SOLID }
+}
+
+struct PaintCell {
+    x: u16,
+    y: u16,
+    style: CellStyle,
+    fg: Option<Rgb>,
+    bg: Option<Rgb>,
+    text: std::ops::Range<usize>,
+}
+
+/// Builds the instance list for one terminal frame.
+pub struct Painter {
+    pub glyphs: Glyphs,
+    pub instances: Vec<Instance>,
+    cells: Vec<PaintCell>,
+    text: String,
+}
+
+impl Painter {
+    pub fn new(font_px: f32, family: &str) -> Self {
+        Painter { glyphs: Glyphs::new(font_px, family), instances: Vec::new(), cells: Vec::new(), text: String::new() }
+    }
+
+    /// Rebuild `instances` from `frame`, with the grid's top-left at
+    /// `origin`. Returns the background colour to clear with.
+    pub fn paint(&mut self, frame: &mut RenderState, origin: [f32; 2]) -> beacon_vt::Result<[f32; 3]> {
+        self.instances.clear();
+        self.cells.clear();
+        self.text.clear();
+        let (default_bg, default_fg) = frame.default_colors()?;
+        let m = self.glyphs.metrics;
+
+        let (cells, text) = (&mut self.cells, &mut self.text);
+        frame.for_each_cell(|c| {
+            if c.text.is_empty() && c.bg.is_none() && c.style == CellStyle::default() {
+                return;
+            }
+            let start = text.len();
+            text.push_str(c.text);
+            cells.push(PaintCell { x: c.x, y: c.y, style: c.style, fg: c.fg, bg: c.bg, text: start..text.len() });
+        })?;
+
+        let pos = |c: &PaintCell| (origin[0] + c.x as f32 * m.w, origin[1] + c.y as f32 * m.h);
+
+        // Pass 1: backgrounds, so glyphs that overhang a cell are not clipped.
+        for c in &self.cells {
+            let bg = if c.style.inverse { Some(c.fg.unwrap_or(default_fg)) } else { c.bg };
+            if let Some(bg) = bg {
+                let (x, y) = pos(c);
+                self.instances.push(solid(x, y, m.w, m.h, rgba(bg)));
+            }
+        }
+
+        // Pass 2: text and decorations.
+        for c in &self.cells {
+            let (x, y) = pos(c);
+            let s = c.style;
+            let mut fg = rgba(if s.inverse { c.bg.unwrap_or(default_bg) } else { c.fg.unwrap_or(default_fg) });
+            if s.faint {
+                fg[3] = 0.5;
+            }
+            let text = &self.text[c.text.clone()];
+            if !s.invisible && !text.is_empty() && text != " " {
+                self.glyphs.push(text, s.bold, s.italic, x, y, fg, &mut self.instances);
+            }
+
+            let t = m.line;
+            let line_color = s.underline_color.map(rgba).unwrap_or(fg);
+            let under_y = (m.baseline + t + 1.0).min(m.h - t);
+            match s.underline {
+                Underline::None => {}
+                Underline::Single => self.instances.push(solid(x, y + under_y, m.w, t, line_color)),
+                Underline::Double => {
+                    let top = (under_y - t).min(m.h - 3.0 * t);
+                    self.instances.push(solid(x, y + top, m.w, t, line_color));
+                    self.instances.push(solid(x, y + top + 2.0 * t, m.w, t, line_color));
+                }
+                Underline::Curly => self.glyphs.push_curly(x, y + under_y + t, line_color, &mut self.instances),
+                Underline::Dotted => {
+                    let mut dx = 0.0;
+                    while dx < m.w {
+                        self.instances.push(solid(x + dx, y + under_y, t, t, line_color));
+                        dx += 2.0 * t;
+                    }
+                }
+                Underline::Dashed => {
+                    let dash = (m.w * 0.6).round();
+                    self.instances.push(solid(x, y + under_y, dash, t, line_color));
+                }
+            }
+            if s.strikethrough {
+                self.instances.push(solid(x, y + (m.baseline * 0.68).round(), m.w, t, fg));
+            }
+            if s.overline {
+                self.instances.push(solid(x, y, m.w, t, fg));
+            }
+        }
+
+        if let Some((cx, cy)) = frame.cursor()? {
+            let mut color = rgba(default_fg);
+            color[3] = 0.6;
+            self.instances.push(solid(origin[0] + cx as f32 * m.w, origin[1] + cy as f32 * m.h, m.w, m.h, color));
+        }
+
+        let c = rgba(default_bg);
+        Ok([c[0], c[1], c[2]])
+    }
+}

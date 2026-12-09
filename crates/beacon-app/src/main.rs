@@ -1,14 +1,14 @@
-//! Spike 3: a live shell in a wgpu window with a post-process shader.
+//! Beacon desktop application (early: one window, one pane).
 //!
-//!   beacon-spike-render                      interactive window (F1 toggles the shader)
-//!   beacon-spike-render --snapshot out.png   headless: run, render one frame, save it
+//!   beacon                       interactive window (F12 toggles the shader, for now)
+//!   beacon --snapshot out.png    headless: run a command, render one frame, save it
 //!     [--shader on|off] [--cmd "<command line>"] [--wait-ms N] [--size WxH]
 
-mod render;
+mod keymap;
 
 use beacon_pty::{Pty, SpawnOptions};
-use beacon_vt::{RenderState, Rgb, Terminal};
-use render::{Glyphs, Instance, KIND_SOLID, Renderer};
+use beacon_render::{Painter, Renderer};
+use beacon_vt::{KeyAction, KeyEncoder, KeyInput, RenderState, Terminal, mods};
 use std::{
     io::{Read, Write},
     sync::{Arc, mpsc},
@@ -19,7 +19,8 @@ use winit::{
     application::ApplicationHandler,
     event::{ElementState, WindowEvent},
     event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy},
-    keyboard::{Key, NamedKey},
+    keyboard::{Key, KeyCode, ModifiersState, PhysicalKey},
+    platform::modifier_supplement::KeyEventExtModifierSupplement,
     window::{Window, WindowId},
 };
 
@@ -27,14 +28,11 @@ const FONT_PX: f32 = 16.0;
 const FONT_FAMILY: &str = "Cascadia Mono";
 const PADDING: f32 = 8.0;
 
-fn rgba(c: Rgb) -> [f32; 4] {
-    [c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0, 1.0]
-}
-
 /// One shell: PTY, terminal state and the last captured frame.
 struct Session {
     term: Terminal,
     frame: RenderState,
+    keys: KeyEncoder,
     pty: Pty,
     writer: Box<dyn Write + Send>,
     rx: mpsc::Receiver<Vec<u8>>,
@@ -64,9 +62,9 @@ impl Session {
             }
         });
         let mut term = Terminal::new(grid.0, grid.1).unwrap();
-        // Colours the shell did not choose: a dark theme.
+        // Default colours until themes exist.
         term.write(b"\x1b]10;#d6deeb\x07\x1b]11;#0b1020\x07");
-        Session { term, frame: RenderState::new().unwrap(), pty, writer, rx, grid }
+        Session { term, frame: RenderState::new().unwrap(), keys: KeyEncoder::new().unwrap(), pty, writer, rx, grid }
     }
 
     /// Feed pending PTY output to the terminal. Returns true if any arrived.
@@ -87,46 +85,21 @@ impl Session {
         }
     }
 
-    /// Build draw instances for the current frame. Returns the clear colour.
-    fn build(&mut self, glyphs: &mut Glyphs, out: &mut Vec<Instance>) -> [f32; 3] {
-        out.clear();
+    fn paint(&mut self, painter: &mut Painter) -> [f32; 3] {
         self.frame.update(&self.term).unwrap();
-        let (bg, fg) = self.frame.default_colors().unwrap();
-        let m = glyphs.metrics;
-        let mut text_runs: Vec<(String, f32, f32, [f32; 4])> = Vec::new();
-        self.frame
-            .for_each_cell(|c| {
-                let (x, y) = (PADDING + c.x as f32 * m.w, PADDING + c.y as f32 * m.h);
-                if let Some(b) = c.bg {
-                    out.push(Instance { pos: [x, y], size: [m.w, m.h], uv_pos: [0.0; 2], uv_size: [0.0; 2], color: rgba(b), kind: KIND_SOLID });
-                }
-                if !c.text.is_empty() && c.text != " " {
-                    text_runs.push((c.text.to_string(), x, y, rgba(c.fg.unwrap_or(fg))));
-                }
-            })
-            .unwrap();
-        for (text, x, y, color) in text_runs {
-            glyphs.push(&text, x, y, color, out);
+        painter.paint(&mut self.frame, [PADDING, PADDING]).unwrap()
+    }
+
+    fn key(&mut self, input: &KeyInput<'_>) {
+        let mut bytes = Vec::new();
+        if self.keys.encode(&self.term, input, &mut bytes).is_ok() && !bytes.is_empty() {
+            let _ = self.writer.write_all(&bytes);
         }
-        if let Some((cx, cy)) = self.frame.cursor().unwrap() {
-            let mut color = rgba(fg);
-            color[3] = 0.6;
-            out.push(Instance {
-                pos: [PADDING + cx as f32 * m.w, PADDING + cy as f32 * m.h],
-                size: [m.w, m.h],
-                uv_pos: [0.0; 2],
-                uv_size: [0.0; 2],
-                color,
-                kind: KIND_SOLID,
-            });
-        }
-        let c = rgba(bg);
-        [c[0], c[1], c[2]]
     }
 }
 
-fn grid_for(size: (u32, u32), glyphs: &Glyphs) -> (u16, u16) {
-    let m = glyphs.metrics;
+fn grid_for(size: (u32, u32), painter: &Painter) -> (u16, u16) {
+    let m = painter.glyphs.metrics;
     let cols = ((size.0 as f32 - 2.0 * PADDING) / m.w).floor().max(2.0) as u16;
     let rows = ((size.1 as f32 - 2.0 * PADDING) / m.h).floor().max(1.0) as u16;
     (cols, rows)
@@ -149,6 +122,8 @@ struct SnapshotArgs {
     cmd: String,
     wait: Duration,
     size: (u32, u32),
+    /// Bytes fed straight to the terminal, bypassing the PTY (renderer tests).
+    feed: Option<Vec<u8>>,
 }
 
 fn snapshot(a: SnapshotArgs) {
@@ -156,18 +131,19 @@ fn snapshot(a: SnapshotArgs) {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let (adapter, device, queue) = pollster::block_on(device(&instance, None));
     let info = adapter.get_info();
-    let mut glyphs = Glyphs::new(FONT_PX, FONT_FAMILY);
+    let mut painter = Painter::new(FONT_PX, FONT_FAMILY);
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let mut renderer = Renderer::new(&device, format, a.size);
-    let grid = grid_for(a.size, &glyphs);
+    let grid = grid_for(a.size, &painter);
     let mut session = Session::spawn(&a.cmd, grid, || {});
     let setup = t0.elapsed();
 
-    let deadline = Instant::now() + a.wait;
-    let mut bytes = 0usize;
+    if let Some(bytes) = &a.feed {
+        session.term.write(bytes);
+    }
+    let deadline = Instant::now() + if a.feed.is_some() { Duration::ZERO } else { a.wait };
     while Instant::now() < deadline {
         while let Ok(chunk) = session.rx.recv_timeout(Duration::from_millis(20)) {
-            bytes += chunk.len();
             session.term.write(&chunk);
         }
         if session.pty.try_wait().ok().flatten().is_some() && session.rx.try_recv().is_err() {
@@ -187,16 +163,12 @@ fn snapshot(a: SnapshotArgs) {
         texture_binding_view_dimension: None,
     });
     let view = target.create_view(&Default::default());
-    let mut instances = Vec::new();
+    let clear = session.paint(&mut painter);
     let t1 = Instant::now();
-    let clear = session.build(&mut glyphs, &mut instances);
-    let build_cold = t1.elapsed();
-    let t2 = Instant::now();
-    session.build(&mut glyphs, &mut instances);
-    let build_warm = t2.elapsed();
-    renderer.draw(&device, &queue, &mut glyphs, &instances, clear, a.shader, 0.0, &view);
+    session.paint(&mut painter);
+    let warm = t1.elapsed();
+    renderer.draw(&device, &queue, &mut painter.glyphs, &painter.instances, clear, a.shader, 0.0, &view);
 
-    // Read back.
     let row = (a.size.0 * 4).div_ceil(256) * 256;
     let buf = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("readback"),
@@ -228,10 +200,8 @@ fn snapshot(a: SnapshotArgs) {
     enc.write_header().unwrap().write_image_data(&pixels).unwrap();
 
     println!("adapter: {} ({:?})", info.name, info.backend);
-    println!("grid: {}x{}  cell: {:?}", grid.0, grid.1, glyphs.metrics);
-    println!("setup (gpu + fonts + spawn): {setup:?}");
-    println!("pty bytes: {bytes}  instances: {}", instances.len());
-    println!("frame build cold: {build_cold:?}  warm: {build_warm:?}");
+    println!("grid: {}x{}  cell: {:?}", grid.0, grid.1, painter.glyphs.metrics);
+    println!("setup: {setup:?}  instances: {}  warm frame build: {warm:?}", painter.instances.len());
     println!("wrote {}", a.path);
 }
 
@@ -244,17 +214,56 @@ struct Gfx {
     device: wgpu::Device,
     queue: wgpu::Queue,
     renderer: Renderer,
-    glyphs: Glyphs,
+    painter: Painter,
     session: Session,
-    instances: Vec<Instance>,
 }
 
 struct App {
     proxy: EventLoopProxy<()>,
     cmd: String,
     gfx: Option<Gfx>,
+    modifiers: ModifiersState,
     shader_on: bool,
     started: Instant,
+}
+
+/// Translate a winit key event into libghostty's terms.
+fn key_input<'a>(event: &'a winit::event::KeyEvent, modifiers: ModifiersState) -> Option<KeyInput<'a>> {
+    let PhysicalKey::Code(code) = event.physical_key else { return None };
+    let action = match (event.state, event.repeat) {
+        (ElementState::Released, _) => KeyAction::Release,
+        (ElementState::Pressed, true) => KeyAction::Repeat,
+        (ElementState::Pressed, false) => KeyAction::Press,
+    };
+    // Control characters are the encoder's job, not text.
+    let text = event.text.as_deref().filter(|t| t.chars().all(|c| !c.is_control()));
+    let unshifted = match event.key_without_modifiers() {
+        Key::Character(s) => s.chars().next().unwrap_or('\0'),
+        _ => '\0',
+    };
+    let mut m = 0;
+    for (on, bit) in [
+        (modifiers.shift_key(), mods::SHIFT),
+        (modifiers.control_key(), mods::CTRL),
+        (modifiers.alt_key(), mods::ALT),
+        (modifiers.super_key(), mods::SUPER),
+    ] {
+        if on {
+            m |= bit;
+        }
+    }
+    let mut consumed = 0;
+    if let Some(t) = text {
+        // AltGr arrives as Ctrl+Alt on Windows; when it produced text (for
+        // example @ or # on a Turkish layout) it is not a shortcut.
+        if m & (mods::CTRL | mods::ALT) == (mods::CTRL | mods::ALT) {
+            m &= !(mods::CTRL | mods::ALT);
+        }
+        if m & mods::SHIFT != 0 && t.chars().next() != Some(unshifted) {
+            consumed |= mods::SHIFT;
+        }
+    }
+    Some(KeyInput { key: keymap::ghostty_key(code), action, mods: m, consumed_mods: consumed, text, unshifted })
 }
 
 impl ApplicationHandler<()> for App {
@@ -262,10 +271,7 @@ impl ApplicationHandler<()> for App {
         if self.gfx.is_some() {
             return;
         }
-        let window = Arc::new(
-            el.create_window(Window::default_attributes().with_title("Beacon render spike (F1: shader)").with_inner_size(winit::dpi::LogicalSize::new(1000.0, 640.0)))
-                .unwrap(),
-        );
+        let window = Arc::new(el.create_window(Window::default_attributes().with_title("Beacon").with_inner_size(winit::dpi::LogicalSize::new(1000.0, 640.0))).unwrap());
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let surface = instance.create_surface(window.clone()).unwrap();
         let (adapter, device, queue) = pollster::block_on(device(&instance, Some(&surface)));
@@ -277,14 +283,14 @@ impl ApplicationHandler<()> for App {
         config.present_mode = wgpu::PresentMode::AutoVsync;
         surface.configure(&device, &config);
 
-        let glyphs = Glyphs::new(FONT_PX * window.scale_factor() as f32, FONT_FAMILY);
+        let painter = Painter::new(FONT_PX * window.scale_factor() as f32, FONT_FAMILY);
         let renderer = Renderer::new(&device, format, (config.width, config.height));
-        let grid = grid_for((config.width, config.height), &glyphs);
+        let grid = grid_for((config.width, config.height), &painter);
         let proxy = self.proxy.clone();
         let session = Session::spawn(&self.cmd, grid, move || {
             let _ = proxy.send_event(());
         });
-        self.gfx = Some(Gfx { window, surface, config, device, queue, renderer, glyphs, session, instances: Vec::new() });
+        self.gfx = Some(Gfx { window, surface, config, device, queue, renderer, painter, session });
     }
 
     fn user_event(&mut self, el: &ActiveEventLoop, _: ()) {
@@ -301,6 +307,7 @@ impl ApplicationHandler<()> for App {
         let Some(g) = &mut self.gfx else { return };
         match event {
             WindowEvent::CloseRequested => el.exit(),
+            WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::Resized(size) => {
                 if size.width == 0 || size.height == 0 {
                     return;
@@ -309,35 +316,23 @@ impl ApplicationHandler<()> for App {
                 g.config.height = size.height;
                 g.surface.configure(&g.device, &g.config);
                 g.renderer.resize(&g.device, (size.width, size.height));
-                let m = g.glyphs.metrics;
-                g.session.resize(grid_for((size.width, size.height), &g.glyphs), (m.w as u32, m.h as u32));
+                let m = g.painter.glyphs.metrics;
+                g.session.resize(grid_for((size.width, size.height), &g.painter), (m.w as u32, m.h as u32));
                 g.window.request_redraw();
             }
-            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
-                // Placeholder input mapping; the real one uses libghostty's key encoder.
-                let bytes: Option<Vec<u8>> = match &event.logical_key {
-                    Key::Named(NamedKey::F1) => {
-                        self.shader_on = !self.shader_on;
-                        g.window.request_redraw();
-                        None
-                    }
-                    Key::Named(NamedKey::Enter) => Some(b"\r".to_vec()),
-                    Key::Named(NamedKey::Backspace) => Some(b"\x7f".to_vec()),
-                    Key::Named(NamedKey::Tab) => Some(b"\t".to_vec()),
-                    Key::Named(NamedKey::Escape) => Some(b"\x1b".to_vec()),
-                    Key::Named(NamedKey::ArrowUp) => Some(b"\x1b[A".to_vec()),
-                    Key::Named(NamedKey::ArrowDown) => Some(b"\x1b[B".to_vec()),
-                    Key::Named(NamedKey::ArrowRight) => Some(b"\x1b[C".to_vec()),
-                    Key::Named(NamedKey::ArrowLeft) => Some(b"\x1b[D".to_vec()),
-                    _ => event.text.as_ref().map(|t| t.as_bytes().to_vec()),
-                };
-                if let Some(b) = bytes {
-                    let _ = g.session.writer.write_all(&b);
+            WindowEvent::KeyboardInput { event, .. } => {
+                if event.state == ElementState::Pressed && event.physical_key == PhysicalKey::Code(KeyCode::F12) {
+                    self.shader_on = !self.shader_on;
+                    g.window.request_redraw();
+                    return;
+                }
+                if let Some(input) = key_input(&event, self.modifiers) {
+                    g.session.key(&input);
                 }
             }
             WindowEvent::RedrawRequested => {
                 g.session.pump();
-                let clear = g.session.build(&mut g.glyphs, &mut g.instances);
+                let clear = g.session.paint(&mut g.painter);
                 let frame = match g.surface.get_current_texture() {
                     wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
                     _ => {
@@ -347,7 +342,7 @@ impl ApplicationHandler<()> for App {
                     }
                 };
                 let view = frame.texture.create_view(&Default::default());
-                g.renderer.draw(&g.device, &g.queue, &mut g.glyphs, &g.instances, clear, self.shader_on, self.started.elapsed().as_secs_f32(), &view);
+                g.renderer.draw(&g.device, &g.queue, &mut g.painter.glyphs, &g.painter.instances, clear, self.shader_on, self.started.elapsed().as_secs_f32(), &view);
                 g.window.pre_present_notify();
                 g.queue.present(frame);
                 if self.shader_on {
@@ -365,20 +360,19 @@ fn main() {
     let cmd = get("--cmd").unwrap_or_else(|| "cmd.exe".into());
 
     if let Some(path) = get("--snapshot") {
-        let size = get("--size")
-            .and_then(|s| s.split_once('x').map(|(w, h)| (w.parse().unwrap(), h.parse().unwrap())))
-            .unwrap_or((1000, 640));
+        let size = get("--size").and_then(|s| s.split_once('x').map(|(w, h)| (w.parse().unwrap(), h.parse().unwrap()))).unwrap_or((1000, 640));
         snapshot(SnapshotArgs {
             path,
             shader: get("--shader").as_deref() == Some("on"),
             cmd,
             wait: Duration::from_millis(get("--wait-ms").and_then(|s| s.parse().ok()).unwrap_or(1500)),
             size,
+            feed: get("--feed").map(|p| std::fs::read(p).expect("read --feed file")),
         });
         return;
     }
 
     let event_loop = EventLoop::<()>::with_user_event().build().unwrap();
-    let mut app = App { proxy: event_loop.create_proxy(), cmd, gfx: None, shader_on: true, started: Instant::now() };
+    let mut app = App { proxy: event_loop.create_proxy(), cmd, gfx: None, modifiers: ModifiersState::empty(), shader_on: false, started: Instant::now() };
     event_loop.run_app(&mut app).unwrap();
 }

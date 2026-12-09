@@ -127,11 +127,34 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
+name = "beacon-app"
+version = "0.0.1"
+dependencies = [
+ "beacon-pty",
+ "beacon-render",
+ "beacon-vt",
+ "png",
+ "pollster",
+ "wgpu",
+ "winit",
+]
+
+[[package]]
 name = "beacon-pty"
 version = "0.0.1"
 dependencies = [
  "beacon-vt",
  "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "beacon-render"
+version = "0.0.1"
+dependencies = [
+ "beacon-vt",
+ "bytemuck",
+ "cosmic-text",
+ "wgpu",
 ]
 
 [[package]]
@@ -141,20 +164,6 @@ dependencies = [
  "beacon-pty",
  "beacon-vt",
  "tokio",
-]
-
-[[package]]
-name = "beacon-spike-render"
-version = "0.0.1"
-dependencies = [
- "beacon-pty",
- "beacon-vt",
- "bytemuck",
- "cosmic-text",
- "png",
- "pollster",
- "wgpu",
- "winit",
 ]
 
 [[package]]

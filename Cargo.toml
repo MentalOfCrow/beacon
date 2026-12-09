@@ -13,6 +13,7 @@ publish = false
 beacon-vt-sys = { path = "crates/beacon-vt-sys" }
 beacon-vt = { path = "crates/beacon-vt" }
 beacon-pty = { path = "crates/beacon-pty" }
+beacon-render = { path = "crates/beacon-render" }
 
 [profile.release]
 lto = "thin"

@@ -116,8 +116,10 @@ async fn daemon() -> io::Result<()> {
                     return Ok(()); // shell exited
                 };
                 term.write(&chunk);
-                if let Some(w) = &mut client {
-                    if write_frame(w, S_OUTPUT, &chunk).await.is_err() { client = None; }
+                if let Some(w) = &mut client
+                    && write_frame(w, S_OUTPUT, &chunk).await.is_err()
+                {
+                    client = None;
                 }
             }
             Some((from, frame)) = frame_rx.recv() => {

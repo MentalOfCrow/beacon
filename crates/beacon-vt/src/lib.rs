@@ -3,7 +3,7 @@
 //! All types here are `!Send`/`!Sync`: a terminal and everything derived
 //! from it live on one thread (the pane's IO thread).
 
-use beacon_vt_sys as sys;
+pub use beacon_vt_sys as sys;
 use std::{ffi::c_void, fmt, ptr};
 
 /// An error code returned by libghostty-vt.
@@ -130,9 +130,65 @@ pub enum Dirty {
     Full,
 }
 
+/// Underline style of a cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Underline {
+    #[default]
+    None,
+    Single,
+    Double,
+    Curly,
+    Dotted,
+    Dashed,
+}
+
+/// Text attributes of a cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CellStyle {
+    pub bold: bool,
+    pub italic: bool,
+    pub faint: bool,
+    pub inverse: bool,
+    pub invisible: bool,
+    pub strikethrough: bool,
+    pub overline: bool,
+    pub underline: Underline,
+    /// Explicit underline colour, when given as RGB.
+    pub underline_color: Option<Rgb>,
+}
+
+impl CellStyle {
+    fn from_raw(s: &sys::GhosttyStyle) -> Self {
+        let f = s.flags;
+        let has = |bit: u16| f & (1 << bit) != 0;
+        let underline = match ((f >> 8) & 0x7) as sys::GhosttySgrUnderline {
+            sys::GHOSTTY_SGR_UNDERLINE_SINGLE => Underline::Single,
+            sys::GHOSTTY_SGR_UNDERLINE_DOUBLE => Underline::Double,
+            sys::GHOSTTY_SGR_UNDERLINE_CURLY => Underline::Curly,
+            sys::GHOSTTY_SGR_UNDERLINE_DOTTED => Underline::Dotted,
+            sys::GHOSTTY_SGR_UNDERLINE_DASHED => Underline::Dashed,
+            _ => Underline::None,
+        };
+        let underline_color = (s.underline_color.tag as u32 == sys::GHOSTTY_STYLE_COLOR_RGB as u32)
+            .then(|| unsafe { s.underline_color.value.rgb }.into());
+        CellStyle {
+            bold: has(0),
+            italic: has(1),
+            faint: has(2),
+            inverse: has(4),
+            invisible: has(5),
+            strikethrough: has(6),
+            overline: has(7),
+            underline,
+            underline_color,
+        }
+    }
+}
+
 /// One cell as seen by a renderer.
 #[derive(Debug)]
 pub struct Cell<'a> {
+    pub style: CellStyle,
     pub x: u16,
     pub y: u16,
     /// The grapheme cluster, empty for a blank cell.
@@ -228,13 +284,37 @@ impl RenderState {
                 let len = self.cell_text()?;
                 let fg = self.cell_color(sys::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_FG_COLOR)?;
                 let bg = self.cell_color(sys::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR)?;
+                let style = self.cell_style()?;
                 let text = std::str::from_utf8(&self.scratch[..len]).unwrap_or("\u{FFFD}");
-                f(Cell { x, y, text, fg, bg });
+                f(Cell { style, x, y, text, fg, bg });
                 x += 1;
             }
             y += 1;
         }
         Ok(())
+    }
+
+    fn cell_style(&self) -> Result<CellStyle> {
+        let mut styled = false;
+        check(unsafe {
+            sys::ghostty_render_state_row_cells_get(
+                self.cells,
+                sys::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_HAS_STYLING,
+                &mut styled as *mut _ as *mut c_void,
+            )
+        })?;
+        if !styled {
+            return Ok(CellStyle::default());
+        }
+        let mut raw = sys::GhosttyStyle::default();
+        check(unsafe {
+            sys::ghostty_render_state_row_cells_get(
+                self.cells,
+                sys::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE,
+                &mut raw as *mut _ as *mut c_void,
+            )
+        })?;
+        Ok(CellStyle::from_raw(&raw))
     }
 
     fn cell_text(&mut self) -> Result<usize> {
@@ -283,6 +363,101 @@ impl Drop for RenderState {
     }
 }
 
+/// Whether a key went down, auto-repeated, or came up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyAction {
+    Press,
+    Repeat,
+    Release,
+}
+
+/// Modifier bits for [`KeyInput`].
+pub mod mods {
+    pub const SHIFT: u16 = 1;
+    pub const CTRL: u16 = 2;
+    pub const ALT: u16 = 4;
+    pub const SUPER: u16 = 8;
+}
+
+/// A key event in libghostty's terms.
+#[derive(Debug, Clone, Copy)]
+pub struct KeyInput<'a> {
+    /// Physical key (`sys::GHOSTTY_KEY_*`).
+    pub key: sys::GhosttyKey,
+    pub action: KeyAction,
+    pub mods: u16,
+    /// Modifiers already used up to produce `text` (usually Shift).
+    pub consumed_mods: u16,
+    /// Text the key produced, without control characters.
+    pub text: Option<&'a str>,
+    /// The key's character with no modifiers held, or 0.
+    pub unshifted: char,
+}
+
+/// Turns key events into the bytes the running program expects, following
+/// the terminal's current modes (cursor keys, Kitty keyboard protocol, ...).
+pub struct KeyEncoder {
+    enc: sys::GhosttyKeyEncoder,
+    ev: sys::GhosttyKeyEvent,
+}
+
+impl KeyEncoder {
+    pub fn new() -> Result<Self> {
+        let mut enc: sys::GhosttyKeyEncoder = ptr::null_mut();
+        check(unsafe { sys::ghostty_key_encoder_new(ptr::null(), &mut enc) })?;
+        let mut ev: sys::GhosttyKeyEvent = ptr::null_mut();
+        if let Err(e) = check(unsafe { sys::ghostty_key_event_new(ptr::null(), &mut ev) }) {
+            unsafe { sys::ghostty_key_encoder_free(enc) };
+            return Err(e);
+        }
+        Ok(KeyEncoder { enc, ev })
+    }
+
+    /// Append the encoding of `input` to `out`. Appends nothing if the key
+    /// produces no bytes in the terminal's current modes.
+    pub fn encode(&mut self, term: &Terminal, input: &KeyInput<'_>, out: &mut Vec<u8>) -> Result<()> {
+        let action = match input.action {
+            KeyAction::Press => sys::GHOSTTY_KEY_ACTION_PRESS,
+            KeyAction::Repeat => sys::GHOSTTY_KEY_ACTION_REPEAT,
+            KeyAction::Release => sys::GHOSTTY_KEY_ACTION_RELEASE,
+        };
+        let text = input.text.unwrap_or("");
+        unsafe {
+            check(sys::ghostty_key_encoder_set_from_terminal(self.enc, term.raw))?;
+            check(sys::ghostty_key_event_set_action(self.ev, action))?;
+            check(sys::ghostty_key_event_set_key(self.ev, input.key))?;
+            check(sys::ghostty_key_event_set_mods(self.ev, input.mods as sys::GhosttyMods))?;
+            check(sys::ghostty_key_event_set_consumed_mods(self.ev, input.consumed_mods as sys::GhosttyMods))?;
+            check(sys::ghostty_key_event_set_composing(self.ev, false))?;
+            check(sys::ghostty_key_event_set_utf8(self.ev, sys::GhosttyString { ptr: text.as_ptr(), len: text.len() }))?;
+            check(sys::ghostty_key_event_set_unshifted_codepoint(self.ev, input.unshifted as u32))?;
+        }
+        let mut buf = [0u8; 128];
+        let mut heap = Vec::new();
+        let mut written = 0usize;
+        let mut r = unsafe { sys::ghostty_key_encoder_encode(self.enc, self.ev, buf.as_mut_ptr(), buf.len(), &mut written) };
+        if r == sys::GHOSTTY_OUT_OF_SPACE {
+            heap.resize(written.max(1024), 0);
+            r = unsafe { sys::ghostty_key_encoder_encode(self.enc, self.ev, heap.as_mut_ptr(), heap.len(), &mut written) };
+            check(r)?;
+            out.extend_from_slice(&heap[..written]);
+            return Ok(());
+        }
+        check(r)?;
+        out.extend_from_slice(&buf[..written]);
+        Ok(())
+    }
+}
+
+impl Drop for KeyEncoder {
+    fn drop(&mut self) {
+        unsafe {
+            sys::ghostty_key_event_free(self.ev);
+            sys::ghostty_key_encoder_free(self.enc);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -315,6 +490,48 @@ mod tests {
         assert_eq!(seen[1].3, Some(Rgb { r: 10, g: 20, b: 30 }));
         assert_eq!(seen[2].2, "ç");
         assert_eq!(seen[2].4, Some(Rgb { r: 1, g: 2, b: 3 }));
+    }
+
+    #[test]
+    fn styles_are_reported() {
+        let mut t = Terminal::new(20, 2).unwrap();
+        t.write(b"\x1b[1;3mA\x1b[0;4:3mB\x1b[0;7;9mC\x1b[0mD");
+        let mut rs = RenderState::new().unwrap();
+        rs.update(&t).unwrap();
+        let mut styles = Vec::new();
+        rs.for_each_cell(|c| {
+            if !c.text.is_empty() {
+                styles.push(c.style);
+            }
+        })
+        .unwrap();
+        assert!(styles[0].bold && styles[0].italic);
+        assert_eq!(styles[1].underline, Underline::Curly);
+        assert!(styles[2].inverse && styles[2].strikethrough);
+        assert_eq!(styles[3], CellStyle::default());
+    }
+
+    fn enc(term: &Terminal, key: sys::GhosttyKey, mods: u16, text: Option<&str>, unshifted: char) -> Vec<u8> {
+        let mut e = KeyEncoder::new().unwrap();
+        let mut out = Vec::new();
+        let input = KeyInput { key, action: KeyAction::Press, mods, consumed_mods: 0, text, unshifted };
+        e.encode(term, &input, &mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn keys_follow_terminal_modes() {
+        let mut t = Terminal::new(20, 2).unwrap();
+        assert_eq!(enc(&t, sys::GHOSTTY_KEY_A, 0, Some("a"), 'a'), b"a");
+        assert_eq!(enc(&t, sys::GHOSTTY_KEY_C, mods::CTRL, None, 'c'), b"\x03");
+        assert_eq!(enc(&t, sys::GHOSTTY_KEY_ENTER, 0, None, '\0'), b"\r");
+        assert_eq!(enc(&t, sys::GHOSTTY_KEY_ARROW_UP, 0, None, '\0'), b"\x1b[A");
+        // Application cursor keys (DECCKM) change the arrow encoding.
+        t.write(b"\x1b[?1h");
+        assert_eq!(enc(&t, sys::GHOSTTY_KEY_ARROW_UP, 0, None, '\0'), b"\x1bOA");
+        // Kitty keyboard protocol: Ctrl+C becomes a CSI u sequence.
+        t.write(b"\x1b[?1l\x1b[>1u");
+        assert_eq!(enc(&t, sys::GHOSTTY_KEY_C, mods::CTRL, None, 'c'), b"\x1b[99;5u");
     }
 
     #[test]
