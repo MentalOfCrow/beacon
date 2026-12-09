@@ -30,6 +30,7 @@ pub struct Config {
     pub window: WindowConfig,
     pub theme: ThemeConfig,
     pub session: SessionConfig,
+    pub agent: AgentConfig,
     /// Shortcut changes: key combination to action name, or "none".
     pub keys: std::collections::BTreeMap<String, String>,
     /// Directory of the file this was read from, for relative paths.
@@ -55,6 +56,24 @@ pub struct SessionConfig {
     /// The daemon's pipe, when not the user's default one.
     #[serde(skip)]
     pub pipe: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct AgentConfig {
+    /// The command line an agent's pane runs, in the agent's worktree.
+    pub command: String,
+    /// The repository agents are started in from the window, when it is
+    /// not the directory Beacon was started from.
+    pub repo: Option<PathBuf>,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        // Through the shell, so the pane stays open in the worktree when
+        // the agent ends or is not installed.
+        AgentConfig { command: if cfg!(windows) { "cmd.exe /k claude".into() } else { "claude".into() }, repo: None }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -95,7 +114,7 @@ fn default_shell() -> String {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { shell: default_shell(), font: FontConfig::default(), window: WindowConfig::default(), theme: ThemeConfig::default(), session: SessionConfig::default(), keys: Default::default(), dir: None }
+        Config { shell: default_shell(), font: FontConfig::default(), window: WindowConfig::default(), theme: ThemeConfig::default(), session: SessionConfig::default(), agent: AgentConfig::default(), keys: Default::default(), dir: None }
     }
 }
 

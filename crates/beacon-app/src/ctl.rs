@@ -1,7 +1,7 @@
 //! `beacon ctl`: drive the session daemon from a command line, for
 //! scripts and agents.
 //!
-//!   beacon ctl list [--json]            the panes: id, size, status, title
+//!   beacon ctl list [--json]            the panes: id, size, status, agent name, title
 //!                                       (status: idle, busy or waiting)
 //!   beacon ctl read <pane> [--lines N]  a pane's text (the last N lines)
 //!   beacon ctl send <pane> <text> [--enter]
@@ -66,11 +66,11 @@ pub fn run(args: &[String], shell: &str) -> i32 {
             ("list", _) => {
                 let panes = client.list()?;
                 if has("--json") {
-                    let items: Vec<serde_json::Value> = panes.iter().map(|p| serde_json::json!({ "id": p.id, "cols": p.cols, "rows": p.rows, "status": p.status.name(), "title": p.title })).collect();
+                    let items: Vec<serde_json::Value> = panes.iter().map(|p| serde_json::json!({ "id": p.id, "cols": p.cols, "rows": p.rows, "status": p.status.name(), "title": p.title, "agent": p.label, "cwd": p.cwd })).collect();
                     println!("{}", serde_json::Value::Array(items));
                 } else {
                     for p in panes {
-                        println!("{}\t{}x{}\t{}\t{}", p.id, p.cols, p.rows, p.status.name(), p.title);
+                        println!("{}\t{}x{}\t{}\t{}\t{}", p.id, p.cols, p.rows, p.status.name(), if p.label.is_empty() { "-" } else { &p.label }, p.title);
                     }
                 }
             }

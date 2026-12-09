@@ -77,15 +77,26 @@ fn shells_outlive_their_clients() {
     assert_eq!(script.list().unwrap().iter().map(|p| p.id).collect::<Vec<_>>(), vec![pane]);
     assert!(script.read(pane).unwrap().contains("second-marker"));
     assert!(script.read(pane + 100).is_err(), "no such pane");
-    let extra = script.spawn_wait("cmd.exe /d /q /k prompt $G", 60, 10).unwrap();
+    let home = std::env::temp_dir().canonicalize().unwrap().display().to_string().trim_start_matches(r"\\?\").to_string();
+    let extra = script.spawn_wait_in("cmd.exe /d /q /k prompt $G", 60, 10, &home, "helper").unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         match second.wait(Duration::from_millis(200)) {
-            Some(Event::Added { pane: p, cols: 60, rows: 10 }) if p == extra => break,
+            Some(Event::Added { pane: p, cols: 60, rows: 10, label }) if p == extra && label == "helper" => break,
             _ => assert!(Instant::now() < deadline, "the new pane was not announced"),
         }
     }
-    assert_eq!(second.list().unwrap().len(), 2);
+    let listed = second.list().unwrap();
+    assert_eq!(listed.len(), 2);
+    assert_eq!((listed[1].label.as_str(), listed[1].cwd.as_str()), ("helper", home.as_str()));
+    assert_eq!((listed[0].label.as_str(), listed[0].cwd.as_str()), ("", ""));
+    // The named pane really started in its directory.
+    script.input(extra, b"cd\r");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !script.read(extra).unwrap().to_lowercase().contains(&home.to_lowercase()) {
+        assert!(Instant::now() < deadline, "the pane is not in {home}: {:?}", script.read(extra));
+        std::thread::sleep(Duration::from_millis(100));
+    }
 
     // Status: a bell makes the pane wait for the user, and everyone is
     // told; input ends the wait, and the pane then goes quiet.

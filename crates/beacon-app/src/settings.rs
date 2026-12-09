@@ -200,6 +200,8 @@ enum Toggle {
 enum Field {
     Shell,
     ShaderFile,
+    AgentCommand,
+    AgentRepo,
     Color(usize),
     FontFilter,
 }
@@ -452,6 +454,8 @@ impl Settings {
         match field {
             Field::Shell => cx.config.shell.clone(),
             Field::ShaderFile => cx.config.window.shader_file.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+            Field::AgentCommand => cx.config.agent.command.clone(),
+            Field::AgentRepo => cx.config.agent.repo.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
             Field::Color(i) => format!("#{:06x}", color_now(i, cx.theme)),
             Field::FontFilter => String::new(),
         }
@@ -466,6 +470,10 @@ impl Settings {
             Field::Shell => vec![set(&["shell"], text)],
             Field::ShaderFile if text.is_empty() => vec![unset(&["window", "shader-file"])],
             Field::ShaderFile => vec![set(&["window", "shader-file"], text)],
+            Field::AgentCommand if text.is_empty() => vec![unset(&["agent", "command"])],
+            Field::AgentCommand => vec![set(&["agent", "command"], text)],
+            Field::AgentRepo if text.is_empty() => vec![unset(&["agent", "repo"])],
+            Field::AgentRepo => vec![set(&["agent", "repo"], text)],
             Field::Color(i) => match parse_hex(text) {
                 Some(rgb) => {
                     self.hsv = rgb_to_hsv(rgb);
@@ -688,7 +696,7 @@ impl Settings {
     fn field(&mut self, field: Field, width: f32, placeholder: &str, cx: &Cx<'_>) -> El {
         let (s, t) = (cx.s, cx.theme);
         let id = self.id(Ctl::Field(field));
-        let mono = matches!(field, Field::Color(_) | Field::Shell | Field::ShaderFile);
+        let mono = !matches!(field, Field::FontFilter);
         let font = if mono { Font::Mono } else { Font::Ui };
         let px = if mono { 12.0 * s } else { 12.5 * s };
         let mut el = ui::row().id(id).w(width).h(30.0 * s).pad(10.0 * s, 0.0).radius(6.0 * s).bg(ui::rgba(0x000000, 0.28));
@@ -902,12 +910,17 @@ impl Settings {
         let s = cx.s;
         let shell = self.field(Field::Shell, 300.0 * s, "the system's shell", cx);
         let persist = self.toggle(Toggle::Persist, cx.config.session.persist, cx);
+        let agent = self.field(Field::AgentCommand, 300.0 * s, "the default agent", cx);
+        let repo = self.field(Field::AgentRepo, 300.0 * s, "where Beacon was started", cx);
         vec![
             Self::heading("Shell", cx),
             Self::setting("Command", "The program each new tab and pane starts", shell, cx),
             Self::heading("Sessions", cx),
             Self::setting("Keep shells running", "Closing the window leaves shells running; the next window brings them back", persist, cx),
             Self::setting("", "Applies to windows opened from now on. Closing a tab or pane still ends its shell", El::default(), cx),
+            Self::heading("Agents", cx),
+            Self::setting("Agent command", "What a new agent runs, in a git worktree of its own", agent, cx),
+            Self::setting("Repository", "The repository new agents work on, when started from the window", repo, cx),
         ]
     }
 

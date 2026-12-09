@@ -53,6 +53,17 @@ padding = 10.0
 # them all.
 persist = false
 
+# Agents: a coding agent in a git worktree of its own. Start one with
+# Ctrl+Shift+A in the window, or `beacon agent <name>` in a repository.
+# The agent "fix-login" of the repository C:\work\app gets the branch
+# agent/fix-login, checked out at C:\work\app.worktrees\fix-login.
+[agent]
+# The command line the agent's pane runs there.
+command = "cmd.exe /k claude"
+# The repository agents started from the window work on. Default: the
+# directory Beacon was started from.
+# repo = "C:\\work\\app"
+
 [keys]
 # Change a shortcut by mapping a key combination to an action, or to "none"
 # to free it for the program running in the terminal. Modifiers: ctrl, shift,
@@ -72,7 +83,8 @@ persist = false
 #   close-tab         (none)            focus-up          alt+up
 #   toggle-maximize   (none)            focus-down        alt+down
 #   minimize          (none)            quit              (none)
-#   settings          ctrl+comma
+#   settings          ctrl+comma        new-agent         ctrl+shift+a
+#   toggle-sidebar    ctrl+shift+b
 #   zoom-pane         ctrl+shift+z      increase-font-size  ctrl+equal
 #   reset-font-size   ctrl+0            decrease-font-size  ctrl+minus
 #

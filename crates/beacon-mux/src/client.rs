@@ -27,7 +27,7 @@ pub enum Event {
     Text { req: u32, text: String },
     Panes { req: u32, panes: Vec<PaneInfo> },
     /// Another client started a pane.
-    Added { pane: PaneId, cols: u16, rows: u16 },
+    Added { pane: PaneId, cols: u16, rows: u16, label: String },
     /// A pane became idle, busy or waiting.
     Status { pane: PaneId, status: beacon_vt::Status },
     /// The daemon went away; nothing more will arrive.
@@ -190,7 +190,7 @@ impl Client {
                             Ok(ServerMsg::Exited { pane }) => Event::Exited { pane },
                             Ok(ServerMsg::Text { req, text }) => Event::Text { req, text },
                             Ok(ServerMsg::Panes { req, panes }) => Event::Panes { req, panes },
-                            Ok(ServerMsg::Added { pane, cols, rows }) => Event::Added { pane, cols, rows },
+                            Ok(ServerMsg::Added { pane, cols, rows, label }) => Event::Added { pane, cols, rows, label },
                             Ok(ServerMsg::Status { pane, status }) => Event::Status { pane, status },
                             Ok(ServerMsg::Hello { .. }) => continue,
                             Err(_) => {
@@ -230,8 +230,14 @@ impl Client {
 
     /// Ask for a new shell; the answer is an event carrying the returned number.
     pub fn spawn(&mut self, command: &str, cols: u16, rows: u16) -> u32 {
+        self.spawn_in(command, cols, rows, "", "")
+    }
+
+    /// Start a shell in the directory `cwd` under the name `label`;
+    /// either may be empty. The answer arrives as an event.
+    pub fn spawn_in(&mut self, command: &str, cols: u16, rows: u16, cwd: &str, label: &str) -> u32 {
         let req = self.request();
-        self.send(ClientMsg::Spawn { req, cols, rows, command: command.into() });
+        self.send(ClientMsg::Spawn { req, cols, rows, command: command.into(), cwd: cwd.into(), label: label.into() });
         req
     }
 
@@ -257,7 +263,12 @@ impl Client {
 
     /// Start a new shell and wait for the daemon to say it is running.
     pub fn spawn_wait(&mut self, command: &str, cols: u16, rows: u16) -> io::Result<PaneId> {
-        let req = self.spawn(command, cols, rows);
+        self.spawn_wait_in(command, cols, rows, "", "")
+    }
+
+    /// As [`Client::spawn_in`], waiting for the daemon's answer.
+    pub fn spawn_wait_in(&mut self, command: &str, cols: u16, rows: u16, cwd: &str, label: &str) -> io::Result<PaneId> {
+        let req = self.spawn_in(command, cols, rows, cwd, label);
         self.answer(req, |event| match event {
             Event::Spawned { req: r, pane } if r == req => Ok(Ok(pane)),
             other => Err(other),

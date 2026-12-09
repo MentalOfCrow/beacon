@@ -9,6 +9,7 @@
 //!   beacon --end-sessions          end every shell the session daemon holds
 //!   beacon ctl <command>           script the session daemon (see ctl.rs)
 //!   beacon mcp                     serve the panes to agents as MCP tools (see mcp.rs)
+//!   beacon agent <name>            start an agent in a git worktree of its own (see agent.rs)
 //!
 //! Settings come from the config file (see config.example.toml);
 //! `--config <file>` picks another one and `--config-path` prints the
@@ -27,6 +28,7 @@
 // terminal or pipe it was started from.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod agent;
 mod config;
 mod ctl;
 mod keymap;
@@ -113,6 +115,9 @@ struct SnapshotArgs {
     palette: Option<String>,
     /// Open the settings dialog on this page; a trailing + opens the page's pop-up part.
     settings: Option<String>,
+    /// Show the agents sidebar, with the tabs named as these agents
+    /// (name or name:status, comma separated; empty for no agents).
+    agents: Option<String>,
     /// Display scale factor to draw at.
     scale: f32,
     /// Also show an informational notice.
@@ -218,6 +223,14 @@ fn snapshot(a: SnapshotArgs) {
     if let Some(query) = &a.palette {
         shell.toggle_palette();
         shell.text(query);
+    }
+    if let Some(names) = &a.agents {
+        shell.sidebar = true;
+        for (index, entry) in names.split(',').filter(|n| !n.is_empty()).enumerate() {
+            let (name, status) = entry.split_once(':').unwrap_or((entry, "idle"));
+            let status = [beacon_vt::Status::Idle, beacon_vt::Status::Busy, beacon_vt::Status::Waiting].into_iter().find(|s| s.name() == status).unwrap_or_default();
+            shell.label_tab(index, name, status);
+        }
     }
     if let Some(page) = &a.settings {
         // One frame to learn the window size, then the dialog over it.
@@ -512,6 +525,8 @@ impl App {
 
     fn perform(&mut self, el: &ActiveEventLoop, action: Action) {
         let Some(g) = &mut self.gfx else { return };
+        // What was typed into the palette, for actions that take it.
+        let typed = g.shell.palette.as_ref().map(|p| p.input.text().to_string());
         if action != Action::TogglePalette {
             g.shell.palette = None; // running anything dismisses the palette
         }
@@ -559,6 +574,14 @@ impl App {
             Action::ToggleMaximize => g.window.set_maximized(!g.window.is_maximized()),
             Action::CloseWindow => el.exit(),
             Action::ToggleSettings => g.shell.toggle_settings(),
+            Action::NewAgent => g.shell.prompt_agent(),
+            Action::StartAgent => {
+                if let Some(name) = typed {
+                    g.shell.start_agent(&name);
+                }
+            }
+            Action::ToggleSidebar => g.shell.sidebar = !g.shell.sidebar,
+            Action::SelectAgent(n) => g.shell.select_agent(n),
         }
         if g.shell.tabs.is_empty() {
             el.exit();
@@ -912,11 +935,17 @@ fn main() {
         let shell = Config::read(None).map(|c| c.shell).unwrap_or_else(|_| Config::default().shell);
         std::process::exit(ctl::run(&args[1..], &shell));
     }
+    // Start an agent in its own worktree, in a pane of the session daemon.
+    #[cfg(windows)]
+    if args.first().is_some_and(|a| a == "agent") {
+        let config = Config::read(None).unwrap_or_default();
+        std::process::exit(agent::run(&args[1..], &config));
+    }
     // For agents: the same operations as tools, over standard input and output.
     #[cfg(windows)]
     if args.first().is_some_and(|a| a == "mcp") {
-        let shell = Config::read(None).map(|c| c.shell).unwrap_or_else(|_| Config::default().shell);
-        std::process::exit(mcp::run(&args[1..], &shell));
+        let config = Config::read(None).unwrap_or_default();
+        std::process::exit(mcp::run(&args[1..], &config.shell, &config.agent.command));
     }
     // End every shell the session daemon holds; the daemon then ends too.
     #[cfg(windows)]
@@ -987,6 +1016,7 @@ fn main() {
             feed: get("--feed").map(|p| std::fs::read(p).expect("read --feed file")),
             palette: get("--palette"),
             settings: get("--settings"),
+            agents: get("--agents"),
             scale: get("--scale").and_then(|s| s.parse().ok()).unwrap_or(1.0),
             notice: args.iter().any(|a| a == "--notice"),
             problems: problems.clone(),

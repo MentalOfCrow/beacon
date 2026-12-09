@@ -10,7 +10,7 @@ use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Bumped whenever the messages change incompatibly.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 
 /// Largest payload either side accepts.
 const MAX_FRAME: usize = 64 << 20;
@@ -26,13 +26,18 @@ pub struct PaneInfo {
     pub title: String,
     /// Whether the pane is idle, busy or waiting for the user.
     pub status: Status,
+    /// The name the pane was started under (an agent's name), or empty.
+    pub label: String,
+    /// The directory the pane was started in, or empty for the daemon's own.
+    pub cwd: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClientMsg {
     Hello { version: u32 },
     /// Start a shell. `req` comes back in the answer.
-    Spawn { req: u32, cols: u16, rows: u16, command: String },
+    /// `cwd` and `label` may be empty: the daemon's directory, no name.
+    Spawn { req: u32, cols: u16, rows: u16, command: String, cwd: String, label: String },
     /// Ask for a pane's current state and, from then on, its output.
     Attach { pane: PaneId },
     Input { pane: PaneId, bytes: Vec<u8> },
@@ -61,7 +66,7 @@ pub enum ServerMsg {
     /// The answer to List.
     Panes { req: u32, panes: Vec<PaneInfo> },
     /// Another client started a pane.
-    Added { pane: PaneId, cols: u16, rows: u16 },
+    Added { pane: PaneId, cols: u16, rows: u16, label: String },
     /// A pane became idle, busy or waiting.
     Status { pane: PaneId, status: Status },
 }
@@ -93,12 +98,15 @@ impl<'a> Reader<'a> {
     fn rest(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.0).to_vec()
     }
+    fn string(&mut self) -> io::Result<String> {
+        String::from_utf8(self.sized()?.to_vec()).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "text is not UTF-8"))
+    }
     fn panes(&mut self) -> io::Result<Vec<PaneInfo>> {
         let mut panes = Vec::new();
         while !self.0.is_empty() {
             let (id, cols, rows, status) = (self.u64()?, self.u16()?, self.u16()?, Status::from_u8(self.take(1)?[0]));
-            let title = String::from_utf8(self.sized()?.to_vec()).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "title is not UTF-8"))?;
-            panes.push(PaneInfo { id, cols, rows, title, status });
+            let (title, label, cwd) = (self.string()?, self.string()?, self.string()?);
+            panes.push(PaneInfo { id, cols, rows, title, status, label, cwd });
         }
         Ok(panes)
     }
@@ -113,9 +121,15 @@ fn put_panes(p: &mut Vec<u8>, panes: &[PaneInfo]) {
         p.extend(pane.cols.to_le_bytes());
         p.extend(pane.rows.to_le_bytes());
         p.push(pane.status as u8);
-        p.extend((pane.title.len() as u32).to_le_bytes());
-        p.extend(pane.title.as_bytes());
+        for text in [&pane.title, &pane.label, &pane.cwd] {
+            put_string(p, text);
+        }
     }
+}
+
+fn put_string(p: &mut Vec<u8>, text: &str) {
+    p.extend((text.len() as u32).to_le_bytes());
+    p.extend(text.as_bytes());
 }
 
 fn unknown(ty: u8) -> io::Error {
@@ -130,11 +144,13 @@ impl ClientMsg {
                 p.extend(version.to_le_bytes());
                 0
             }
-            ClientMsg::Spawn { req, cols, rows, command } => {
+            ClientMsg::Spawn { req, cols, rows, command, cwd, label } => {
                 p.extend(req.to_le_bytes());
                 p.extend(cols.to_le_bytes());
                 p.extend(rows.to_le_bytes());
-                p.extend(command.as_bytes());
+                for text in [command, cwd, label] {
+                    put_string(&mut p, text);
+                }
                 1
             }
             ClientMsg::Attach { pane } => {
@@ -178,7 +194,7 @@ impl ClientMsg {
         let mut r = Reader(payload);
         Ok(match ty {
             0 => ClientMsg::Hello { version: r.u32()? },
-            1 => ClientMsg::Spawn { req: r.u32()?, cols: r.u16()?, rows: r.u16()?, command: r.text()? },
+            1 => ClientMsg::Spawn { req: r.u32()?, cols: r.u16()?, rows: r.u16()?, command: r.string()?, cwd: r.string()?, label: r.string()? },
             2 => ClientMsg::Attach { pane: r.u64()? },
             3 => ClientMsg::Input { pane: r.u64()?, bytes: r.rest() },
             4 => ClientMsg::Resize { pane: r.u64()?, cols: r.u16()?, rows: r.u16()?, cell_w: r.u16()?, cell_h: r.u16()? },
@@ -238,10 +254,11 @@ impl ServerMsg {
                 put_panes(&mut p, panes);
                 17
             }
-            ServerMsg::Added { pane, cols, rows } => {
+            ServerMsg::Added { pane, cols, rows, label } => {
                 p.extend(pane.to_le_bytes());
                 p.extend(cols.to_le_bytes());
                 p.extend(rows.to_le_bytes());
+                p.extend(label.as_bytes());
                 18
             }
             ServerMsg::Status { pane, status } => {
@@ -267,7 +284,7 @@ impl ServerMsg {
             15 => ServerMsg::Exited { pane: r.u64()? },
             16 => ServerMsg::Text { req: r.u32()?, text: r.text()? },
             17 => ServerMsg::Panes { req: r.u32()?, panes: r.panes()? },
-            18 => ServerMsg::Added { pane: r.u64()?, cols: r.u16()?, rows: r.u16()? },
+            18 => ServerMsg::Added { pane: r.u64()?, cols: r.u16()?, rows: r.u16()?, label: r.text()? },
             19 => ServerMsg::Status { pane: r.u64()?, status: Status::from_u8(r.take(1)?[0]) },
             other => return Err(unknown(other)),
         })
@@ -303,7 +320,8 @@ mod tests {
     fn every_message_survives_the_wire() {
         let client = [
             ClientMsg::Hello { version: VERSION },
-            ClientMsg::Spawn { req: 7, cols: 120, rows: 40, command: "pwsh.exe -NoLogo".into() },
+            ClientMsg::Spawn { req: 7, cols: 120, rows: 40, command: "pwsh.exe -NoLogo".into(), cwd: String::new(), label: String::new() },
+            ClientMsg::Spawn { req: 8, cols: 80, rows: 24, command: "claude".into(), cwd: r"C:\work\app.worktrees\fix-login".into(), label: "fix-login".into() },
             ClientMsg::Attach { pane: 3 },
             ClientMsg::Input { pane: 3, bytes: b"dir\r".to_vec() },
             ClientMsg::Resize { pane: 3, cols: 80, rows: 24, cell_w: 9, cell_h: 18 },
@@ -317,7 +335,7 @@ mod tests {
             assert_eq!(ClientMsg::decode(ty, &p).unwrap(), m);
         }
         let server = [
-            ServerMsg::Hello { version: VERSION, layout: vec![1, 2, 3], panes: vec![PaneInfo { id: 1, cols: 80, rows: 24, title: "pwsh".into(), status: Status::Busy }, PaneInfo { id: 9, cols: 200, rows: 60, title: String::new(), status: Status::Idle }] },
+            ServerMsg::Hello { version: VERSION, layout: vec![1, 2, 3], panes: vec![PaneInfo { id: 1, cols: 80, rows: 24, title: "pwsh".into(), status: Status::Busy, label: "fix-login".into(), cwd: r"C:\work".into() }, PaneInfo { id: 9, cols: 200, rows: 60, title: String::new(), status: Status::Idle, label: String::new(), cwd: String::new() }] },
             ServerMsg::Hello { version: VERSION, layout: vec![], panes: vec![] },
             ServerMsg::Spawned { req: 7, pane: 4 },
             ServerMsg::Error { req: 7, message: "no such program".into() },
@@ -325,9 +343,9 @@ mod tests {
             ServerMsg::Output { pane: 4, bytes: vec![0, 255, 27] },
             ServerMsg::Exited { pane: 4 },
             ServerMsg::Text { req: 9, text: "prompt> \u{11f}".into() },
-            ServerMsg::Panes { req: 10, panes: vec![PaneInfo { id: 2, cols: 80, rows: 24, title: "top \u{2014} 1".into(), status: Status::Waiting }] },
+            ServerMsg::Panes { req: 10, panes: vec![PaneInfo { id: 2, cols: 80, rows: 24, title: "top \u{2014} 1".into(), status: Status::Waiting, label: String::new(), cwd: String::new() }] },
             ServerMsg::Status { pane: 2, status: Status::Waiting },
-            ServerMsg::Added { pane: 5, cols: 100, rows: 30 },
+            ServerMsg::Added { pane: 5, cols: 100, rows: 30, label: "fix-login".into() },
         ];
         for m in server {
             let (ty, p) = m.encode();

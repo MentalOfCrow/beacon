@@ -122,6 +122,8 @@ const ACTIONS: &[(&str, Action)] = &[
     ("minimize", Action::Minimize),
     ("quit", Action::CloseWindow),
     ("settings", Action::ToggleSettings),
+    ("new-agent", Action::NewAgent),
+    ("toggle-sidebar", Action::ToggleSidebar),
 ];
 
 /// Bindings in effect when the config file says nothing.
@@ -148,6 +150,8 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("shift+pagedown", "scroll-page-down"),
     ("f12", "toggle-shader"),
     ("ctrl+comma", "settings"),
+    ("ctrl+shift+a", "new-agent"),
+    ("ctrl+shift+b", "toggle-sidebar"),
 ];
 
 /// A shortcut in effect.

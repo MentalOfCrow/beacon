@@ -7,6 +7,7 @@ use crate::{
     panes::{Dir, Move, PaneId, Shape, Tree},
     theme::Theme,
 };
+use crate::agent;
 use crate::settings::{self, Edit, Settings};
 use beacon_pty::{Pty, SpawnOptions};
 use beacon_vt::Status;
@@ -32,6 +33,8 @@ const ID_PANE: Id = 6;
 const ID_SCRIM: Id = 7;
 const ID_PALETTE: Id = 8;
 const ID_SETTINGS: Id = 9;
+const ID_AGENT_NEW: Id = 10;
+const ID_AGENT: Id = 6_000_000;
 const ID_TAB: Id = 1_000;
 const ID_TAB_CLOSE: Id = 2_000_000;
 const ID_PALETTE_ITEM: Id = 3_000_000;
@@ -111,6 +114,13 @@ pub enum Action {
     ToggleMaximize,
     CloseWindow,
     ToggleSettings,
+    /// Ask for a name, then start an agent under it.
+    NewAgent,
+    /// Start the agent named in the prompt.
+    StartAgent,
+    ToggleSidebar,
+    /// Go to an agent's pane, by its place in the sidebar.
+    SelectAgent(usize),
 }
 
 /// What the settings dialog needs to know, from the shell's own fields.
@@ -153,6 +163,8 @@ pub struct Session {
     /// does it for the shells it holds and reports the result.
     tracker: beacon_vt::status::Tracker,
     status: Status,
+    /// The name the pane was started under, for an agent; else empty.
+    label: String,
 }
 
 /// Where a session's shell runs.
@@ -180,10 +192,10 @@ struct SavedTab {
 }
 
 impl Session {
-    fn spawn(cmd: &str, grid: (u16, u16), theme: &Theme, wake: Arc<dyn Fn() + Send + Sync>) -> std::io::Result<Self> {
+    fn spawn(cmd: &str, cwd: Option<&std::path::Path>, grid: (u16, u16), theme: &Theme, wake: Arc<dyn Fn() + Send + Sync>) -> std::io::Result<Self> {
         let mut pty = Pty::spawn(&SpawnOptions {
             command_line: cmd.into(),
-            cwd: None,
+            cwd: cwd.map(Into::into),
             env: vec![("TERM".into(), "xterm-256color".into()), ("COLORTERM".into(), "truecolor".into())],
             cols: grid.0,
             rows: grid.1,
@@ -212,7 +224,7 @@ impl Session {
     fn new(link: Link, writer: Box<dyn Write + Send>, grid: (u16, u16), theme: &Theme) -> std::io::Result<Self> {
         let mut term = Terminal::new(grid.0, grid.1).map_err(std::io::Error::other)?;
         term.write(theme_colors(theme).as_bytes());
-        Ok(Session { term, frame: RenderState::new().map_err(std::io::Error::other)?, keys: KeyEncoder::new().map_err(std::io::Error::other)?, mouse: MouseEncoder::new().map_err(std::io::Error::other)?, link, writer, grid, tracker: Default::default(), status: Status::Idle })
+        Ok(Session { term, frame: RenderState::new().map_err(std::io::Error::other)?, keys: KeyEncoder::new().map_err(std::io::Error::other)?, mouse: MouseEncoder::new().map_err(std::io::Error::other)?, link, writer, grid, tracker: Default::default(), status: Status::Idle, label: String::new() })
     }
 
     /// The daemon's id for this session's pane, if it lives there.
@@ -357,6 +369,10 @@ impl Tab {
     }
 
     fn title(&self) -> String {
+        // An agent's tab goes by the agent's name.
+        if let Some(label) = self.session().map(|s| &s.label).filter(|l| !l.is_empty()) {
+            return label.clone();
+        }
         let raw = self.session().and_then(|s| s.term.title()).unwrap_or_else(|| format!("Terminal {}", self.number));
         // Show the last path component of titles such as C:\WINDOWS\system32\cmd.exe.
         raw.rsplit(['\\', '/']).next().filter(|s| !s.is_empty()).unwrap_or(&raw).to_string()
@@ -367,6 +383,8 @@ impl Tab {
 pub struct Palette {
     pub input: TextInput,
     selected: usize,
+    /// Asking for a new agent's name instead of listing commands.
+    agent: bool,
 }
 
 struct Entry {
@@ -398,6 +416,8 @@ pub struct Shell {
     pub bindings: Vec<crate::keys::Binding>,
     pub config_file: String,
     font_lists: (Vec<String>, Vec<String>),
+    /// Whether the list of agents is shown beside the panes.
+    pub sidebar: bool,
     /// Set while a thread is waiting to wake the window for a status change.
     status_timer: Arc<std::sync::atomic::AtomicBool>,
     notices: Vec<Notice>,
@@ -465,6 +485,7 @@ impl Shell {
             config_file: String::new(),
             font_lists: Default::default(),
             status_timer: Default::default(),
+            sidebar: false,
             notices: Vec::new(),
             font_size: config.font.size,
             fonts: config.fonts(),
@@ -566,17 +587,23 @@ impl Shell {
     }
 
     fn spawn_pane(&mut self, cmd: Option<&str>) -> Option<(PaneId, PaneState)> {
+        self.spawn_pane_in(cmd, None, "")
+    }
+
+    /// Start a shell in the directory `cwd`, under the name `label`.
+    fn spawn_pane_in(&mut self, cmd: Option<&str>, cwd: Option<&std::path::Path>, label: &str) -> Option<(PaneId, PaneState)> {
         let grid = self.tabs.get(self.active).and_then(|t| t.session()).map_or((80, 24), |s| s.grid);
         let cmd = cmd.unwrap_or(&self.default_cmd);
         let session = match &mut self.mux {
-            Some(mux) => mux.spawn_wait(cmd, grid.0, grid.1).and_then(|pane| {
+            Some(mux) => mux.spawn_wait_in(cmd, grid.0, grid.1, &cwd.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(), label).and_then(|pane| {
                 mux.attach(pane);
                 Session::remote(mux.handle(pane), grid, &self.theme)
             }),
-            None => Session::spawn(cmd, grid, &self.theme, self.wake.clone()),
+            None => Session::spawn(cmd, cwd, grid, &self.theme, self.wake.clone()),
         };
         match session {
-            Ok(session) => {
+            Ok(mut session) => {
+                session.label = label.to_string();
                 let id = self.next_pane;
                 self.next_pane += 1;
                 Some((id, PaneState::new(session)))
@@ -611,7 +638,8 @@ impl Shell {
         let (theme, mut next_pane) = (self.theme.clone(), self.next_pane);
         let mut adopt = |remote: u64, alive: &mut Vec<beacon_mux::PaneInfo>| {
             let info = alive.remove(alive.iter().position(|p| p.id == remote)?);
-            let session = Session::remote(mux.handle(info.id), (info.cols, info.rows), &theme).ok()?;
+            let mut session = Session::remote(mux.handle(info.id), (info.cols, info.rows), &theme).ok()?;
+            session.label = info.label.clone();
             mux.attach(info.id);
             next_pane += 1;
             Some((next_pane - 1, PaneState::new(session)))
@@ -674,10 +702,12 @@ impl Shell {
                 self.mux = None;
             }
             // A pane started from outside this window gets a tab here.
-            if let (Event::Added { pane, cols, rows }, Some(mux)) = (&event, &self.mux)
-                && let Ok(session) = Session::remote(mux.handle(*pane), (*cols, *rows), &self.theme)
+            if let (Event::Added { pane, cols, rows, label }, Some(mux)) = (&event, &self.mux)
+                && let Ok(mut session) = Session::remote(mux.handle(*pane), (*cols, *rows), &self.theme)
             {
                 mux.attach(*pane);
+                session.label = label.clone();
+                self.sidebar |= !label.is_empty(); // an agent arrived: show the list
                 self.tabs.push(Tab { tree: Tree::new(self.next_pane, PaneState::new(session)), focus: self.next_pane, zoomed: false, number: self.next_number });
                 self.next_pane += 1;
                 self.next_number += 1;
@@ -1194,8 +1224,72 @@ impl Shell {
         edits
     }
 
+    // ------------------------------------------------------------- agents
+
+    /// Ask for the name of a new agent.
+    pub fn prompt_agent(&mut self) {
+        self.settings = None;
+        self.palette = Some(Palette { agent: true, ..Palette::default() });
+    }
+
+    /// Start an agent under `name`: give it a git worktree of its own in
+    /// the configured repository, and a tab running the agent command.
+    pub fn start_agent(&mut self, name: &str) {
+        let name = name.trim();
+        let Some(dir) = self.config.agent.repo.clone().or_else(|| std::env::current_dir().ok()) else { return self.notify("There is no directory to start the agent in.", true) };
+        let (place, made) = match agent::prepare(&dir, name, None) {
+            Ok(prepared) => prepared,
+            Err(e) => return self.notify(&format!("Could not start the agent: {e}\nSet the repository under Settings, Terminal, Agents."), true),
+        };
+        let command = self.config.agent.command.clone();
+        let Some((id, pane)) = self.spawn_pane_in(Some(&command), Some(&place.path), name) else { return };
+        self.tabs.push(Tab { tree: Tree::new(id, pane), focus: id, zoomed: false, number: self.next_number });
+        self.next_number += 1;
+        self.active = self.tabs.len() - 1;
+        self.sidebar = true;
+        self.notify(&format!("Agent {name} works on branch {} in {}{}", place.branch, place.path.display(), if made { "" } else { " (an existing worktree)" }), false);
+    }
+
+    /// The agents' panes in tab order: tab, pane, name and status.
+    fn agents(&self) -> Vec<(usize, PaneId, &str, Status)> {
+        let mut all = Vec::new();
+        for (index, tab) in self.tabs.iter().enumerate() {
+            for (id, _, pane) in tab.tree.leaves() {
+                if !pane.session.label.is_empty() {
+                    all.push((index, id, pane.session.label.as_str(), pane.session.status));
+                }
+            }
+        }
+        all
+    }
+
+    /// Show the pane of agent number `n` of the sidebar.
+    pub fn select_agent(&mut self, n: usize) {
+        let Some((tab, pane)) = self.agents().get(n).map(|a| (a.0, a.1)) else { return };
+        self.select(tab);
+        if let Some(tab) = self.tabs.get_mut(tab) {
+            tab.focus = pane;
+            if tab.zoomed {
+                tab.zoomed = false;
+            }
+        }
+    }
+
+    /// Name the focused pane of a tab as an agent's, for screenshots.
+    pub fn label_tab(&mut self, index: usize, label: &str, status: Status) {
+        if let Some(session) = self.tabs.get_mut(index).and_then(|t| t.session_mut()) {
+            session.label = label.to_string();
+            session.status = status;
+        }
+    }
+
     /// The commands matching `query`, in display order.
     fn entries(&self, query: &str) -> Vec<Entry> {
+        if self.palette.as_ref().is_some_and(|p| p.agent) {
+            // The prompt for an agent's name: one thing to do with it.
+            let name = query.trim();
+            return if name.is_empty() { Vec::new() } else { vec![Entry { label: format!("Start agent \u{201c}{name}\u{201d} in its own worktree"), hint: "Enter".into(), action: Action::StartAgent }] };
+        }
         let fixed = [
             ("New tab", Action::NewTab),
             ("Close tab", Action::CloseCurrentTab),
@@ -1214,6 +1308,8 @@ impl Shell {
             (if self.maximized { "Restore window" } else { "Maximize window" }, Action::ToggleMaximize),
             ("Minimize window", Action::Minimize),
             ("Settings", Action::ToggleSettings),
+            ("New agent\u{2026}", Action::NewAgent),
+            (if self.sidebar { "Hide agents" } else { "Show agents" }, Action::ToggleSidebar),
             ("Quit Beacon", Action::CloseWindow),
         ];
         let mut all: Vec<Entry> = fixed.into_iter().map(|(label, action)| Entry { label: label.into(), hint: self.hints.get(&action).cloned().unwrap_or_default(), action }).collect();
@@ -1288,6 +1384,8 @@ impl Shell {
         Some(match self.frame.hit(x, y)? {
             ID_NEW_TAB => Action::NewTab,
             ID_SETTINGS => Action::ToggleSettings,
+            ID_AGENT_NEW => Action::NewAgent,
+            id if id >= ID_AGENT => Action::SelectAgent((id - ID_AGENT) as usize),
             ID_DRAG => Action::DragWindow,
             ID_MINIMIZE => Action::Minimize,
             ID_MAXIMIZE => Action::ToggleMaximize,
@@ -1369,7 +1467,39 @@ impl Shell {
             .child(window_button(ID_MAXIMIZE, if self.maximized { "\u{E923}" } else { "\u{E922}" }, t.hover))
             .child(window_button(ID_CLOSE, "\u{E8BB}", t.danger));
 
-        ui::col().bg([t.chrome[0], t.chrome[1], t.chrome[2], self.opacity]).child(title_bar).child(ui::slot(ID_PANE))
+        let mut body = ui::row().grow();
+        if self.sidebar {
+            body = body.child(self.sidebar_tree());
+        }
+        ui::col().bg([t.chrome[0], t.chrome[1], t.chrome[2], self.opacity]).child(title_bar).child(body.child(ui::slot(ID_PANE).fill_h()))
+    }
+
+    /// The list of agents beside the panes.
+    fn sidebar_tree(&self) -> El {
+        let (s, t) = (self.scale, &self.theme);
+        let agents = self.agents();
+        let shown = self.tabs.get(self.active).map(|tab| (self.active, tab.focus));
+        let add = ui::row().id(ID_AGENT_NEW).w(24.0 * s).h(24.0 * s).center().radius(6.0 * s).hover_bg(t.hover_strong).hover_fg(t.text).child(self.icon("\u{E710}", 9.0, t.text_dim));
+        let header = ui::row().h(34.0 * s).pad(6.0 * s, 0.0).child(ui::text("AGENTS", 10.5 * s, t.text_dim).bold()).child(ui::spacer()).child(add);
+        let mut list = ui::col().w(216.0 * s).fill_h().pad(8.0 * s, 2.0 * s).gap(2.0 * s).bg(ui::rgba(0x000000, 0.16)).child(header);
+        for (n, (tab, pane, name, status)) in agents.iter().enumerate() {
+            let (dot, doing) = match status {
+                Status::Waiting => (t.waiting, "Waiting for you"),
+                Status::Busy => (t.accent, "Working"),
+                Status::Idle => ([t.text_dim[0], t.text_dim[1], t.text_dim[2], 0.6], "Idle"),
+            };
+            let words = ui::col().grow().gap(2.0 * s).child(ui::text(*name, 12.5 * s, t.text).truncate()).child(ui::text(doing, 11.0 * s, if *status == Status::Waiting { t.waiting } else { t.text_dim }).truncate());
+            let mut row = ui::row().id(ID_AGENT + n as Id).h(44.0 * s).pad(10.0 * s, 0.0).gap(10.0 * s).radius(7.0 * s).hover_bg(t.hover).child(El::default().w(7.0 * s).h(7.0 * s).radius(3.5 * s).bg(dot)).child(words);
+            if shown == Some((*tab, *pane)) {
+                row = row.bg(t.selected);
+            }
+            list = list.child(row);
+        }
+        if agents.is_empty() {
+            let hint = self.hints.get(&Action::NewAgent).map_or("the + above".to_string(), |keys| keys.clone());
+            list = list.child(ui::col().pad(6.0 * s, 6.0 * s).gap(4.0 * s).child(ui::text("No agents yet.", 12.0 * s, t.text_dim)).child(ui::text(format!("Start one with {hint}."), 12.0 * s, t.text_dim).truncate()));
+        }
+        list
     }
 
     fn palette_tree(&self, p: &Palette) -> El {
@@ -1387,7 +1517,7 @@ impl Shell {
         }
         field = field.child(El::default().w((1.5 * s).round().max(1.0)).h(18.0 * s).bg(t.accent));
         if empty {
-            field = field.child(El::default().w(2.0 * s)).child(ui::text("Type a command", 14.0 * s, t.text_dim).truncate());
+            field = field.child(El::default().w(2.0 * s)).child(ui::text(if p.agent { "Name the new agent, such as fix-login" } else { "Type a command" }, 14.0 * s, t.text_dim).truncate());
         } else if !p.input.after_caret().is_empty() {
             field = field.child(ui::text(p.input.after_caret(), 14.0 * s, t.text).truncate());
         }
@@ -1408,7 +1538,7 @@ impl Shell {
         });
         let mut list = ui::col().pad(6.0 * s, 6.0 * s).gap(2.0 * s).children(rows);
         if entries.is_empty() {
-            list = list.child(ui::row().h(34.0 * s).pad(12.0 * s, 0.0).child(ui::text("No matching commands", 13.0 * s, t.text_dim)));
+            list = list.child(ui::row().h(34.0 * s).pad(12.0 * s, 0.0).child(ui::text(if p.agent { "The agent gets a branch and a worktree of that name" } else { "No matching commands" }, 13.0 * s, t.text_dim)));
         }
 
         let panel = ui::col().id(ID_PALETTE).w(width).bg(t.panel).radius(10.0 * s).border(1.0, t.panel_border).child(field).child(El::default().h(1.0).bg(t.panel_border)).child(list);

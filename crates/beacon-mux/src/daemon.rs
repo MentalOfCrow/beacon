@@ -26,6 +26,8 @@ struct Pane {
     tracker: Tracker,
     /// The status clients were last told.
     status: Status,
+    label: String,
+    cwd: String,
 }
 
 enum Event {
@@ -50,11 +52,11 @@ impl Daemon {
         }
     }
 
-    fn spawn(&mut self, cols: u16, rows: u16, command: &str) -> io::Result<PaneId> {
+    fn spawn(&mut self, cols: u16, rows: u16, command: &str, cwd: String, label: String) -> io::Result<PaneId> {
         let (cols, rows) = (cols.max(2), rows.max(1));
         let mut pty = Pty::spawn(&SpawnOptions {
             command_line: command.into(),
-            cwd: None,
+            cwd: (!cwd.is_empty()).then(|| cwd.clone().into()),
             env: vec![("TERM".into(), "xterm-256color".into()), ("COLORTERM".into(), "truecolor".into())],
             cols,
             rows,
@@ -74,7 +76,7 @@ impl Daemon {
             }
             let _ = events.send(Event::Closed(id));
         });
-        self.panes.insert(id, Pane { pty, input, term, size: (cols, rows), watchers: Vec::new(), tracker: Tracker::new(), status: Status::Idle });
+        self.panes.insert(id, Pane { pty, input, term, size: (cols, rows), watchers: Vec::new(), tracker: Tracker::new(), status: Status::Idle, label, cwd });
         Ok(id)
     }
 
@@ -93,7 +95,7 @@ impl Daemon {
     }
 
     fn list(&self) -> Vec<PaneInfo> {
-        let mut panes: Vec<PaneInfo> = self.panes.iter().map(|(id, p)| PaneInfo { id: *id, cols: p.size.0, rows: p.size.1, title: p.term.title().unwrap_or_default(), status: p.status }).collect();
+        let mut panes: Vec<PaneInfo> = self.panes.iter().map(|(id, p)| PaneInfo { id: *id, cols: p.size.0, rows: p.size.1, title: p.term.title().unwrap_or_default(), status: p.status, label: p.label.clone(), cwd: p.cwd.clone() }).collect();
         panes.sort_by_key(|p| p.id);
         panes
     }
@@ -109,14 +111,14 @@ impl Daemon {
                 };
                 self.send(client, answer);
             }
-            ClientMsg::Spawn { req, cols, rows, command } => {
-                let answer = match self.spawn(cols, rows, &command) {
+            ClientMsg::Spawn { req, cols, rows, command, cwd, label } => {
+                let answer = match self.spawn(cols, rows, &command, cwd, label.clone()) {
                     Ok(pane) => {
                         // Other clients hear of it, so an open window can show it.
                         let size = self.panes[&pane].size;
                         for (other, tx) in &self.clients {
                             if *other != client {
-                                let _ = tx.send(ServerMsg::Added { pane, cols: size.0, rows: size.1 });
+                                let _ = tx.send(ServerMsg::Added { pane, cols: size.0, rows: size.1, label: label.clone() });
                             }
                         }
                         ServerMsg::Spawned { req, pane }

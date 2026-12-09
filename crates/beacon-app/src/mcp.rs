@@ -26,6 +26,8 @@ pub struct Server {
     launch: Option<Launch>,
     /// The command a new pane runs when none is given.
     shell: String,
+    /// The command a new agent runs.
+    agent: String,
     client: Option<Client>,
 }
 
@@ -34,7 +36,7 @@ fn tools() -> Value {
     json!([
         {
             "name": "list_panes",
-            "description": "List the terminal panes Beacon is running: id, size, title and status. Status is \"idle\" (at rest), \"busy\" (a command is running or output is arriving) or \"waiting\" (the program rang the bell or sent a notification and has had no input since).",
+            "description": "List the terminal panes Beacon is running: id, size, title, status, and for an agent's pane its name and worktree. Status is \"idle\" (at rest), \"busy\" (a command is running or output is arriving) or \"waiting\" (the program rang the bell or sent a notification and has had no input since).",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
@@ -51,6 +53,11 @@ fn tools() -> Value {
             "name": "spawn_pane",
             "description": "Start a new shell in a new pane and return its id. An open Beacon window shows it as a new tab. `command` is the command line to run instead of the user's default shell.",
             "inputSchema": { "type": "object", "properties": { "command": { "type": "string" } } }
+        },
+        {
+            "name": "start_agent",
+            "description": "Start another coding agent on a task of its own. It gets a new branch `agent/<name>` checked out as a separate git worktree beside the repository, and a pane running the agent there, so it cannot disturb other checkouts. Returns the pane id, branch and worktree path; give it its task with send_input and follow it with wait_for. Starting a name again reuses its worktree. The worktree and branch are kept when the pane ends.",
+            "inputSchema": { "type": "object", "properties": { "name": { "type": "string", "description": "Short name: letters, digits, '-', '_' and '.'" }, "repo": { "type": "string", "description": "A directory inside the repository. Default: this server's working directory" }, "base": { "type": "string", "description": "Branch or commit to start from. Default: HEAD" } }, "required": ["name"] }
         },
         {
             "name": "kill_pane",
@@ -76,8 +83,8 @@ fn bad(message: impl Into<String>) -> io::Error {
 }
 
 impl Server {
-    pub fn new(pipe: String, launch: Option<Launch>, shell: String) -> Self {
-        Server { pipe, launch, shell, client: None }
+    pub fn new(pipe: String, launch: Option<Launch>, shell: String, agent: String) -> Self {
+        Server { pipe, launch, shell, agent, client: None }
     }
 
     /// The connection to the daemon, made when first needed. Only
@@ -100,7 +107,7 @@ impl Server {
         match name {
             "list_panes" => {
                 let panes = self.client(false)?.list()?;
-                let items: Vec<Value> = panes.iter().map(|p| json!({ "id": p.id, "cols": p.cols, "rows": p.rows, "status": p.status.name(), "title": p.title })).collect();
+                let items: Vec<Value> = panes.iter().map(|p| json!({ "id": p.id, "cols": p.cols, "rows": p.rows, "status": p.status.name(), "title": p.title, "agent": p.label, "cwd": p.cwd })).collect();
                 Ok(Value::Array(items).to_string())
             }
             "read_pane" => Ok(tail(&self.client(false)?.read(pane()?)?, lines(DEFAULT_LINES))),
@@ -120,6 +127,13 @@ impl Server {
                 let command = args.get("command").and_then(Value::as_str).filter(|c| !c.trim().is_empty()).unwrap_or(&self.shell).to_string();
                 let pane = self.client(true)?.spawn_wait(&command, 120, 30)?;
                 Ok(json!({ "pane": pane }).to_string())
+            }
+            "start_agent" => {
+                let name = args.get("name").and_then(Value::as_str).ok_or_else(|| bad("\"name\" must be a string"))?;
+                let dir = args.get("repo").and_then(Value::as_str).map(std::path::PathBuf::from).or_else(|| std::env::current_dir().ok()).unwrap_or_default();
+                let base = args.get("base").and_then(Value::as_str).filter(|b| !b.is_empty());
+                let (pane, at, made) = crate::agent::start(&self.pipe, &dir, name, base, &self.agent).map_err(io::Error::other)?;
+                Ok(json!({ "pane": pane, "branch": at.branch, "worktree": at.path, "created": made }).to_string())
             }
             "kill_pane" => {
                 let pane = pane()?;
@@ -218,10 +232,10 @@ impl Server {
 }
 
 /// Run `beacon mcp`; `args` are the words after `mcp`. Returns the exit code.
-pub fn run(args: &[String], shell: &str) -> i32 {
+pub fn run(args: &[String], shell: &str, agent: &str) -> i32 {
     let pipe = args.iter().position(|a| a == "--pipe").and_then(|i| args.get(i + 1)).cloned().unwrap_or_else(beacon_mux::default_pipe);
     let launch = std::env::current_exe().ok().map(|program| Launch { program, args: vec!["--daemon".into(), "--pipe".into(), pipe.clone()] });
-    let mut server = Server::new(pipe, launch, shell.to_string());
+    let mut server = Server::new(pipe, launch, shell.to_string(), agent.to_string());
     match server.serve(io::stdin().lock(), io::stdout().lock()) {
         Ok(()) => 0,
         Err(e) => {
@@ -250,7 +264,7 @@ mod tests {
 
     #[test]
     fn the_protocol_is_answered_without_a_daemon() {
-        let mut s = Server::new(format!(r"\\.\pipe\beacon-mcp-none-{}", std::process::id()), None, "cmd.exe".into());
+        let mut s = Server::new(format!(r"\\.\pipe\beacon-mcp-none-{}", std::process::id()), None, "cmd.exe".into(), "cmd.exe".into());
         let hello = s.handle(&json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-03-26", "capabilities": {} } })).unwrap();
         assert_eq!(hello["result"]["protocolVersion"], "2025-03-26", "the caller's revision when known");
         assert_eq!(hello["result"]["serverInfo"]["name"], "beacon");
@@ -262,7 +276,7 @@ mod tests {
 
         let listed = s.handle(&json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/list" })).unwrap();
         let names: Vec<&str> = listed["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["list_panes", "read_pane", "send_input", "spawn_pane", "kill_pane", "wait_for"]);
+        assert_eq!(names, ["list_panes", "read_pane", "send_input", "spawn_pane", "start_agent", "kill_pane", "wait_for"]);
         for tool in listed["result"]["tools"].as_array().unwrap() {
             assert_eq!(tool["inputSchema"]["type"], "object", "{}", tool["name"]);
         }
@@ -275,7 +289,7 @@ mod tests {
 
     #[test]
     fn messages_are_served_a_line_at_a_time() {
-        let mut s = Server::new(format!(r"\\.\pipe\beacon-mcp-lines-{}", std::process::id()), None, "cmd.exe".into());
+        let mut s = Server::new(format!(r"\\.\pipe\beacon-mcp-lines-{}", std::process::id()), None, "cmd.exe".into(), "cmd.exe".into());
         let input = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\nnot json\n";
         let mut out = Vec::new();
         s.serve(input.as_bytes(), &mut out).unwrap();
@@ -292,7 +306,7 @@ mod tests {
             let pipe = pipe.clone();
             std::thread::spawn(move || beacon_mux::daemon::run(&pipe))
         };
-        let mut s = Server::new(pipe, None, "cmd.exe /d /q /k prompt $G".into());
+        let mut s = Server::new(pipe, None, "cmd.exe /d /q /k prompt $G".into(), "cmd.exe".into());
         let mut call = |name: &str, arguments: Value| {
             let answer = s.handle(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": arguments } })).unwrap();
             let (text, failed) = text_of(&answer);
@@ -330,6 +344,8 @@ mod tests {
         assert!(call("read_pane", json!({ "pane": pane + 50 })).1);
         assert!(call("read_pane", json!({})).1, "pane is required");
         assert!(call("launch_rockets", json!({})).1);
+        let (text, failed) = call("start_agent", json!({ "name": "not a name" }));
+        assert!(failed && text.contains("may only have"), "{text}");
 
         assert!(!call("kill_pane", json!({ "pane": pane })).1);
         drop(s);
