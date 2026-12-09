@@ -26,7 +26,12 @@ pub struct Instance {
     pub uv_size: [f32; 2],
     pub color: [f32; 4],
     pub kind: u32,
+    /// Pixels outside this rectangle (left, top, right, bottom) are not drawn.
+    pub clip: [f32; 4],
 }
+
+/// The [`Instance::clip`] of a quad that is drawn whole.
+pub const NO_CLIP: [f32; 4] = [-1e9, -1e9, 1e9, 1e9];
 
 pub const KIND_SOLID: u32 = 0;
 pub(crate) const KIND_MASK: u32 = 1;
@@ -43,7 +48,7 @@ fn rgba(c: Rgb) -> [f32; 4] {
 }
 
 fn solid(x: f32, y: f32, w: f32, h: f32, color: [f32; 4]) -> Instance {
-    Instance { pos: [x, y], size: [w, h], uv_pos: [0.0; 2], uv_size: [0.0; 2], color, kind: KIND_SOLID }
+    Instance { pos: [x, y], size: [w, h], uv_pos: [0.0; 2], uv_size: [0.0; 2], color, kind: KIND_SOLID, clip: NO_CLIP }
 }
 
 struct PaintCell {

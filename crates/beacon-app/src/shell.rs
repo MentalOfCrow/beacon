@@ -424,6 +424,8 @@ pub struct Shell {
     /// looked up each time the dialog opens.
     shells: Vec<(String, String)>,
     shaders: Vec<String>,
+    /// Whether new shells are started in the session daemon.
+    keep_shells: bool,
     /// Whether the list of agents is shown beside the panes.
     pub sidebar: bool,
     /// Set while a thread is waiting to wake the window for a status change.
@@ -494,6 +496,7 @@ impl Shell {
             font_lists: Default::default(),
             shells: Vec::new(),
             shaders: Vec::new(),
+            keep_shells: false,
             status_timer: Default::default(),
             sidebar: false,
             notices: Vec::new(),
@@ -604,7 +607,9 @@ impl Shell {
     fn spawn_pane_in(&mut self, cmd: Option<&str>, cwd: Option<&std::path::Path>, label: &str) -> Option<(PaneId, PaneState)> {
         let grid = self.tabs.get(self.active).and_then(|t| t.session()).map_or((80, 24), |s| s.grid);
         let cmd = cmd.unwrap_or(&self.default_cmd);
-        let session = match &mut self.mux {
+        // Shells already in the daemon stay there when keeping is switched
+        // off; only where new ones start changes.
+        let session = match self.mux.as_mut().filter(|_| self.keep_shells) {
             Some(mux) => mux.spawn_wait_in(cmd, grid.0, grid.1, &cwd.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(), label).and_then(|pane| {
                 mux.attach(pane);
                 Session::remote(mux.handle(pane), grid, &self.theme)
@@ -630,10 +635,35 @@ impl Shell {
     /// is not running. On failure shells stay in this process.
     pub fn connect_sessions(&mut self, pipe: &str, launch: beacon_mux::Launch) {
         match beacon_mux::Client::connect(pipe, Some(launch), self.wake.clone()) {
-            Ok(client) => self.mux = Some(client),
+            Ok(client) => {
+                self.mux = Some(client);
+                self.keep_shells = true;
+            }
             Err(e) => {
                 eprintln!("beacon: session daemon: {e}");
                 self.notify(&format!("Could not reach the session daemon: {e}\nShells will end with this window."), true);
+            }
+        }
+    }
+
+    /// Start or stop keeping new shells in the session daemon, while the
+    /// window is open. Shells that are running stay where they are: one
+    /// started in this window ends with it, one in the daemon lives on.
+    pub fn set_persist(&mut self, on: bool, pipe: &str, launch: beacon_mux::Launch) {
+        if !on || self.mux.is_some() {
+            self.keep_shells = on && self.mux.is_some();
+            return;
+        }
+        self.connect_sessions(pipe, launch);
+        // Shells an earlier window left in the daemon get a tab each.
+        let Some(mux) = &self.mux else { return };
+        for info in mux.panes.clone() {
+            if let Ok(mut session) = Session::remote(mux.handle(info.id), (info.cols, info.rows), &self.theme) {
+                mux.attach(info.id);
+                session.label = info.label.clone();
+                self.tabs.push(Tab { tree: Tree::new(self.next_pane, PaneState::new(session)), focus: self.next_pane, zoomed: false, number: self.next_number });
+                self.next_pane += 1;
+                self.next_number += 1;
             }
         }
     }
@@ -687,7 +717,7 @@ impl Shell {
 
     /// Whether shells are kept in the session daemon.
     pub fn persistent(&self) -> bool {
-        self.mux.is_some()
+        self.mux.is_some() && self.keep_shells
     }
 
     /// Apply what the daemon sent: output, restored screens, exits.
@@ -1235,6 +1265,9 @@ impl Shell {
 
     pub fn settings_wheel(&mut self, rows: f32) {
         if let Some(st) = self.settings.as_mut() {
+            if let Some(pointer) = self.pointer {
+                st.hover(&self.frame, pointer);
+            }
             st.wheel(rows, &settings_cx!(self));
         }
     }
@@ -1593,7 +1626,7 @@ impl Shell {
         let m = self.painter.glyphs.metrics;
         let chrome = [self.theme.chrome[0], self.theme.chrome[1], self.theme.chrome[2]];
         let (thumb_color, line_color, cursor_color) = (self.theme.text_dim, self.theme.panel_border, self.theme.text);
-        let solid = |r: ui::Rect, color: ui::Color| Instance { pos: [r.x, r.y], size: [r.w, r.h], uv_pos: [0.0; 2], uv_size: [0.0; 2], color, kind: beacon_render::KIND_SOLID };
+        let solid = |r: ui::Rect, color: ui::Color| Instance { pos: [r.x, r.y], size: [r.w, r.h], uv_pos: [0.0; 2], uv_size: [0.0; 2], color, kind: beacon_render::KIND_SOLID, clip: beacon_render::NO_CLIP };
         if let Some(tab) = self.tabs.get_mut(self.active) {
             if tab.zoomed {
                 tab.tree.layout_only(tab.focus, area);
@@ -1644,6 +1677,7 @@ impl Shell {
                         uv_size: [0.0; 2],
                         color: [thumb_color[0], thumb_color[1], thumb_color[2], alpha],
                         kind: beacon_render::KIND_ROUNDED,
+                        clip: beacon_render::NO_CLIP,
                     });
                 }
                 // Panes without keyboard focus are dimmed.

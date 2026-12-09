@@ -373,7 +373,7 @@ impl Glyphs {
             self.cells.insert(CellKey { text: text.to_string(), bold, italic }, quads);
         }
         for q in &self.cells[&key] {
-            out.push(Instance { pos: [x + q.dx, y + q.dy], size: [q.w, q.h], uv_pos: [q.uv[0], q.uv[1]], uv_size: [q.uv[2], q.uv[3]], color, kind: q.kind });
+            out.push(Instance { pos: [x + q.dx, y + q.dy], size: [q.w, q.h], uv_pos: [q.uv[0], q.uv[1]], uv_size: [q.uv[2], q.uv[3]], color, kind: q.kind, clip: crate::NO_CLIP });
         }
     }
 
@@ -398,7 +398,7 @@ impl Glyphs {
     pub fn push_run(&mut self, text: &str, font: Font, px: f32, bold: bool, x: f32, y: f32, color: [f32; 4], out: &mut Vec<Instance>) {
         let (x, y) = (x.round(), y.round());
         for q in &self.run(text, font, px, bold).quads {
-            out.push(Instance { pos: [x + q.dx, y + q.dy], size: [q.w, q.h], uv_pos: [q.uv[0], q.uv[1]], uv_size: [q.uv[2], q.uv[3]], color, kind: q.kind });
+            out.push(Instance { pos: [x + q.dx, y + q.dy], size: [q.w, q.h], uv_pos: [q.uv[0], q.uv[1]], uv_size: [q.uv[2], q.uv[3]], color, kind: q.kind, clip: crate::NO_CLIP });
         }
     }
 
@@ -409,7 +409,7 @@ impl Glyphs {
             self.curly = self.insert_mask(&mask, self.metrics.w as u32, h);
         }
         if let Some(q) = self.curly {
-            out.push(Instance { pos: [x, (y_mid - q.h / 2.0).round()], size: [q.w, q.h], uv_pos: [q.uv[0], q.uv[1]], uv_size: [q.uv[2], q.uv[3]], color, kind: KIND_MASK });
+            out.push(Instance { pos: [x, (y_mid - q.h / 2.0).round()], size: [q.w, q.h], uv_pos: [q.uv[0], q.uv[1]], uv_size: [q.uv[2], q.uv[3]], color, kind: KIND_MASK, clip: crate::NO_CLIP });
         }
     }
 }

@@ -508,6 +508,10 @@ enum Ctl {
     /// Show the config file in the file manager.
     ShowFile,
     ClearSearch,
+    /// The open list, between its choices.
+    ListArea,
+    /// The scroll bar of the page.
+    Scroll,
 }
 
 /// What the dialog needs to know about the application to draw itself.
@@ -547,8 +551,11 @@ pub struct Settings {
     /// What is typed in the search box; when not empty, matching
     /// settings of every page are shown in place of a page.
     query: String,
-    /// Index of the first row shown, when a page is taller than the dialog.
-    scroll: usize,
+    /// How far the page is scrolled, in pixels.
+    scroll: f32,
+    /// Height of the page and of the part of the dialog showing it, as
+    /// last laid out.
+    extent: (f32, f32),
     /// The controls of the frame last built; element ids index into it.
     hits: Vec<Ctl>,
     /// The text field being edited.
@@ -562,6 +569,8 @@ pub struct Settings {
     open: Option<Drop>,
     list_first: usize,
     list_marked: usize,
+    /// Whether the pointer is over the open list.
+    over_list: bool,
     /// The action a shortcut is being recorded for.
     recording: Option<usize>,
     /// The row holding the open picker or list, and whether it was just
@@ -582,7 +591,8 @@ impl Settings {
         Settings {
             page: Page::Appearance,
             query: String::new(),
-            scroll: 0,
+            scroll: 0.0,
+            extent: (0.0, 0.0),
             hits: Vec::new(),
             focus: None,
             drag: None,
@@ -591,6 +601,7 @@ impl Settings {
             open: None,
             list_first: 0,
             list_marked: 0,
+            over_list: false,
             recording: None,
             popup_row: None,
             reveal: false,
@@ -600,7 +611,8 @@ impl Settings {
     }
 
     /// The dialog as a screenshot wants it: on a named page, with a
-    /// trailing `+` opening that page's pop-up part, or `search:words`.
+    /// trailing `+` opening that page's pop-up part, or `search:words`;
+    /// `@pixels` after either scrolls the page.
     pub fn at(page: &str, cx: &Cx<'_>) -> Self {
         let mut st = Self::new();
         if let Some(query) = page.strip_prefix("search:") {
@@ -610,6 +622,9 @@ impl Settings {
             st.focus = Some((Field::Search, input));
             return st;
         }
+        // "name@120" starts scrolled down by that many pixels.
+        let (page, scrolled) = page.split_once('@').map_or((page, 0.0), |(page, by)| (page, by.parse().unwrap_or(0.0)));
+        st.scroll = scrolled * cx.s;
         let (name, open) = match page.strip_suffix('+') {
             Some(name) => (name, true),
             None => (page, false),
@@ -744,7 +759,7 @@ impl Settings {
         let ctl = frame.hit(pointer.0, pointer.1).and_then(|id| self.ctl(id));
         let mut edits = Vec::new();
         // Clicking away from a text field finishes it, and closes a list.
-        let keeps_field = |f: Field| ctl == Some(Ctl::Field(f)) || (f == Field::Filter && matches!(ctl, Some(Ctl::DropPick(_))));
+        let keeps_field = |f: Field| ctl == Some(Ctl::Field(f)) || (f == Field::Filter && matches!(ctl, Some(Ctl::DropPick(_) | Ctl::ListArea | Ctl::Scroll)));
         if self.focus.as_ref().is_some_and(|(f, _)| !keeps_field(*f)) {
             edits.extend(self.commit());
             if !matches!(ctl, Some(Ctl::DropOpen(_))) {
@@ -783,7 +798,7 @@ impl Settings {
             Ctl::ClearSearch => {
                 self.query.clear();
                 self.focus = None;
-                self.scroll = 0;
+                self.scroll = 0.0;
             }
             Ctl::Swatch(i) => {
                 self.color_open = if self.color_open == Some(i) { None } else { Some(i) };
@@ -815,6 +830,11 @@ impl Settings {
             }
             Ctl::KeysReset => edits.push(unset(&["keys"])),
             Ctl::ShowFile => self.show_file = true,
+            Ctl::ListArea => {}
+            Ctl::Scroll => {
+                self.drag = Some(ctl);
+                self.scroll_bar(frame, pointer);
+            }
         }
         edits
     }
@@ -823,6 +843,10 @@ impl Settings {
     pub fn drag(&mut self, frame: &Frame, pointer: (f32, f32), cx: &Cx<'_>) -> Vec<Edit> {
         match self.drag {
             Some(Ctl::Slider(slider)) => self.slide(slider, frame, pointer, cx.s),
+            Some(Ctl::Scroll) => {
+                self.scroll_bar(frame, pointer);
+                Vec::new()
+            }
             Some(Ctl::Hue(_)) => match frame.hit(pointer.0, pointer.1).and_then(|id| self.ctl(id)) {
                 Some(over @ Ctl::Hue(_)) => self.pick_color(over),
                 _ => Vec::new(),
@@ -849,14 +873,28 @@ impl Settings {
         self.drag.is_some()
     }
 
+    /// The pointer moved; the wheel works the open list while over it,
+    /// and the page everywhere else.
+    pub fn hover(&mut self, frame: &Frame, pointer: (f32, f32)) {
+        self.over_list = matches!(frame.hit(pointer.0, pointer.1).and_then(|id| self.ctl(id)), Some(Ctl::DropPick(_) | Ctl::ListArea | Ctl::Field(Field::Filter)));
+    }
+
+    /// Put the page where the scroll bar's thumb, centred on the pointer, says.
+    fn scroll_bar(&mut self, frame: &Frame, pointer: (f32, f32)) {
+        let (total, room) = self.extent;
+        if let Some(track) = self.id_of(Ctl::Scroll).and_then(|id| frame.rect(id)) {
+            self.scroll = ((pointer.1 - track.y) / track.h.max(1.0) * total - room / 2.0).clamp(0.0, (total - room).max(0.0));
+        }
+    }
+
     /// The wheel turned; positive `rows` is up.
     pub fn wheel(&mut self, rows: f32, cx: &Cx<'_>) {
-        let step = |at: usize, max: usize| (at as f32 - rows.signum() * rows.abs().ceil().max(1.0)).clamp(0.0, max as f32) as usize;
-        if self.open.is_some() {
+        if self.open.is_some() && self.over_list {
             let max = self.choices(cx).len().saturating_sub(LIST_ROWS);
-            self.list_first = step(self.list_first, max);
+            self.list_first = (self.list_first as f32 - rows.signum() * rows.abs().ceil().max(1.0)).clamp(0.0, max as f32) as usize;
         } else {
-            self.scroll = step(self.scroll, 200);
+            // Clamped to the page when it is next laid out.
+            self.scroll = (self.scroll - rows * 64.0 * cx.s).max(0.0);
         }
     }
 
@@ -923,7 +961,7 @@ impl Settings {
         match field {
             Field::Search if edited => {
                 self.query = input.text().to_string();
-                self.scroll = 0;
+                self.scroll = 0.0;
             }
             Field::Filter if edited => (self.list_first, self.list_marked) = (0, 0),
             // Keep the marked choice in view.
@@ -1061,7 +1099,7 @@ impl Settings {
         }
         let rows = choices.len().clamp(1, LIST_ROWS) as f32;
         let h = (30.0 + 4.0 + rows * 27.0 + if choices.len() > LIST_ROWS { 21.0 } else { 0.0 } + 16.0 + 8.0) * s;
-        let panel = ui::col().h(h - 8.0 * s).pad(8.0 * s, 8.0 * s).radius(8.0 * s).bg(t.panel).border(1.0, t.accent).child(list);
+        let panel = ui::col().id(self.id(Ctl::ListArea)).h(h - 8.0 * s).pad(8.0 * s, 8.0 * s).radius(8.0 * s).bg(t.panel).border(1.0, t.accent).child(list);
         Row { h, el: ui::row().h(h).child(ui::spacer()).child(ui::col().h(h).child(panel)).child(El::default().w(14.0 * s)), words: String::new(), heading: false }
     }
 
@@ -1140,7 +1178,7 @@ impl Settings {
         rows.push(self.item("Opacity", "How solid the window and terminal background are", control, Some(Slot::Slider(Slider::Opacity)), cx));
         let control = self.slider(Slider::TabOpacity, false, cx);
         rows.push(self.item("Active tab opacity", "How solid the highlight of the active tab is", control, Some(Slot::Slider(Slider::TabOpacity)), cx));
-        rows.push(self.item("Backdrop", "What Windows draws behind a see-through window. Applies after a restart", backdrops, Some(Slot::Backdrop), cx));
+        rows.push(self.item("Backdrop", "What Windows draws behind the window, seen when opacity is under 100%", backdrops, Some(Slot::Backdrop), cx));
         let control = self.slider(Slider::Padding, false, cx);
         rows.push(self.item("Padding", "Space between a pane's edge and its text", control, Some(Slot::Slider(Slider::Padding)), cx));
         let control = self.slider(Slider::Dim, false, cx);
@@ -1292,7 +1330,7 @@ impl Settings {
         rows.push(Self::heading("Sessions", cx));
         let control = self.toggle(Toggle::Persist, cx);
         rows.push(self.item("Keep shells running", "Closing the window leaves shells running; the next window brings them back", control, Some(Slot::Toggle(Toggle::Persist)), cx));
-        rows.push(Self::note("Applies to windows opened from now on. Closing a tab or pane still ends its shell.", cx));
+        rows.push(Self::note("Applies to shells started from now on. Closing a tab or pane still ends its shell.", cx));
         rows
     }
 
@@ -1414,49 +1452,34 @@ impl Settings {
             let (_, title, _, about) = PAGES.iter().find(|(p, ..)| *p == self.page).copied().unwrap_or(PAGES[0]);
             (self.page_rows(self.page, cx), title, about.to_string())
         };
-        // Show the rows that fit, starting at the scroll position.
-        let room = height - 64.0 * s - 40.0 * s - 20.0 * s;
-        let total: f32 = rows.iter().map(|r| r.h).sum();
-        if total <= room {
-            self.scroll = 0;
-        }
-        // Never scroll further than needed to show the last row.
-        let mut last_start = rows.len();
-        let mut tail = 0.0;
-        while last_start > 0 && tail + rows[last_start - 1].h <= room {
-            tail += rows[last_start - 1].h;
-            last_start -= 1;
-        }
-        self.scroll = self.scroll.min(last_start);
+        // The page is as tall as its rows, and shown through a window
+        // of the dialog's height, moved by the scroll position.
+        let edge = 10.0 * s;
+        let room = (height - 64.0 * s - 40.0 * s - 2.0).max(1.0);
+        let total = rows.iter().map(|r| r.h).sum::<f32>() + 2.0 * edge;
+        let furthest = (total - room).max(0.0);
         // A picker or list that was just opened is brought into view,
-        // with the row it belongs to above it.
+        // with the setting it belongs to above it where both fit.
         if std::mem::take(&mut self.reveal)
-            && let Some(popup) = self.popup_row
+            && let Some(popup) = self.popup_row.filter(|n| *n < rows.len())
         {
-            self.scroll = self.scroll.min(popup.saturating_sub(1));
-            while self.scroll + 1 < popup && rows[self.scroll..=popup].iter().map(|r| r.h).sum::<f32>() > room {
-                self.scroll += 1;
-            }
+            let top = |n: usize| edge + rows[..n].iter().map(|r| r.h).sum::<f32>();
+            let (setting, bottom) = (top(popup.saturating_sub(1)), top(popup) + rows[popup].h + edge);
+            self.scroll = self.scroll.max(bottom - room).min(setting - edge);
         }
-        let before: f32 = rows[..self.scroll].iter().map(|r| r.h).sum();
-        let (mut used, mut shown) = (0.0, 0);
-        let mut content = ui::col().grow();
-        for row in rows.into_iter().skip(self.scroll) {
-            if used + row.h > room && shown > 0 {
-                break;
-            }
-            used += row.h;
-            shown += 1;
-            content = content.child(row.el);
+        self.scroll = self.scroll.clamp(0.0, furthest).round();
+        self.extent = (total, room);
+        let content = ui::col().grow().scroll(self.scroll).child(El::default().h(edge)).children(rows.into_iter().map(|r| r.el)).child(El::default().h(edge));
+        // The scroll bar: click or drag anywhere on it.
+        let mut bar = ui::col().w(10.0 * s).h(room);
+        if furthest > 0.0 {
+            let length = (room / total * room).round().max(28.0 * s).min(room);
+            let top = ((room - length) * self.scroll / furthest).round();
+            let dragging = self.drag == Some(Ctl::Scroll);
+            let thumb = El::default().w(4.0 * s).h(length).radius(2.0 * s).bg(if dragging { t.text_dim } else { t.hover_strong });
+            bar = bar.id(self.id(Ctl::Scroll)).child(El::default().h(top)).child(ui::row().h(length).child(ui::spacer()).child(thumb).child(El::default().w(2.0 * s)));
         }
-        // A thumb at the right shows where in the page this is.
-        let mut bar = ui::col().w(4.0 * s).h(room);
-        if total > room {
-            let top = (before / total * room).round();
-            let length = (used / total * room).round().max(24.0 * s).min(room - top);
-            bar = bar.child(El::default().h(top)).child(El::default().h(length).radius(2.0 * s).bg(t.hover_strong));
-        }
-        let body = ui::row().grow().pad(22.0 * s, 10.0 * s).gap(10.0 * s).child(content.fill_h()).child(ui::col().fill_h().child(bar));
+        let body = ui::row().grow().child(El::default().w(22.0 * s)).child(content.fill_h()).child(El::default().w(6.0 * s)).child(ui::col().fill_h().child(bar)).child(El::default().w(6.0 * s));
 
         let close = ui::row().id(self.id(Ctl::Close)).w(30.0 * s).h(30.0 * s).center().radius(6.0 * s).hover_bg(t.hover_strong).hover_fg(t.text).child(ui::text("\u{E8BB}", 10.0 * s, t.text_dim).font(Font::Icons));
         let mut heading = ui::row().h(64.0 * s).pad(24.0 * s, 0.0).gap(12.0 * s).child(ui::col().gap(4.0 * s).child(ui::text(title, 17.0 * s, t.text).bold()).child(ui::text(about, 11.5 * s, t.text_dim)));
@@ -1715,6 +1738,17 @@ mod tests {
         rig.type_text("No Such Font");
         assert!(rig.press_key(EditKey::Enter).is_empty());
 
+        // The wheel works the list while the pointer is over it, the page otherwise.
+        rig.click(Ctl::DropOpen(Drop::InterfaceFont));
+        let over = rig.point(Ctl::DropPick(0), 0.5);
+        rig.st.hover(&rig.frame, over);
+        let page = rig.st.scroll;
+        rig.st.wheel(-1.0, &cx!(rig));
+        assert_eq!(rig.st.scroll, page, "five fonts fit the list, so nothing moves");
+        rig.st.hover(&rig.frame, (over.0 - 500.0, over.1));
+        rig.st.wheel(1.0, &cx!(rig));
+        assert!(rig.st.scroll < page);
+        rig.click(Ctl::DropOpen(Drop::InterfaceFont));
         // The interface list opens below the fold and is scrolled into view.
         rig.click(Ctl::DropOpen(Drop::InterfaceFont));
         assert!(rig.shown(Ctl::DropOpen(Drop::InterfaceFont)) && rig.shown(Ctl::DropPick(0)));
@@ -1834,6 +1868,23 @@ mod tests {
         }
         assert!(rig.shown(Ctl::KeyAdd(last)));
         assert!(rig.shown(Ctl::KeyAdd(last - 3)), "and the page stays full");
+        assert_eq!(rig.st.scroll, rig.st.extent.0 - rig.st.extent.1, "it stops at the end of the page");
+
+        // The scroll bar: a press near its top goes back up, a drag to its end goes down.
+        let bar = rig.frame.rect(rig.st.id_of(Ctl::Scroll).unwrap()).unwrap();
+        rig.st.press(&rig.frame, (bar.x + 2.0, bar.y + 1.0), &cx!(rig));
+        rig.layout();
+        assert!(rig.st.scroll == 0.0 && rig.shown(Ctl::KeyAdd(0)) && rig.st.dragging());
+        rig.st.drag(&rig.frame, (bar.x + 2.0, bar.y + bar.h), &cx!(rig));
+        rig.st.release();
+        rig.layout();
+        assert!(rig.shown(Ctl::KeyAdd(last)) && !rig.shown(Ctl::KeyAdd(0)));
+
+        // The wheel moves the page by less than a row, and rows cut by
+        // the edge are still there to click.
+        rig.st.wheel(0.25, &cx!(rig));
+        rig.layout();
+        assert_eq!(rig.st.scroll, rig.st.extent.0 - rig.st.extent.1 - 16.0);
         assert!(!rig.st.show_file);
         rig.click(Ctl::ShowFile);
         assert!(rig.st.show_file, "the application is asked to show the config file");

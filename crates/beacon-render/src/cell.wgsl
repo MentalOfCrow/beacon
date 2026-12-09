@@ -16,6 +16,8 @@ struct Instance {
     @location(3) uv_size: vec2<f32>,
     @location(4) color: vec4<f32>,
     @location(5) kind: u32,
+    // Left, top, right, bottom of the pixels this quad may draw.
+    @location(6) bounds: vec4<f32>,
 };
 
 struct VsOut {
@@ -26,6 +28,7 @@ struct VsOut {
     @location(3) local: vec2<f32>,
     @location(4) @interpolate(flat) size: vec2<f32>,
     @location(5) @interpolate(flat) params: vec2<f32>,
+    @location(6) @interpolate(flat) bounds: vec4<f32>,
 };
 
 @vertex
@@ -40,6 +43,7 @@ fn vs(@builtin(vertex_index) vi: u32, inst: Instance) -> VsOut {
     out.local = corner * inst.size;
     out.size = inst.size;
     out.params = inst.uv_pos;
+    out.bounds = inst.bounds;
     return out;
 }
 
@@ -85,6 +89,9 @@ fn coverage(c: vec3<f32>, color: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn fs(in: VsOut) -> FsOut {
+    if in.clip.x < in.bounds.x || in.clip.y < in.bounds.y || in.clip.x >= in.bounds.z || in.clip.y >= in.bounds.w {
+        discard;
+    }
     // Output is premultiplied alpha.
     if in.kind == 0u {
         return plain(in.color.rgb, in.color.a);

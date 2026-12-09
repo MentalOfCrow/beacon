@@ -10,7 +10,7 @@ mod input;
 pub use input::TextInput;
 
 use unicode_segmentation::UnicodeSegmentation;
-use beacon_render::{Font, Glyphs, Instance, KIND_ROUNDED, KIND_ROUNDED_STROKE, KIND_SOLID};
+use beacon_render::{Font, Glyphs, Instance, KIND_ROUNDED, KIND_ROUNDED_STROKE, KIND_SOLID, NO_CLIP};
 use taffy::prelude::*;
 
 pub type Color = [f32; 4];
@@ -37,6 +37,13 @@ pub struct Rect {
 impl Rect {
     pub fn contains(&self, x: f32, y: f32) -> bool {
         x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+    }
+
+    /// The part of this rectangle inside `other`, if there is any.
+    pub fn within(&self, other: &Rect) -> Option<Rect> {
+        let (x, y) = (self.x.max(other.x), self.y.max(other.y));
+        let (right, bottom) = ((self.x + self.w).min(other.x + other.w), (self.y + self.h).min(other.y + other.h));
+        (right > x && bottom > y).then_some(Rect { x, y, w: right - x, h: bottom - y })
     }
 }
 
@@ -65,6 +72,9 @@ pub struct El {
     id: Option<Id>,
     slot: Option<Id>,
     truncate: bool,
+    /// How far the children are moved up, when this element shows only
+    /// what fits inside it.
+    scroll: Option<f32>,
     children: Vec<El>,
 }
 
@@ -205,6 +215,15 @@ impl El {
     }
 
     /// For text: shrink with the available space and end in an ellipsis.
+    /// Show only what fits inside this element, with its children moved
+    /// up by `offset` pixels. Children keep their sizes however many
+    /// there are; what is outside is neither drawn nor clickable.
+    pub fn scroll(mut self, offset: f32) -> Self {
+        self.scroll = Some(offset);
+        self.style.overflow = taffy::Point { x: taffy::Overflow::Hidden, y: taffy::Overflow::Hidden };
+        self
+    }
+
     pub fn truncate(mut self) -> Self {
         self.truncate = true;
         self.shrink()
@@ -263,6 +282,8 @@ struct PaintCtx<'a> {
     out: &'a mut Vec<Instance>,
     frame: Frame,
     pointer: Option<(f32, f32)>,
+    /// The rectangle painting is confined to, inside a scrolled element.
+    clip: Option<Rect>,
 }
 
 /// The longest prefix of the text that fits `max_w` with an ellipsis.
@@ -285,15 +306,15 @@ fn fit(glyphs: &mut Glyphs, t: &Text, max_w: f32) -> String {
 fn paint(ctx: &mut PaintCtx<'_>, el: &El, node: NodeId, ox: f32, oy: f32, inherited_fg: Option<Color>) {
     let l = ctx.tree.layout(node).expect("layout");
     let r = Rect { x: (ox + l.location.x).round(), y: (oy + l.location.y).round(), w: l.size.width.round(), h: l.size.height.round() };
-    let hovered = el.id.is_some() && ctx.pointer.is_some_and(|(x, y)| r.contains(x, y));
+    let hovered = el.id.is_some() && ctx.pointer.is_some_and(|(x, y)| r.contains(x, y) && ctx.clip.is_none_or(|c| c.contains(x, y)));
 
     let bg = if hovered { el.hover_bg.or(el.bg) } else { el.bg };
     if let Some(color) = bg {
         let kind = if el.radius > 0.0 { KIND_ROUNDED } else { KIND_SOLID };
-        ctx.out.push(Instance { pos: [r.x, r.y], size: [r.w, r.h], uv_pos: [el.radius, 0.0], uv_size: [0.0; 2], color, kind });
+        ctx.out.push(Instance { pos: [r.x, r.y], size: [r.w, r.h], uv_pos: [el.radius, 0.0], uv_size: [0.0; 2], color, kind, clip: NO_CLIP });
     }
     if let Some((width, color)) = el.border {
-        ctx.out.push(Instance { pos: [r.x, r.y], size: [r.w, r.h], uv_pos: [el.radius, width], uv_size: [0.0; 2], color, kind: KIND_ROUNDED_STROKE });
+        ctx.out.push(Instance { pos: [r.x, r.y], size: [r.w, r.h], uv_pos: [el.radius, width], uv_size: [0.0; 2], color, kind: KIND_ROUNDED_STROKE, clip: NO_CLIP });
     }
     let fg = if hovered { el.hover_fg.or(inherited_fg) } else { inherited_fg };
     if let Some(t) = &el.text {
@@ -312,9 +333,46 @@ fn paint(ctx: &mut PaintCtx<'_>, el: &El, node: NodeId, ox: f32, oy: f32, inheri
         ctx.frame.slots.push((id, r));
     }
     let children = ctx.tree.children(node).expect("children");
+    let Some(offset) = el.scroll else {
+        for (child, child_node) in el.children.iter().zip(children) {
+            paint(ctx, child, child_node, ox + l.location.x, oy + l.location.y, fg);
+        }
+        return;
+    };
+    // Paint the children moved up, then cut what they drew, and where
+    // they can be clicked, down to this element.
+    let outer = ctx.clip;
+    let Some(window) = outer.map_or(Some(r), |c| r.within(&c)) else { return };
+    let (first_quad, first_hit, first_slot) = (ctx.out.len(), ctx.frame.hits.len(), ctx.frame.slots.len());
+    ctx.clip = Some(window);
     for (child, child_node) in el.children.iter().zip(children) {
-        paint(ctx, child, child_node, ox + l.location.x, oy + l.location.y, fg);
+        paint(ctx, child, child_node, ox + l.location.x, oy + l.location.y - offset.round(), fg);
     }
+    ctx.clip = outer;
+    let (right, bottom) = (window.x + window.w, window.y + window.h);
+    let kept = retain_in(&mut ctx.out[first_quad..], |q| {
+        q.clip = [q.clip[0].max(window.x), q.clip[1].max(window.y), q.clip[2].min(right), q.clip[3].min(bottom)];
+        q.pos[0] < right && q.pos[1] < bottom && q.pos[0] + q.size[0] > window.x && q.pos[1] + q.size[1] > window.y
+    });
+    ctx.out.truncate(first_quad + kept);
+    for list in [(&mut ctx.frame.hits, first_hit), (&mut ctx.frame.slots, first_slot)] {
+        let (list, first) = list;
+        let kept = retain_in(&mut list[first..], |(_, rect)| rect.within(&window).map(|inside| *rect = inside).is_some());
+        list.truncate(first + kept);
+    }
+}
+
+/// Keep the items `keep` says to, in order at the front of the slice,
+/// and return how many those are.
+fn retain_in<T: Copy>(items: &mut [T], mut keep: impl FnMut(&mut T) -> bool) -> usize {
+    let mut kept = 0;
+    for i in 0..items.len() {
+        if keep(&mut items[i]) {
+            items[kept] = items[i];
+            kept += 1;
+        }
+    }
+    kept
 }
 
 /// Lay out `root` in a `size` window and append its draw instances to
@@ -325,7 +383,7 @@ pub fn render(root: &El, size: (f32, f32), pointer: Option<(f32, f32)>, glyphs: 
     top.style.size = Size { width: length(size.0), height: length(size.1) };
     let node = build(&mut tree, &top, glyphs);
     tree.compute_layout(node, Size { width: AvailableSpace::Definite(size.0), height: AvailableSpace::Definite(size.1) }).expect("layout");
-    let mut ctx = PaintCtx { tree: &tree, glyphs, out, frame: Frame::default(), pointer };
+    let mut ctx = PaintCtx { tree: &tree, glyphs, out, frame: Frame::default(), pointer, clip: None };
     paint(&mut ctx, &top, node, 0.0, 0.0, None);
     ctx.frame
 }
@@ -358,6 +416,29 @@ mod tests {
         render(&ui, (400.0, 30.0), None, &mut glyphs(), &mut out);
         assert!(!out.is_empty());
         assert!(out.iter().all(|i| i.pos[0] + i.size[0] <= 91.0), "glyphs stay inside the 90px box");
+    }
+
+    #[test]
+    fn a_scrolled_element_shows_and_takes_clicks_only_inside_itself() {
+        // Ten rows of 40 in a window of 100, between a header and a footer.
+        let rows = (0..10).map(|n| row().h(40.0).id(10 + n).hover_bg(rgb(0xff0000)).child(text("row", 13.0, rgb(0xffffff))));
+        let list = |offset: f32| col().child(row().h(30.0).id(1)).child(col().grow().scroll(offset).children(rows.clone())).child(row().h(70.0).id(2));
+        let mut g = glyphs();
+        let mut out = Vec::new();
+        let f = render(&list(0.0), (300.0, 200.0), None, &mut g, &mut out);
+        assert_eq!(f.rect(2), Some(Rect { x: 0.0, y: 130.0, w: 300.0, h: 70.0 }), "the rows do not push the footer away");
+        assert_eq!(f.rect(10), Some(Rect { x: 0.0, y: 30.0, w: 300.0, h: 40.0 }));
+        assert_eq!(f.rect(12), Some(Rect { x: 0.0, y: 110.0, w: 300.0, h: 20.0 }), "a row cut by the edge is clickable where it shows");
+        assert_eq!((f.rect(13), f.hit(10.0, 150.0)), (None, Some(2)), "rows below the window are not there");
+        assert!(!out.is_empty() && out.iter().all(|q| q.clip == [0.0, 30.0, 300.0, 130.0]), "everything drawn is confined to the window");
+
+        // Moved up by 60: the second row is half gone, the fourth is the last in.
+        let mut hot = Vec::new();
+        let f = render(&list(60.0), (300.0, 200.0), Some((10.0, 20.0)), &mut g, &mut hot);
+        assert_eq!((f.rect(10), f.rect(11)), (None, Some(Rect { x: 0.0, y: 30.0, w: 300.0, h: 20.0 })));
+        assert_eq!((f.rect(13), f.rect(14)), (Some(Rect { x: 0.0, y: 90.0, w: 300.0, h: 40.0 }), None));
+        assert_eq!(f.hit(10.0, 20.0), Some(1), "the header is clicked, not the row scrolled under it");
+        assert!(hot.iter().all(|q| q.color != rgb(0xff0000)), "nor does that row light up");
     }
 
     #[test]
