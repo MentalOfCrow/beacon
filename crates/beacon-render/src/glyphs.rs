@@ -62,6 +62,20 @@ impl Fonts {
     }
 }
 
+/// The locale name the font fallback list understands for `locale`.
+fn han_locale(locale: &str) -> String {
+    let l = locale.to_ascii_lowercase().replace('_', "-");
+    let lang = l.split('-').next().unwrap_or("");
+    match lang {
+        "ja" => "ja".into(),
+        "ko" => "ko".into(),
+        "zh" if l.contains("-hk") => "zh-HK".into(),
+        "zh" if l.contains("-tw") || l.contains("-mo") || l.contains("hant") => "zh-TW".into(),
+        "zh" => "zh-CN".into(),
+        _ => locale.to_string(),
+    }
+}
+
 #[derive(Hash, PartialEq, Eq)]
 struct CellKey {
     text: String,
@@ -120,6 +134,14 @@ impl Glyphs {
     /// `font_px` is the terminal font size in physical pixels.
     pub fn new(font_px: f32, families: Fonts) -> Self {
         let mut fonts = FontSystem::new();
+        // Chinese, Japanese and Korean share code points but not glyph
+        // shapes; the fallback list picks by exact locale name, so reduce
+        // the system's locale to the names it knows.
+        let wanted = han_locale(fonts.locale());
+        if wanted != fonts.locale() {
+            let (_, db) = fonts.into_locale_and_db();
+            fonts = FontSystem::new_with_locale_and_db(wanted, db);
+        }
         let cell_h = (font_px * 1.3).round();
         let mut buf = Buffer::new(&mut fonts, Metrics::new(font_px, cell_h));
         buf.set_text("M", &Attrs::new().family(Family::Name(&families.mono)), Shaping::Advanced, None);
@@ -369,6 +391,18 @@ impl Glyphs {
         }
         if let Some(q) = self.curly {
             out.push(Instance { pos: [x, (y_mid - q.h / 2.0).round()], size: [q.w, q.h], uv_pos: [q.uv[0], q.uv[1]], uv_size: [q.uv[2], q.uv[3]], color, kind: KIND_MASK });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::han_locale;
+
+    #[test]
+    fn locales_reduce_to_the_names_the_fallback_list_knows() {
+        for (given, wanted) in [("ja-JP", "ja"), ("ko_KR", "ko"), ("zh-Hant-TW", "zh-TW"), ("zh-HK", "zh-HK"), ("zh-Hans-CN", "zh-CN"), ("tr-TR", "tr-TR"), ("en-US", "en-US")] {
+            assert_eq!(han_locale(given), wanted);
         }
     }
 }

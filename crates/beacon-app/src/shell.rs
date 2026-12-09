@@ -523,6 +523,15 @@ impl Shell {
         self.rebuild_painter();
     }
 
+    /// The display's scale factor changed, as when the window moves to
+    /// another monitor: sizes and glyphs are worked out again.
+    pub fn set_scale(&mut self, scale: f32) {
+        if scale != self.scale {
+            self.scale = scale;
+            self.rebuild_painter();
+        }
+    }
+
     fn rebuild_painter(&mut self) {
         let selection = self.painter.selection;
         self.painter = Painter::new((self.font_size + self.font_zoom).max(4.0) * self.scale, self.fonts.clone());

@@ -9,6 +9,7 @@
 mod input;
 pub use input::TextInput;
 
+use unicode_segmentation::UnicodeSegmentation;
 use beacon_render::{Font, Glyphs, Instance, KIND_ROUNDED, KIND_ROUNDED_STROKE, KIND_SOLID};
 use taffy::prelude::*;
 
@@ -266,9 +267,10 @@ struct PaintCtx<'a> {
 
 /// The longest prefix of the text that fits `max_w` with an ellipsis.
 fn fit(glyphs: &mut Glyphs, t: &Text, max_w: f32) -> String {
-    let chars: Vec<char> = t.content.chars().collect();
-    let candidate = |n: usize| format!("{}\u{2026}", chars[..n].iter().collect::<String>().trim_end());
-    let (mut lo, mut hi) = (0, chars.len());
+    // Cut only between grapheme clusters, never inside one.
+    let ends: Vec<usize> = t.content.grapheme_indices(true).map(|(i, g)| i + g.len()).collect();
+    let candidate = |n: usize| format!("{}\u{2026}", t.content[..if n == 0 { 0 } else { ends[n - 1] }].trim_end());
+    let (mut lo, mut hi) = (0, ends.len());
     while lo < hi {
         let mid = (lo + hi).div_ceil(2);
         if glyphs.measure(&candidate(mid), t.font, t.px, t.bold).0 <= max_w {

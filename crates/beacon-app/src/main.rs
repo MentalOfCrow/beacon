@@ -3,7 +3,7 @@
 //!   beacon                       interactive window
 //!   beacon --snapshot out.png    headless: render one frame of the whole window and save it
 //!     [--cmd "<command line>"] [--wait-ms N] [--size WxH] [--tabs N] [--active N]
-//!     [--hover X,Y] [--shader on|off] [--feed file] [--palette "query"] [--scroll rows] [--select c1,r1,c2,r2] [--split rdhjkl]
+//!     [--hover X,Y] [--shader on|off] [--feed file] [--palette "query"] [--scroll rows] [--select c1,r1,c2,r2] [--split rdhjkl] [--scale N]
 //!
 //! Settings come from the config file (see config.example.toml);
 //! `--config <file>` picks another one and `--config-path` prints the
@@ -87,6 +87,8 @@ struct SnapshotArgs {
     feed: Option<Vec<u8>>,
     /// Open the command palette with this query typed in.
     palette: Option<String>,
+    /// Display scale factor to draw at.
+    scale: f32,
     /// Also show an informational notice.
     notice: bool,
     /// Startup problems, shown as notices.
@@ -109,7 +111,7 @@ fn snapshot(a: SnapshotArgs) {
     if let Some(problem) = load_shader(&a.config, &device, &mut renderer) {
         eprintln!("beacon: {problem}");
     }
-    let mut shell = Shell::new(&a.config, 1.0, Arc::new(|| {}));
+    let mut shell = Shell::new(&a.config, a.scale, Arc::new(|| {}));
     shell.hints = Keymap::new(&a.config.keys).0.hints();
     shell.new_tab(None);
     for _ in 1..a.tabs {
@@ -549,6 +551,10 @@ impl ApplicationHandler<()> for App {
         match event {
             WindowEvent::CloseRequested => el.exit(),
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                g.shell.set_scale(scale_factor as f32);
+                g.window.request_redraw();
+            }
             WindowEvent::Resized(size) => {
                 if size.width == 0 || size.height == 0 {
                     return;
@@ -785,6 +791,7 @@ fn main() {
             hover: get("--hover").and_then(|s| pair(s, ',')),
             feed: get("--feed").map(|p| std::fs::read(p).expect("read --feed file")),
             palette: get("--palette"),
+            scale: get("--scale").and_then(|s| s.parse().ok()).unwrap_or(1.0),
             notice: args.iter().any(|a| a == "--notice"),
             problems: problems.clone(),
             scroll: get("--scroll").and_then(|s| s.parse().ok()).unwrap_or(0),

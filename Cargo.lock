@@ -196,6 +196,7 @@ version = "0.0.1"
 dependencies = [
  "beacon-render",
  "taffy",
+ "unicode-segmentation",
 ]
 
 [[package]]
