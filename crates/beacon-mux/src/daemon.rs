@@ -4,7 +4,7 @@
 
 use crate::protocol::{ClientMsg, PaneId, PaneInfo, ServerMsg, VERSION, read_frame, write_frame};
 use beacon_pty::{Pty, SpawnOptions};
-use beacon_vt::Terminal;
+use beacon_vt::{Status, Terminal, status::Tracker};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::time::{Duration, Instant};
@@ -23,6 +23,9 @@ struct Pane {
     term: Terminal,
     size: (u16, u16),
     watchers: Vec<ClientId>,
+    tracker: Tracker,
+    /// The status clients were last told.
+    status: Status,
 }
 
 enum Event {
@@ -71,12 +74,26 @@ impl Daemon {
             }
             let _ = events.send(Event::Closed(id));
         });
-        self.panes.insert(id, Pane { pty, input, term, size: (cols, rows), watchers: Vec::new() });
+        self.panes.insert(id, Pane { pty, input, term, size: (cols, rows), watchers: Vec::new(), tracker: Tracker::new(), status: Status::Idle });
         Ok(id)
     }
 
+    /// Tell every client about panes whose status changed.
+    fn sync_status(&mut self) {
+        let now = Instant::now();
+        for (id, p) in &mut self.panes {
+            let status = p.tracker.status(now);
+            if status != p.status {
+                p.status = status;
+                for tx in self.clients.values() {
+                    let _ = tx.send(ServerMsg::Status { pane: *id, status });
+                }
+            }
+        }
+    }
+
     fn list(&self) -> Vec<PaneInfo> {
-        let mut panes: Vec<PaneInfo> = self.panes.iter().map(|(id, p)| PaneInfo { id: *id, cols: p.size.0, rows: p.size.1, title: p.term.title().unwrap_or_default() }).collect();
+        let mut panes: Vec<PaneInfo> = self.panes.iter().map(|(id, p)| PaneInfo { id: *id, cols: p.size.0, rows: p.size.1, title: p.term.title().unwrap_or_default(), status: p.status }).collect();
         panes.sort_by_key(|p| p.id);
         panes
     }
@@ -124,6 +141,7 @@ impl Daemon {
             ClientMsg::Input { pane, bytes } => {
                 if let Some(p) = self.panes.get_mut(&pane) {
                     let _ = p.input.write_all(&bytes);
+                    p.tracker.input(&bytes, Instant::now());
                 }
             }
             ClientMsg::Resize { pane, cols, rows, cell_w, cell_h } => {
@@ -150,6 +168,7 @@ impl Daemon {
             Event::Output(id, bytes) => {
                 let Some(p) = self.panes.get_mut(&id) else { return };
                 p.term.write(&bytes);
+                p.tracker.output(&bytes, Instant::now());
                 p.watchers.retain(|c| self.clients.get(c).is_some_and(|tx| tx.send(ServerMsg::Output { pane: id, bytes: bytes.clone() }).is_ok()));
             }
             Event::Closed(id) => {
@@ -192,6 +211,7 @@ pub async fn serve(pipe: &str) -> io::Result<()> {
                         p.pty.close();
                     }
                 }
+                d.sync_status(); // busy panes go idle as time passes
             }
             connected = server.connect() => {
                 connected?;
@@ -223,7 +243,10 @@ pub async fn serve(pipe: &str) -> io::Result<()> {
                     }
                 });
             }
-            Some(event) = inbox.recv() => d.event(event),
+            Some(event) = inbox.recv() => {
+                d.event(event);
+                d.sync_status();
+            }
         }
         if d.panes.is_empty() && d.clients.is_empty() && (served || started.elapsed() > IDLE_START) {
             return Ok(());

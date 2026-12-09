@@ -9,6 +9,7 @@ use crate::{
 };
 use crate::settings::{self, Edit, Settings};
 use beacon_pty::{Pty, SpawnOptions};
+use beacon_vt::Status;
 use beacon_render::{CursorInputs, Font, Instance, PaneDraw, PaneSurface, Painter, Renderer};
 use beacon_ui::{self as ui, El, Frame, Id, TextInput};
 use beacon_vt::{KeyAction, KeyEncoder, KeyInput, MouseAction, MouseButton, MouseEncoder, MouseGeometry, MouseInput, RenderState, SelectGeometry, SelectPoint, Terminal, mods, sys};
@@ -148,6 +149,10 @@ pub struct Session {
     link: Link,
     writer: Box<dyn Write + Send>,
     grid: (u16, u16),
+    /// Works out the status of a shell in this process; the daemon
+    /// does it for the shells it holds and reports the result.
+    tracker: beacon_vt::status::Tracker,
+    status: Status,
 }
 
 /// Where a session's shell runs.
@@ -207,7 +212,7 @@ impl Session {
     fn new(link: Link, writer: Box<dyn Write + Send>, grid: (u16, u16), theme: &Theme) -> std::io::Result<Self> {
         let mut term = Terminal::new(grid.0, grid.1).map_err(std::io::Error::other)?;
         term.write(theme_colors(theme).as_bytes());
-        Ok(Session { term, frame: RenderState::new().map_err(std::io::Error::other)?, keys: KeyEncoder::new().map_err(std::io::Error::other)?, mouse: MouseEncoder::new().map_err(std::io::Error::other)?, link, writer, grid })
+        Ok(Session { term, frame: RenderState::new().map_err(std::io::Error::other)?, keys: KeyEncoder::new().map_err(std::io::Error::other)?, mouse: MouseEncoder::new().map_err(std::io::Error::other)?, link, writer, grid, tracker: Default::default(), status: Status::Idle })
     }
 
     /// The daemon's id for this session's pane, if it lives there.
@@ -239,12 +244,28 @@ impl Session {
     fn pump(&mut self) -> bool {
         let mut any = false;
         if let Link::Local { rx, .. } = &self.link {
+            let now = std::time::Instant::now();
             while let Ok(chunk) = rx.try_recv() {
                 self.term.write(&chunk);
+                self.tracker.output(&chunk, now);
                 any = true;
             }
+            let status = self.tracker.status(now);
+            any |= status != self.status;
+            self.status = status;
         }
         any
+    }
+
+    /// Send bytes to the program.
+    fn send(&mut self, bytes: &[u8]) {
+        let _ = self.writer.write_all(bytes);
+        self.tracker.input(bytes, std::time::Instant::now());
+    }
+
+    /// When a local shell's status may change with no output or input.
+    fn status_deadline(&self) -> Option<std::time::Instant> {
+        matches!(self.link, Link::Local { .. }).then(|| self.tracker.deadline(std::time::Instant::now())).flatten()
     }
 
     fn resize(&mut self, grid: (u16, u16), cell: (u32, u32)) {
@@ -265,7 +286,7 @@ impl Session {
         if self.keys.encode(&self.term, input, &mut bytes).is_ok() && !bytes.is_empty() {
             self.term.scroll_to_bottom(); // typing returns to the live screen
             self.term.clear_selection();
-            let _ = self.writer.write_all(&bytes);
+            self.send(&bytes);
         }
     }
 
@@ -274,7 +295,7 @@ impl Session {
         let bytes = self.term.encode_paste(text);
         if !bytes.is_empty() {
             self.term.scroll_to_bottom();
-            let _ = self.writer.write_all(&bytes);
+            self.send(&bytes);
         }
     }
 
@@ -284,13 +305,13 @@ impl Session {
         if self.mouse.encode(&self.term, geometry, input, &mut bytes).is_err() || bytes.is_empty() {
             return false;
         }
-        let _ = self.writer.write_all(&bytes);
+        let _ = self.writer.write_all(&bytes); // pointer reports are not an answer to a waiting program
         true
     }
 
     /// Send text that did not come from a key press (input method commit).
     fn text(&mut self, text: &str) {
-        let _ = self.writer.write_all(text.as_bytes());
+        self.send(text.as_bytes());
     }
 }
 
@@ -328,6 +349,11 @@ impl Tab {
 
     fn session_mut(&mut self) -> Option<&mut Session> {
         self.tree.get_mut(self.focus).map(|p| &mut p.session)
+    }
+
+    /// The most pressing status among the tab's panes.
+    fn status(&self) -> Status {
+        self.tree.leaves().into_iter().map(|(_, _, p)| p.session.status).max().unwrap_or_default()
     }
 
     fn title(&self) -> String {
@@ -372,6 +398,8 @@ pub struct Shell {
     pub bindings: Vec<crate::keys::Binding>,
     pub config_file: String,
     font_lists: (Vec<String>, Vec<String>),
+    /// Set while a thread is waiting to wake the window for a status change.
+    status_timer: Arc<std::sync::atomic::AtomicBool>,
     notices: Vec<Notice>,
     /// The configured font, and the user's temporary change to its size.
     font_size: f32,
@@ -436,6 +464,7 @@ impl Shell {
             bindings: Vec::new(),
             config_file: String::new(),
             font_lists: Default::default(),
+            status_timer: Default::default(),
             notices: Vec::new(),
             font_size: config.font.size,
             fonts: config.fonts(),
@@ -637,7 +666,7 @@ impl Shell {
         for event in events {
             use beacon_mux::Event;
             let target = match &event {
-                Event::Output { pane, .. } | Event::Replay { pane, .. } | Event::Exited { pane } => Some(*pane),
+                Event::Output { pane, .. } | Event::Replay { pane, .. } | Event::Exited { pane } | Event::Status { pane, .. } => Some(*pane),
                 _ => None,
             };
             if matches!(event, Event::Disconnected) {
@@ -670,6 +699,7 @@ impl Shell {
                             s.term.write(bytes);
                             s.term.write(colors.as_bytes());
                         }
+                        Event::Status { status, .. } => s.status = *status,
                         Event::Exited { .. } | Event::Disconnected => {
                             if let Link::Remote { exited, .. } = &mut s.link {
                                 *exited = true;
@@ -870,6 +900,19 @@ impl Shell {
         for (index, id) in exited.into_iter().rev() {
             self.remove_pane(index, id);
             changed = true;
+        }
+        // A busy shell goes idle by staying quiet, which sends nothing:
+        // come back when the first of them is due.
+        let due = self.tabs.iter().flat_map(|t| t.tree.leaves()).filter_map(|(_, _, p)| p.session.status_deadline()).min();
+        if let Some(due) = due
+            && !self.status_timer.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            let (armed, wake) = (self.status_timer.clone(), self.wake.clone());
+            thread::spawn(move || {
+                thread::sleep(due.saturating_duration_since(std::time::Instant::now()) + std::time::Duration::from_millis(20));
+                armed.store(false, std::sync::atomic::Ordering::Relaxed);
+                wake();
+            });
         }
         self.save_layout();
         changed
@@ -1293,7 +1336,12 @@ impl Shell {
                 .gap(if compact { 6.0 * s } else { 10.0 * s })
                 .radius(7.0 * s)
                 .hover_bg(if active { tab_bg } else { t.hover })
-                .child(El::default().w(6.0 * s).h(6.0 * s).radius(3.0 * s).bg(if active { t.accent } else { [t.text_dim[0], t.text_dim[1], t.text_dim[2], 0.5] }))
+                .child(El::default().w(6.0 * s).h(6.0 * s).radius(3.0 * s).bg(match tab.status() {
+                    // The dot tells what the tab's shells are doing.
+                    Status::Waiting => t.waiting,
+                    Status::Busy => t.accent,
+                    Status::Idle => [t.text_dim[0], t.text_dim[1], t.text_dim[2], if active { 0.9 } else { 0.5 }],
+                }))
                 .child(ui::text(tab.title(), 12.5 * s, if active { t.text } else { t.text_dim }).truncate());
             if active || !compact {
                 el = el.child(ui::row().id(ID_TAB_CLOSE + i as Id).w(18.0 * s).h(18.0 * s).center().radius(4.0 * s).hover_bg(t.hover_strong).child(self.icon("\u{E8BB}", 8.0, t.text_dim)));

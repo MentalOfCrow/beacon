@@ -4,6 +4,9 @@
 //! from it live on one thread (the pane's IO thread).
 
 pub use beacon_vt_sys as sys;
+
+pub mod status;
+pub use status::Status;
 use std::{ffi::c_void, fmt, ptr};
 
 /// An error code returned by libghostty-vt.

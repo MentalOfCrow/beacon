@@ -40,6 +40,8 @@ pub struct Theme {
     pub text_dim: Color,
     pub accent: Color,
     pub danger: Color,
+    /// Marks a tab whose program waits for the user.
+    pub waiting: Color,
     /// Floating panels such as the command palette.
     pub panel: Color,
     pub panel_border: Color,
@@ -64,6 +66,7 @@ impl Theme {
             text_dim: rgb(0x7a86a8),
             accent: rgb(0x82aaff),
             danger: rgb(0xe5484d),
+            waiting: rgb(0xf5b942),
             panel: rgb(0x111829),
             panel_border: rgba(0xffffff, 0.10),
             selected: rgba(0x82aaff, 0.16),

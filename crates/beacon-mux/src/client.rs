@@ -28,6 +28,8 @@ pub enum Event {
     Panes { req: u32, panes: Vec<PaneInfo> },
     /// Another client started a pane.
     Added { pane: PaneId, cols: u16, rows: u16 },
+    /// A pane became idle, busy or waiting.
+    Status { pane: PaneId, status: beacon_vt::Status },
     /// The daemon went away; nothing more will arrive.
     Disconnected,
 }
@@ -189,6 +191,7 @@ impl Client {
                             Ok(ServerMsg::Text { req, text }) => Event::Text { req, text },
                             Ok(ServerMsg::Panes { req, panes }) => Event::Panes { req, panes },
                             Ok(ServerMsg::Added { pane, cols, rows }) => Event::Added { pane, cols, rows },
+                            Ok(ServerMsg::Status { pane, status }) => Event::Status { pane, status },
                             Ok(ServerMsg::Hello { .. }) => continue,
                             Err(_) => {
                                 let _ = event_tx.send(Event::Disconnected);

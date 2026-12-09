@@ -2,7 +2,7 @@
 #![cfg(windows)]
 
 use beacon_mux::{Client, Event};
-use beacon_vt::Terminal;
+use beacon_vt::{Status, Terminal};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -86,6 +86,25 @@ fn shells_outlive_their_clients() {
         }
     }
     assert_eq!(second.list().unwrap().len(), 2);
+
+    // Status: a bell makes the pane wait for the user, and everyone is
+    // told; input ends the wait, and the pane then goes quiet.
+    let status_of = |c: &mut Client, id| c.list().unwrap().into_iter().find(|p| p.id == id).unwrap().status;
+    script.input(extra, b"echo \x07\r");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match second.wait(Duration::from_millis(200)) {
+            Some(Event::Status { pane: p, status: Status::Waiting }) if p == extra => break,
+            _ => assert!(Instant::now() < deadline, "the bell was not reported"),
+        }
+    }
+    assert_eq!(status_of(&mut script, extra), Status::Waiting);
+    script.input(extra, b"\r");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while status_of(&mut script, extra) != Status::Idle {
+        assert!(Instant::now() < deadline, "the pane did not go idle");
+        std::thread::sleep(Duration::from_millis(100));
+    }
     script.kill(extra);
     drop(script);
 

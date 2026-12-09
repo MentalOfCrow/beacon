@@ -1,7 +1,8 @@
 //! `beacon ctl`: drive the session daemon from a command line, for
 //! scripts and agents.
 //!
-//!   beacon ctl list [--json]            the panes: id, size, title
+//!   beacon ctl list [--json]            the panes: id, size, status, title
+//!                                       (status: idle, busy or waiting)
 //!   beacon ctl read <pane> [--lines N]  a pane's text (the last N lines)
 //!   beacon ctl send <pane> <text> [--enter]
 //!                                       type text into a pane
@@ -9,22 +10,19 @@
 //!   beacon ctl kill <pane>              end a pane's shell
 //!   beacon ctl wait <pane> <text> [--timeout seconds]
 //!                                       wait until the pane shows the text
+//!   beacon ctl wait <pane> --idle [--timeout seconds]
+//!                                       wait until the pane is not busy
 //!
 //! All take `--pipe <name>` to talk to a daemon other than the user's
 //! own. The exit code is 0 on success, 1 on failure, 2 on bad usage.
 
+use crate::mcp::tail;
 use beacon_mux::{Client, Launch};
 use std::io::ErrorKind;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: beacon ctl list [--json] | read <pane> [--lines N] | send <pane> <text> [--enter] | spawn [command] | kill <pane> | wait <pane> <text> [--timeout seconds]   (all: [--pipe name])";
-
-/// The last `n` lines of `text` that are not trailing blank lines.
-fn tail(text: &str, n: usize) -> String {
-    let lines: Vec<&str> = text.trim_end().lines().collect();
-    lines[lines.len().saturating_sub(n)..].join("\n")
-}
+const USAGE: &str = "usage: beacon ctl list [--json] | read <pane> [--lines N] | send <pane> <text> [--enter] | spawn [command] | kill <pane> | wait <pane> <text>|--idle [--timeout seconds]   (all: [--pipe name])";
 
 /// Run a `ctl` command; `args` are the words after `ctl`. `shell` is the
 /// command `spawn` runs when none is given. Returns the exit code.
@@ -37,7 +35,7 @@ pub fn run(args: &[String], shell: &str) -> i32 {
     while i < args.len() {
         match args[i].as_str() {
             "--pipe" | "--lines" | "--timeout" => i += 1,
-            "--json" | "--enter" => {}
+            "--json" | "--enter" | "--idle" => {}
             word => words.push(word.to_string()),
         }
         i += 1;
@@ -68,11 +66,11 @@ pub fn run(args: &[String], shell: &str) -> i32 {
             ("list", _) => {
                 let panes = client.list()?;
                 if has("--json") {
-                    let items: Vec<serde_json::Value> = panes.iter().map(|p| serde_json::json!({ "id": p.id, "cols": p.cols, "rows": p.rows, "title": p.title })).collect();
+                    let items: Vec<serde_json::Value> = panes.iter().map(|p| serde_json::json!({ "id": p.id, "cols": p.cols, "rows": p.rows, "status": p.status.name(), "title": p.title })).collect();
                     println!("{}", serde_json::Value::Array(items));
                 } else {
                     for p in panes {
-                        println!("{}\t{}x{}\t{}", p.id, p.cols, p.rows, p.title);
+                        println!("{}\t{}x{}\t{}\t{}", p.id, p.cols, p.rows, p.status.name(), p.title);
                     }
                 }
             }
@@ -99,6 +97,23 @@ pub fn run(args: &[String], shell: &str) -> i32 {
                 client.kill(pane);
                 client.list()?;
             }
+            ("wait", Some(pane)) if has("--idle") => {
+                let deadline = Instant::now() + Duration::from_secs_f64(flag("--timeout").and_then(|s| s.parse().ok()).unwrap_or(30.0));
+                // Prints what it ended as: idle, or waiting for the user.
+                loop {
+                    let Some(info) = client.list()?.into_iter().find(|p| p.id == pane) else {
+                        return Err(std::io::Error::other(format!("there is no pane {pane}")));
+                    };
+                    if info.status != beacon_vt::Status::Busy {
+                        println!("{}", info.status.name());
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(std::io::Error::new(ErrorKind::TimedOut, format!("pane {pane} was still busy")));
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
             ("wait", Some(pane)) if words.len() >= 3 => {
                 let needle = words[2..].join(" ");
                 let deadline = Instant::now() + Duration::from_secs_f64(flag("--timeout").and_then(|s| s.parse().ok()).unwrap_or(30.0));
@@ -123,18 +138,5 @@ pub fn run(args: &[String], shell: &str) -> i32 {
             eprintln!("beacon: {e}");
             1
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::tail;
-
-    #[test]
-    fn tail_keeps_the_last_lines_and_drops_trailing_blanks() {
-        assert_eq!(tail("a\nb\nc\n\n\n", 2), "b\nc");
-        assert_eq!(tail("a\nb", 10), "a\nb");
-        assert_eq!(tail("", 3), "");
-        assert_eq!(tail("a\n\nb\n", 2), "\nb");
     }
 }

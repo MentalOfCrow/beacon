@@ -8,6 +8,7 @@
 //!   beacon --daemon [--pipe name]  the session daemon (normally started by a window)
 //!   beacon --end-sessions          end every shell the session daemon holds
 //!   beacon ctl <command>           script the session daemon (see ctl.rs)
+//!   beacon mcp                     serve the panes to agents as MCP tools (see mcp.rs)
 //!
 //! Settings come from the config file (see config.example.toml);
 //! `--config <file>` picks another one and `--config-path` prints the
@@ -30,6 +31,8 @@ mod config;
 mod ctl;
 mod keymap;
 mod keys;
+#[cfg(windows)]
+mod mcp;
 mod panes;
 mod settings;
 mod shell;
@@ -908,6 +911,12 @@ fn main() {
     if args.first().is_some_and(|a| a == "ctl") {
         let shell = Config::read(None).map(|c| c.shell).unwrap_or_else(|_| Config::default().shell);
         std::process::exit(ctl::run(&args[1..], &shell));
+    }
+    // For agents: the same operations as tools, over standard input and output.
+    #[cfg(windows)]
+    if args.first().is_some_and(|a| a == "mcp") {
+        let shell = Config::read(None).map(|c| c.shell).unwrap_or_else(|_| Config::default().shell);
+        std::process::exit(mcp::run(&args[1..], &shell));
     }
     // End every shell the session daemon holds; the daemon then ends too.
     #[cfg(windows)]

@@ -5,11 +5,12 @@
 //! of a payload is preceded by its `u32` length, and one at the end
 //! simply takes the rest.
 
+use beacon_vt::Status;
 use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Bumped whenever the messages change incompatibly.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 /// Largest payload either side accepts.
 const MAX_FRAME: usize = 64 << 20;
@@ -23,6 +24,8 @@ pub struct PaneInfo {
     pub rows: u16,
     /// The title the program in the pane set, or empty.
     pub title: String,
+    /// Whether the pane is idle, busy or waiting for the user.
+    pub status: Status,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,6 +62,8 @@ pub enum ServerMsg {
     Panes { req: u32, panes: Vec<PaneInfo> },
     /// Another client started a pane.
     Added { pane: PaneId, cols: u16, rows: u16 },
+    /// A pane became idle, busy or waiting.
+    Status { pane: PaneId, status: Status },
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -91,9 +96,9 @@ impl<'a> Reader<'a> {
     fn panes(&mut self) -> io::Result<Vec<PaneInfo>> {
         let mut panes = Vec::new();
         while !self.0.is_empty() {
-            let (id, cols, rows) = (self.u64()?, self.u16()?, self.u16()?);
+            let (id, cols, rows, status) = (self.u64()?, self.u16()?, self.u16()?, Status::from_u8(self.take(1)?[0]));
             let title = String::from_utf8(self.sized()?.to_vec()).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "title is not UTF-8"))?;
-            panes.push(PaneInfo { id, cols, rows, title });
+            panes.push(PaneInfo { id, cols, rows, title, status });
         }
         Ok(panes)
     }
@@ -107,6 +112,7 @@ fn put_panes(p: &mut Vec<u8>, panes: &[PaneInfo]) {
         p.extend(pane.id.to_le_bytes());
         p.extend(pane.cols.to_le_bytes());
         p.extend(pane.rows.to_le_bytes());
+        p.push(pane.status as u8);
         p.extend((pane.title.len() as u32).to_le_bytes());
         p.extend(pane.title.as_bytes());
     }
@@ -238,6 +244,11 @@ impl ServerMsg {
                 p.extend(rows.to_le_bytes());
                 18
             }
+            ServerMsg::Status { pane, status } => {
+                p.extend(pane.to_le_bytes());
+                p.push(*status as u8);
+                19
+            }
         };
         (ty, p)
     }
@@ -257,6 +268,7 @@ impl ServerMsg {
             16 => ServerMsg::Text { req: r.u32()?, text: r.text()? },
             17 => ServerMsg::Panes { req: r.u32()?, panes: r.panes()? },
             18 => ServerMsg::Added { pane: r.u64()?, cols: r.u16()?, rows: r.u16()? },
+            19 => ServerMsg::Status { pane: r.u64()?, status: Status::from_u8(r.take(1)?[0]) },
             other => return Err(unknown(other)),
         })
     }
@@ -305,7 +317,7 @@ mod tests {
             assert_eq!(ClientMsg::decode(ty, &p).unwrap(), m);
         }
         let server = [
-            ServerMsg::Hello { version: VERSION, layout: vec![1, 2, 3], panes: vec![PaneInfo { id: 1, cols: 80, rows: 24, title: "pwsh".into() }, PaneInfo { id: 9, cols: 200, rows: 60, title: String::new() }] },
+            ServerMsg::Hello { version: VERSION, layout: vec![1, 2, 3], panes: vec![PaneInfo { id: 1, cols: 80, rows: 24, title: "pwsh".into(), status: Status::Busy }, PaneInfo { id: 9, cols: 200, rows: 60, title: String::new(), status: Status::Idle }] },
             ServerMsg::Hello { version: VERSION, layout: vec![], panes: vec![] },
             ServerMsg::Spawned { req: 7, pane: 4 },
             ServerMsg::Error { req: 7, message: "no such program".into() },
@@ -313,7 +325,8 @@ mod tests {
             ServerMsg::Output { pane: 4, bytes: vec![0, 255, 27] },
             ServerMsg::Exited { pane: 4 },
             ServerMsg::Text { req: 9, text: "prompt> \u{11f}".into() },
-            ServerMsg::Panes { req: 10, panes: vec![PaneInfo { id: 2, cols: 80, rows: 24, title: "top \u{2014} 1".into() }] },
+            ServerMsg::Panes { req: 10, panes: vec![PaneInfo { id: 2, cols: 80, rows: 24, title: "top \u{2014} 1".into(), status: Status::Waiting }] },
+            ServerMsg::Status { pane: 2, status: Status::Waiting },
             ServerMsg::Added { pane: 5, cols: 100, rows: 30 },
         ];
         for m in server {
