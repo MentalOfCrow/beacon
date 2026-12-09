@@ -4,6 +4,8 @@
 #   macOS    ~/Library/Application Support/Beacon/config.toml
 #   Linux    $XDG_CONFIG_HOME/beacon/config.toml  (or ~/.config/beacon/config.toml)
 # Run `beacon --config-path` to print it, or pass `--config <file>`.
+# The settings dialog (Ctrl+, or the gear in the title bar) edits this file
+# for you and keeps your comments.
 
 # Command line started in each new tab.
 shell = "cmd.exe"
@@ -70,6 +72,7 @@ persist = false
 #   close-tab         (none)            focus-up          alt+up
 #   toggle-maximize   (none)            focus-down        alt+down
 #   minimize          (none)            quit              (none)
+#   settings          ctrl+comma
 #   zoom-pane         ctrl+shift+z      increase-font-size  ctrl+equal
 #   reset-font-size   ctrl+0            decrease-font-size  ctrl+minus
 #

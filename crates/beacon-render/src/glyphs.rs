@@ -174,6 +174,23 @@ impl Glyphs {
         }
     }
 
+    /// The font families installed: the fixed-width ones, and all of
+    /// them, each sorted by name.
+    pub fn families(&self) -> (Vec<String>, Vec<String>) {
+        let (mut mono, mut all) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
+        for face in self.fonts.db().faces() {
+            let Some((name, _)) = face.families.first() else { continue };
+            if name.starts_with('.') || name.starts_with('@') {
+                continue; // hidden system fonts and vertical variants
+            }
+            if face.monospaced {
+                mono.insert(name.clone());
+            }
+            all.insert(name.clone());
+        }
+        (mono.into_iter().collect(), all.into_iter().collect())
+    }
+
     /// Ask for sub-pixel (LCD) text. It is only used where the platform
     /// rasteriser and the system's settings provide it, and only makes
     /// sense on an opaque background that is not post-processed.

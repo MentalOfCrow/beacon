@@ -3,7 +3,7 @@
 //!   beacon                       interactive window
 //!   beacon --snapshot out.png    headless: render one frame of the whole window and save it
 //!     [--cmd "<command line>"] [--wait-ms N] [--size WxH] [--tabs N] [--active N]
-//!     [--hover X,Y] [--shader on|off] [--feed file] [--palette "query"] [--scroll rows] [--select c1,r1,c2,r2] [--split rdhjkl] [--scale N]
+//!     [--hover X,Y] [--shader on|off] [--feed file] [--palette "query"] [--settings page] [--scroll rows] [--select c1,r1,c2,r2] [--split rdhjkl] [--scale N]
 //!
 //!   beacon --daemon [--pipe name]  the session daemon (normally started by a window)
 //!   beacon --end-sessions          end every shell the session daemon holds
@@ -31,6 +31,7 @@ mod ctl;
 mod keymap;
 mod keys;
 mod panes;
+mod settings;
 mod shell;
 mod theme;
 
@@ -54,7 +55,7 @@ use winit::{
     application::ApplicationHandler,
     event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent},
     event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy},
-    keyboard::{Key, ModifiersState, NamedKey, PhysicalKey},
+    keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey},
     platform::modifier_supplement::KeyEventExtModifierSupplement,
     window::{CursorIcon, ResizeDirection, Window, WindowId},
 };
@@ -107,6 +108,8 @@ struct SnapshotArgs {
     feed: Option<Vec<u8>>,
     /// Open the command palette with this query typed in.
     palette: Option<String>,
+    /// Open the settings dialog on this page; a trailing + opens the page's pop-up part.
+    settings: Option<String>,
     /// Display scale factor to draw at.
     scale: f32,
     /// Also show an informational notice.
@@ -132,7 +135,10 @@ fn snapshot(a: SnapshotArgs) {
         eprintln!("beacon: {problem}");
     }
     let mut shell = Shell::new(&a.config, a.scale, Arc::new(|| {}));
-    shell.hints = Keymap::new(&a.config.keys).0.hints();
+    let keymap = Keymap::new(&a.config.keys).0;
+    shell.hints = keymap.hints();
+    shell.bindings = keymap.bindings();
+    shell.config_file = Config::default_path().map(|p| p.display().to_string()).unwrap_or_default();
     open_tabs(&mut shell, &a.config);
     println!("tabs at start: {}{}", shell.tabs.len(), if shell.persistent() { " (session daemon)" } else { "" });
     for _ in 1..a.tabs {
@@ -209,6 +215,11 @@ fn snapshot(a: SnapshotArgs) {
     if let Some(query) = &a.palette {
         shell.toggle_palette();
         shell.text(query);
+    }
+    if let Some(page) = &a.settings {
+        // One frame to learn the window size, then the dialog over it.
+        shell.render(&device, &queue, &mut renderer, &view, a.size, 0.0);
+        shell.show_settings(page);
     }
     let t = Instant::now();
     shell.render(&device, &queue, &mut renderer, &view, a.size, 0.0);
@@ -287,6 +298,9 @@ struct App {
     modifiers: ModifiersState,
     last_title_click: Option<Instant>,
     started: Instant,
+    /// The config file as the settings dialog last wrote it, so the
+    /// file watcher's report of that write is not taken for a new change.
+    own_write: Option<String>,
 }
 
 fn mod_bits(modifiers: ModifiersState) -> u16 {
@@ -348,6 +362,23 @@ fn key_input<'a>(event: &'a winit::event::KeyEvent, modifiers: ModifiersState) -
     Some(KeyInput { key: keymap::ghostty_key(code), action, mods: m, consumed_mods: consumed, text, unshifted })
 }
 
+/// The editing or navigation key a key press is, for text fields and lists.
+fn edit_key(key: &Key) -> Option<EditKey> {
+    match key {
+        Key::Named(NamedKey::Escape) => Some(EditKey::Escape),
+        Key::Named(NamedKey::Enter) => Some(EditKey::Enter),
+        Key::Named(NamedKey::ArrowUp) => Some(EditKey::Up),
+        Key::Named(NamedKey::ArrowDown) => Some(EditKey::Down),
+        Key::Named(NamedKey::ArrowLeft) => Some(EditKey::Left),
+        Key::Named(NamedKey::ArrowRight) => Some(EditKey::Right),
+        Key::Named(NamedKey::Home) => Some(EditKey::Home),
+        Key::Named(NamedKey::End) => Some(EditKey::End),
+        Key::Named(NamedKey::Backspace) => Some(EditKey::Backspace),
+        Key::Named(NamedKey::Delete) => Some(EditKey::Delete),
+        _ => None,
+    }
+}
+
 /// Which edge or corner of a borderless window the pointer is on.
 fn resize_direction(pos: (f32, f32), size: (u32, u32), border: f32) -> Option<ResizeDirection> {
     let (w, h) = (size.0 as f32, size.1 as f32);
@@ -378,7 +409,7 @@ fn resize_cursor(dir: ResizeDirection) -> CursorIcon {
 impl App {
     /// Read the settings again and apply what can change while running.
     /// A file with mistakes leaves everything as it is.
-    fn reload_config(&mut self) {
+    fn reload_config(&mut self, quiet: bool) {
         let mut config = match Config::read(flag(&self.args, "--config").as_deref().map(Path::new)) {
             Ok(config) => config,
             Err(e) => return self.report(&format!("{e}\nKeeping the current settings."), true),
@@ -397,14 +428,71 @@ impl App {
                 g.shell.opacity = 1.0; // this window was created opaque
             }
             g.shell.hints = self.keymap.hints();
+            g.shell.bindings = self.keymap.bindings();
+            g.window.request_redraw();
         }
         *self.watched.lock().unwrap() = watched_files(&config, &self.args);
         self.config = config;
-        if problems.is_empty() {
+        if problems.is_empty() && !quiet {
             self.report("Settings reloaded", false);
         }
         for problem in problems {
             self.report(&problem, true);
+        }
+    }
+
+    fn config_path(&self) -> Option<PathBuf> {
+        Config::path(flag(&self.args, "--config").as_deref().map(Path::new))
+    }
+
+    /// Make the settings dialog's changes: write them to the config file
+    /// and apply the file. The file stays the one place settings live.
+    fn apply_edits(&mut self, edits: Vec<settings::Edit>) {
+        if edits.is_empty() {
+            return;
+        }
+        let Some(path) = self.config_path() else { return self.report("There is nowhere to save settings on this system.", true) };
+        let old = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return self.report(&format!("Cannot read {}: {e}", path.display()), true),
+        };
+        let new = match settings::apply(&old, &edits) {
+            Ok(new) => new,
+            Err(e) => return self.report(&format!("Cannot change {}: {e}", path.display()), true),
+        };
+        if new == old {
+            return;
+        }
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Err(e) = std::fs::write(&path, &new) {
+            return self.report(&format!("Cannot save {}: {e}", path.display()), true);
+        }
+        self.own_write = Some(new);
+        self.reload_config(true);
+    }
+
+    /// Draw the window now.
+    fn draw(&mut self) {
+        let Some(g) = &mut self.gfx else { return };
+        g.shell.pump();
+        let animating = g.shell.tick();
+        let frame = match g.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
+            _ => {
+                g.surface.configure(&g.device, &g.config);
+                g.window.request_redraw();
+                return;
+            }
+        };
+        let view = frame.texture.create_view(&Default::default());
+        g.shell.render(&g.device, &g.queue, &mut g.renderer, &view, (g.config.width, g.config.height), self.started.elapsed().as_secs_f32());
+        g.window.pre_present_notify();
+        g.queue.present(frame);
+        if g.shell.shader_on || animating {
+            g.window.request_redraw(); // the effect animates, or a drag is autoscrolling
         }
     }
 
@@ -467,6 +555,7 @@ impl App {
             Action::Minimize => g.window.set_minimized(true),
             Action::ToggleMaximize => g.window.set_maximized(!g.window.is_maximized()),
             Action::CloseWindow => el.exit(),
+            Action::ToggleSettings => g.shell.toggle_settings(),
         }
         if g.shell.tabs.is_empty() {
             el.exit();
@@ -481,7 +570,7 @@ impl ApplicationHandler<()> for App {
             return;
         }
         let look = self.config.window.clone();
-        let mut attrs = Window::default_attributes().with_title("Beacon").with_decorations(false).with_transparent(look.translucent()).with_inner_size(winit::dpi::LogicalSize::new(1100.0, 700.0));
+        let mut attrs = Window::default_attributes().with_title("Beacon").with_visible(false).with_decorations(false).with_transparent(look.translucent()).with_inner_size(winit::dpi::LogicalSize::new(1100.0, 700.0));
         if let Some((x, y)) = self.position {
             attrs = attrs.with_position(winit::dpi::PhysicalPosition::new(x, y));
         }
@@ -493,6 +582,11 @@ impl ApplicationHandler<()> for App {
         {
             use winit::platform::windows::{BackdropType, WindowAttributesExtWindows};
             attrs = attrs.with_undecorated_shadow(true);
+            // The icon embedded in the program by build.rs, for the
+            // taskbar and the window switcher.
+            use winit::platform::windows::IconExtWindows;
+            let icon = |px: u32| winit::window::Icon::from_resource(1, Some(winit::dpi::PhysicalSize::new(px, px))).ok();
+            attrs = attrs.with_window_icon(icon(32)).with_taskbar_icon(icon(256));
             if look.translucent() {
                 // Per-pixel alpha on Windows needs a DirectComposition swap
                 // chain, which only the DX12 backend provides.
@@ -546,17 +640,30 @@ impl ApplicationHandler<()> for App {
         );
         shell.opacity = opacity;
         shell.hints = self.keymap.hints();
+        shell.bindings = self.keymap.bindings();
+        shell.config_file = self.config_path().map(|p| p.display().to_string()).unwrap_or_default();
         open_tabs(&mut shell, &self.config);
         for problem in std::mem::take(&mut self.problems).into_iter().chain(shader_problem) {
             eprintln!("beacon: {problem}");
             shell.notify(&problem, true);
         }
         self.gfx = Some(Gfx { window, surface, config, device, queue, renderer, shell });
+        // The window was created hidden: draw its first frame, then show
+        // it, so it never appears as an empty white rectangle.
+        self.draw();
+        if let Some(g) = &self.gfx {
+            g.window.set_visible(true);
+            g.window.request_redraw();
+        }
     }
 
     fn user_event(&mut self, el: &ActiveEventLoop, _: ()) {
         if self.reload.swap(false, Ordering::Relaxed) {
-            self.reload_config();
+            // A change the settings dialog wrote itself is already applied.
+            let ours = self.own_write.take().is_some_and(|text| self.config_path().and_then(|p| std::fs::read_to_string(p).ok()).is_some_and(|now| now == text));
+            if !ours {
+                self.reload_config(false);
+            }
         }
         let Some(g) = &mut self.gfx else { return };
         if g.shell.pump() {
@@ -595,6 +702,8 @@ impl ApplicationHandler<()> for App {
                 g.window.set_cursor(dir.map(resize_cursor).or(over_divider).unwrap_or(CursorIcon::Default));
                 g.shell.mouse(beacon_vt::MouseAction::Motion, None, mod_bits(self.modifiers));
                 g.window.request_redraw();
+                let edits = g.shell.settings_drag();
+                self.apply_edits(edits);
             }
             WindowEvent::CursorLeft { .. } => {
                 g.shell.pointer = None;
@@ -611,12 +720,21 @@ impl ApplicationHandler<()> for App {
                 }
                 if let Some(action) = g.shell.action_at(pos.0, pos.1) {
                     self.perform(el, action);
+                } else if g.shell.settings.is_some() {
+                    let edits = g.shell.settings_press();
+                    g.window.request_redraw();
+                    self.apply_edits(edits);
                 } else {
                     g.shell.mouse(beacon_vt::MouseAction::Press, Some(beacon_vt::MouseButton::Left), mod_bits(self.modifiers));
                     g.window.request_redraw();
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                if g.shell.settings.is_some() {
+                    g.shell.settings_release();
+                    g.window.request_redraw();
+                    return;
+                }
                 let button = match button {
                     MouseButton::Left => beacon_vt::MouseButton::Left,
                     MouseButton::Right => beacon_vt::MouseButton::Right,
@@ -641,13 +759,22 @@ impl ApplicationHandler<()> for App {
                     MouseScrollDelta::LineDelta(_, y) => y * 3.0,
                     MouseScrollDelta::PixelDelta(p) => p.y as f32 / g.shell.painter.glyphs.metrics.h,
                 };
-                g.shell.wheel(rows, mod_bits(self.modifiers));
+                if g.shell.settings.is_some() {
+                    let lines = match delta {
+                        MouseScrollDelta::LineDelta(_, y) => y,
+                        MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
+                    };
+                    g.shell.settings_wheel(lines);
+                } else {
+                    g.shell.wheel(rows, mod_bits(self.modifiers));
+                }
                 g.window.request_redraw();
             }
             WindowEvent::Ime(Ime::Commit(text)) => {
                 g.shell.text(&text);
                 g.window.request_redraw();
             }
+            WindowEvent::Focused(false) => g.shell.settings_release(),
             WindowEvent::Ime(Ime::Preedit(text, _)) => {
                 g.shell.preedit(&text);
                 g.window.request_redraw();
@@ -657,8 +784,34 @@ impl ApplicationHandler<()> for App {
                     PhysicalKey::Code(code) if event.state == ElementState::Pressed => self.keymap.get(code, self.modifiers),
                     _ => None,
                 };
-                if bound == Some(Action::TogglePalette) {
+                let recording = g.shell.settings_recording();
+                if bound == Some(Action::TogglePalette) && !recording {
                     self.perform(el, Action::TogglePalette);
+                    return;
+                }
+                if g.shell.settings.is_some() && g.shell.palette.is_none() {
+                    // The dialog has keyboard focus; nothing reaches the terminal.
+                    if event.state != ElementState::Pressed {
+                        return;
+                    }
+                    let code = match event.physical_key {
+                        PhysicalKey::Code(code) => Some(code),
+                        _ => None,
+                    };
+                    let plain_paste = code == Some(KeyCode::KeyV) && self.modifiers == ModifiersState::CONTROL;
+                    if !recording && (bound == Some(Action::Paste) || plain_paste) {
+                        if let Some(text) = clipboard_text() {
+                            g.shell.paste(&text);
+                        }
+                    } else if !recording && bound == Some(Action::ToggleSettings) {
+                        g.shell.toggle_settings();
+                    } else {
+                        let edits = g.shell.settings_key(code, self.modifiers, edit_key(&event.logical_key), event.text.as_deref());
+                        g.window.request_redraw();
+                        self.apply_edits(edits);
+                        return;
+                    }
+                    g.window.request_redraw();
                     return;
                 }
                 if g.shell.palette.is_some() {
@@ -666,19 +819,7 @@ impl ApplicationHandler<()> for App {
                     if event.state != ElementState::Pressed {
                         return;
                     }
-                    let key = match &event.logical_key {
-                        Key::Named(NamedKey::Escape) => Some(EditKey::Escape),
-                        Key::Named(NamedKey::Enter) => Some(EditKey::Enter),
-                        Key::Named(NamedKey::ArrowUp) => Some(EditKey::Up),
-                        Key::Named(NamedKey::ArrowDown) => Some(EditKey::Down),
-                        Key::Named(NamedKey::ArrowLeft) => Some(EditKey::Left),
-                        Key::Named(NamedKey::ArrowRight) => Some(EditKey::Right),
-                        Key::Named(NamedKey::Home) => Some(EditKey::Home),
-                        Key::Named(NamedKey::End) => Some(EditKey::End),
-                        Key::Named(NamedKey::Backspace) => Some(EditKey::Backspace),
-                        Key::Named(NamedKey::Delete) => Some(EditKey::Delete),
-                        _ => None,
-                    };
+                    let key = edit_key(&event.logical_key);
                     let mut action = None;
                     if let Some(key) = key {
                         action = g.shell.palette_key(key);
@@ -701,25 +842,7 @@ impl ApplicationHandler<()> for App {
                     session.key(&input);
                 }
             }
-            WindowEvent::RedrawRequested => {
-                g.shell.pump();
-                let animating = g.shell.tick();
-                let frame = match g.surface.get_current_texture() {
-                    wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
-                    _ => {
-                        g.surface.configure(&g.device, &g.config);
-                        g.window.request_redraw();
-                        return;
-                    }
-                };
-                let view = frame.texture.create_view(&Default::default());
-                g.shell.render(&g.device, &g.queue, &mut g.renderer, &view, (g.config.width, g.config.height), self.started.elapsed().as_secs_f32());
-                g.window.pre_present_notify();
-                g.queue.present(frame);
-                if g.shell.shader_on || animating {
-                    g.window.request_redraw(); // the effect animates, or a drag is autoscrolling
-                }
-            }
+            WindowEvent::RedrawRequested => self.draw(),
             _ => {}
         }
     }
@@ -854,6 +977,7 @@ fn main() {
             hover: get("--hover").and_then(|s| pair(s, ',')),
             feed: get("--feed").map(|p| std::fs::read(p).expect("read --feed file")),
             palette: get("--palette"),
+            settings: get("--settings"),
             scale: get("--scale").and_then(|s| s.parse().ok()).unwrap_or(1.0),
             notice: args.iter().any(|a| a == "--notice"),
             problems: problems.clone(),
@@ -888,7 +1012,7 @@ fn main() {
             }
         });
     }
-    let mut app = App { args: args.clone(), watched, reload, problems, proxy: event_loop.create_proxy(), config, keymap, backend, position: get("--pos").and_then(|s| s.split_once(',').map(|(x, y)| (x.parse().unwrap(), y.parse().unwrap()))), gfx: None, modifiers: ModifiersState::empty(), last_title_click: None, started: Instant::now() };
+    let mut app = App { own_write: None, args: args.clone(), watched, reload, problems, proxy: event_loop.create_proxy(), config, keymap, backend, position: get("--pos").and_then(|s| s.split_once(',').map(|(x, y)| (x.parse().unwrap(), y.parse().unwrap()))), gfx: None, modifiers: ModifiersState::empty(), last_title_click: None, started: Instant::now() };
     event_loop.run_app(&mut app).unwrap();
 }
 

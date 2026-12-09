@@ -121,6 +121,7 @@ const ACTIONS: &[(&str, Action)] = &[
     ("toggle-maximize", Action::ToggleMaximize),
     ("minimize", Action::Minimize),
     ("quit", Action::CloseWindow),
+    ("settings", Action::ToggleSettings),
 ];
 
 /// Bindings in effect when the config file says nothing.
@@ -146,11 +147,61 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("shift+pageup", "scroll-page-up"),
     ("shift+pagedown", "scroll-page-down"),
     ("f12", "toggle-shader"),
+    ("ctrl+comma", "settings"),
 ];
+
+/// A shortcut in effect.
+#[derive(Clone, Debug)]
+pub struct Binding {
+    /// The chord as the config file writes it.
+    pub chord: String,
+    /// The chord as shown to the user.
+    pub label: String,
+    pub action: Action,
+}
+
+/// Every action with its config name, in a fixed order.
+pub fn actions() -> impl Iterator<Item = (&'static str, Action)> {
+    ACTIONS.iter().copied()
+}
+
+/// The action a chord has when the config file says nothing about it.
+pub fn default_action(chord: &str) -> Option<&'static str> {
+    let chord = Chord::parse(chord)?;
+    DEFAULTS.iter().find(|(text, _)| Chord::parse(text) == Some(chord)).map(|(_, name)| *name)
+}
+
+/// Whether a chord is one of the built-in shortcuts.
+pub fn is_default(chord: &str) -> bool {
+    default_action(chord).is_some()
+}
 
 impl Chord {
     pub fn new(key: KeyCode, mods: ModifiersState) -> Self {
         Chord { ctrl: mods.control_key(), shift: mods.shift_key(), alt: mods.alt_key(), sup: mods.super_key(), key }
+    }
+
+    /// The chord as the config file writes it, such as "ctrl+shift+t".
+    /// None for keys that have no name there (a modifier on its own).
+    pub fn config_text(&self) -> Option<String> {
+        let key = KEYS.iter().find(|(_, k, _)| *k == self.key)?.0;
+        let mut text = String::new();
+        for (on, name) in [(self.ctrl, "ctrl+"), (self.alt, "alt+"), (self.shift, "shift+"), (self.sup, "super+")] {
+            if on {
+                text.push_str(name);
+            }
+        }
+        Some(text + key)
+    }
+
+    /// Whether binding this chord leaves the keyboard usable for typing:
+    /// it has Ctrl, Alt or Super, or is a function key, or Shift with a
+    /// navigation key.
+    pub fn bindable(&self) -> bool {
+        use KeyCode::*;
+        let function = matches!(self.key, F1 | F2 | F3 | F4 | F5 | F6 | F7 | F8 | F9 | F10 | F11 | F12);
+        let navigation = matches!(self.key, Insert | Delete | Home | End | PageUp | PageDown | ArrowLeft | ArrowRight | ArrowUp | ArrowDown);
+        self.ctrl || self.alt || self.sup || function || (self.shift && navigation)
     }
 
     /// Parse text such as "ctrl+shift+t" or "alt+left".
@@ -189,6 +240,8 @@ impl fmt::Display for Chord {
 
 pub struct Keymap {
     map: HashMap<Chord, Action>,
+    /// How the config file spells the chords it binds.
+    written: HashMap<Chord, String>,
 }
 
 impl Keymap {
@@ -202,6 +255,7 @@ impl Keymap {
             map.insert(Chord::parse(chord).expect("default chord"), action(name).expect("default action"));
         }
         let mut problems = Vec::new();
+        let mut written = HashMap::new();
         for (chord_text, name) in overrides {
             let Some(chord) = Chord::parse(chord_text) else {
                 problems.push(format!("[keys] \"{chord_text}\" is not a key combination (example: \"ctrl+shift+t\")"));
@@ -212,16 +266,24 @@ impl Keymap {
                 map.remove(&chord);
             } else if let Some(a) = action(&name) {
                 map.insert(chord, a);
+                written.insert(chord, chord_text.clone());
             } else {
                 let known: Vec<&str> = ACTIONS.iter().map(|(n, _)| *n).collect();
                 problems.push(format!("[keys] \"{name}\" is not an action; use \"none\" or one of: {}", known.join(", ")));
             }
         }
-        (Keymap { map }, problems)
+        (Keymap { map, written }, problems)
     }
 
     pub fn get(&self, key: KeyCode, mods: ModifiersState) -> Option<Action> {
         self.map.get(&Chord::new(key, mods)).copied()
+    }
+
+    /// Every shortcut in effect, in a stable order.
+    pub fn bindings(&self) -> Vec<Binding> {
+        let mut all: Vec<Binding> = self.map.iter().filter_map(|(c, a)| Some(Binding { chord: self.written.get(c).cloned().or_else(|| c.config_text())?, label: c.to_string(), action: *a })).collect();
+        all.sort_by(|a, b| (a.label.len(), &a.label).cmp(&(b.label.len(), &b.label)));
+        all
     }
 
     /// One shortcut to show beside each bound action.
@@ -258,6 +320,32 @@ mod tests {
         assert!(Chord::parse("ctrl+shift").is_none(), "no key");
         assert!(Chord::parse("ctrl+a+b").is_none(), "two keys");
         assert!(Chord::parse("ctrl+banana").is_none());
+    }
+
+    #[test]
+    fn chords_write_themselves_as_the_config_reads_them() {
+        for (text, _) in DEFAULTS {
+            let chord = Chord::parse(text).unwrap();
+            assert_eq!(chord.config_text().as_deref(), Some(*text));
+            assert!(chord.bindable(), "{text}");
+        }
+        assert_eq!(Chord::new(KeyCode::ControlLeft, mods(true, false, false)).config_text(), None, "a modifier alone");
+        assert!(!Chord::parse("a").unwrap().bindable(), "would take a letter away from typing");
+        assert!(!Chord::parse("shift+a").unwrap().bindable());
+        assert!(Chord::parse("f5").unwrap().bindable());
+        assert_eq!(default_action("Shift + CTRL + t"), Some("new-tab"));
+        assert!(!is_default("ctrl+alt+t"));
+    }
+
+    #[test]
+    fn bindings_list_what_is_in_effect() {
+        let overrides: BTreeMap<String, String> = [("alt+left", "none"), ("Ctrl + Alt+T", "new-tab")].into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let all = Keymap::new(&overrides).0.bindings();
+        assert_eq!(all.len(), DEFAULTS.len());
+        assert!(!all.iter().any(|b| b.label == "Alt+Left"));
+        let added = all.iter().find(|b| b.label == "Ctrl+Alt+T").unwrap();
+        assert_eq!((added.chord.as_str(), added.action), ("Ctrl + Alt+T", Action::NewTab), "spelled as the file spells it");
+        assert_eq!(all.iter().find(|b| b.label == "F12").unwrap().chord, "f12");
     }
 
     #[test]

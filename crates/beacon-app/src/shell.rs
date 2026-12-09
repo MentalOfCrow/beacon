@@ -7,6 +7,7 @@ use crate::{
     panes::{Dir, Move, PaneId, Shape, Tree},
     theme::Theme,
 };
+use crate::settings::{self, Edit, Settings};
 use beacon_pty::{Pty, SpawnOptions};
 use beacon_render::{CursorInputs, Font, Instance, PaneDraw, PaneSurface, Painter, Renderer};
 use beacon_ui::{self as ui, El, Frame, Id, TextInput};
@@ -29,6 +30,7 @@ const ID_CLOSE: Id = 5;
 const ID_PANE: Id = 6;
 const ID_SCRIM: Id = 7;
 const ID_PALETTE: Id = 8;
+const ID_SETTINGS: Id = 9;
 const ID_TAB: Id = 1_000;
 const ID_TAB_CLOSE: Id = 2_000_000;
 const ID_PALETTE_ITEM: Id = 3_000_000;
@@ -107,6 +109,14 @@ pub enum Action {
     Minimize,
     ToggleMaximize,
     CloseWindow,
+    ToggleSettings,
+}
+
+/// What the settings dialog needs to know, from the shell's own fields.
+macro_rules! settings_cx {
+    ($s:ident) => {
+        settings::Cx { s: $s.scale, theme: &$s.theme, config: &$s.config, window: ($s.size.0 as f32, $s.size.1 as f32), bindings: &$s.bindings, mono_fonts: &$s.font_lists.0, all_fonts: &$s.font_lists.1, fonts: &$s.fonts, file: &$s.config_file }
+    };
 }
 
 /// Editing and navigation keys the palette understands.
@@ -352,6 +362,16 @@ pub struct Shell {
     pub painter: Painter,
     pub theme: Theme,
     pub palette: Option<Palette>,
+    /// The settings dialog, when open, and where it was last drawn.
+    pub settings: Option<Settings>,
+    settings_frame: Frame,
+    /// What the settings dialog shows: the settings in effect, the
+    /// shortcuts, the file they are saved to, and the installed fonts
+    /// (fixed-width, all), listed when the dialog first opens.
+    config: Config,
+    pub bindings: Vec<crate::keys::Binding>,
+    pub config_file: String,
+    font_lists: (Vec<String>, Vec<String>),
     notices: Vec<Notice>,
     /// The configured font, and the user's temporary change to its size.
     font_size: f32,
@@ -410,6 +430,12 @@ impl Shell {
             painter,
             theme,
             palette: None,
+            settings: None,
+            settings_frame: Frame::default(),
+            config: config.clone(),
+            bindings: Vec::new(),
+            config_file: String::new(),
+            font_lists: Default::default(),
             notices: Vec::new(),
             font_size: config.font.size,
             fonts: config.fonts(),
@@ -447,6 +473,7 @@ impl Shell {
     /// Take up changed settings. `fonts` says whether the fonts changed,
     /// which means measuring and drawing every glyph again.
     pub fn apply_config(&mut self, config: &Config, fonts: bool) {
+        self.config = config.clone();
         self.theme = config.theme();
         if fonts {
             self.font_size = config.font.size;
@@ -803,7 +830,7 @@ impl Shell {
     /// The split direction of the divider under the pointer, for the cursor shape.
     pub fn divider_hover(&self) -> Option<Dir> {
         let (px, py) = self.pointer?;
-        if self.palette.is_some() {
+        if self.modal() {
             return None;
         }
         self.tabs.get(self.active)?.tree.divider_at(px, py, 3.0 * self.scale).map(|d| d.dir)
@@ -854,7 +881,7 @@ impl Shell {
     /// and nothing modal covers it.
     fn pane_pointer(&self) -> Option<(f32, f32)> {
         let (x, y) = self.pointer?;
-        (self.palette.is_none() && self.pane_rect.contains(x, y)).then_some((x - self.pane_rect.x, y - self.pane_rect.y))
+        (!self.modal() && self.pane_rect.contains(x, y)).then_some((x - self.pane_rect.x, y - self.pane_rect.y))
     }
 
     fn mouse_geometry(&self) -> MouseGeometry {
@@ -885,7 +912,7 @@ impl Shell {
             }
             return false;
         }
-        if action == MouseAction::Press && self.palette.is_none() && !self.selecting {
+        if action == MouseAction::Press && !self.modal() && !self.selecting {
             if left
                 && let Some((px, py)) = self.pointer
                 && let Some(tab) = self.tabs.get(self.active)
@@ -1037,6 +1064,9 @@ impl Shell {
         if let Some(p) = &mut self.palette {
             p.input.insert(&text.replace(['\r', '\n'], " "));
             p.selected = 0;
+        } else if self.settings.is_some() {
+            // Into the field being edited; the caller saves what results.
+            let _ = self.settings_key(None, Default::default(), None, Some(&text.replace(['\r', '\n'], " ")));
         } else if let Some(s) = self.active_session() {
             s.paste(text);
         }
@@ -1046,6 +1076,79 @@ impl Shell {
 
     pub fn toggle_palette(&mut self) {
         self.palette = if self.palette.is_some() { None } else { Some(Palette::default()) };
+    }
+
+    /// Whether a panel over the window has the keyboard and the mouse.
+    fn modal(&self) -> bool {
+        self.palette.is_some() || self.settings.is_some()
+    }
+
+    // ----------------------------------------------------------- settings
+
+    pub fn toggle_settings(&mut self) {
+        if self.settings.take().is_none() {
+            self.open_settings(Settings::new());
+        }
+    }
+
+    fn open_settings(&mut self, settings: Settings) {
+        if self.font_lists.1.is_empty() {
+            self.font_lists = self.painter.glyphs.families();
+        }
+        self.palette = None;
+        self.settings = Some(settings);
+    }
+
+    /// Open the settings dialog on a named page, for screenshots.
+    pub fn show_settings(&mut self, page: &str) {
+        self.open_settings(Settings::new());
+        self.settings = Some(Settings::at(page, &settings_cx!(self)));
+    }
+
+    fn settings_done(&mut self) {
+        if self.settings.as_ref().is_some_and(|s| s.closed) {
+            self.settings = None;
+        }
+    }
+
+    /// The left button went down while the dialog is open. Returns the
+    /// changes to make to the config file, as do the methods below.
+    pub fn settings_press(&mut self) -> Vec<Edit> {
+        let (Some(st), Some(pointer)) = (self.settings.as_mut(), self.pointer) else { return Vec::new() };
+        let edits = st.press(&self.settings_frame, pointer, &settings_cx!(self));
+        self.settings_done();
+        edits
+    }
+
+    pub fn settings_drag(&mut self) -> Vec<Edit> {
+        let (Some(st), Some(pointer)) = (self.settings.as_mut(), self.pointer) else { return Vec::new() };
+        if !st.dragging() {
+            return Vec::new();
+        }
+        st.drag(&self.settings_frame, pointer, &settings_cx!(self))
+    }
+
+    pub fn settings_release(&mut self) {
+        if let Some(st) = &mut self.settings {
+            st.release();
+        }
+    }
+
+    pub fn settings_wheel(&mut self, rows: f32) {
+        if let Some(st) = self.settings.as_mut() {
+            st.wheel(rows, &settings_cx!(self));
+        }
+    }
+
+    pub fn settings_recording(&self) -> bool {
+        self.settings.as_ref().is_some_and(|s| s.recording())
+    }
+
+    pub fn settings_key(&mut self, code: Option<winit::keyboard::KeyCode>, mods: winit::keyboard::ModifiersState, edit: Option<EditKey>, text: Option<&str>) -> Vec<Edit> {
+        let Some(st) = self.settings.as_mut() else { return Vec::new() };
+        let edits = st.key(code, mods, edit, text, &settings_cx!(self));
+        self.settings_done();
+        edits
     }
 
     /// The commands matching `query`, in display order.
@@ -1067,6 +1170,7 @@ impl Shell {
             (if self.shader_on { "Turn shader effect off" } else { "Turn shader effect on" }, Action::ToggleShader),
             (if self.maximized { "Restore window" } else { "Maximize window" }, Action::ToggleMaximize),
             ("Minimize window", Action::Minimize),
+            ("Settings", Action::ToggleSettings),
             ("Quit Beacon", Action::CloseWindow),
         ];
         let mut all: Vec<Entry> = fixed.into_iter().map(|(label, action)| Entry { label: label.into(), hint: self.hints.get(&action).cloned().unwrap_or_default(), action }).collect();
@@ -1081,6 +1185,8 @@ impl Shell {
         if let Some(p) = &mut self.palette {
             p.input.insert(text);
             p.selected = 0;
+        } else if self.settings.is_some() {
+            let _ = self.settings_key(None, Default::default(), None, Some(text));
         } else if let Some(s) = self.active_session() {
             s.text(text);
         }
@@ -1133,8 +1239,12 @@ impl Shell {
                 _ => None,
             };
         }
+        if self.settings.is_some() {
+            return None; // the dialog answers the mouse itself
+        }
         Some(match self.frame.hit(x, y)? {
             ID_NEW_TAB => Action::NewTab,
+            ID_SETTINGS => Action::ToggleSettings,
             ID_DRAG => Action::DragWindow,
             ID_MINIMIZE => Action::Minimize,
             ID_MAXIMIZE => Action::ToggleMaximize,
@@ -1160,7 +1270,7 @@ impl Shell {
         // of the rest.
         let n = self.tabs.len();
         let gap = 4.0 * s;
-        let mut avail = self.size.0 as f32 - 244.0 * s;
+        let mut avail = self.size.0 as f32 - 290.0 * s;
         let compact = avail / (n.max(1) as f32) < 110.0 * s;
         // The active tab keeps room for some of its title and its close button.
         let active_extra = if compact { 52.0 * s } else { 0.0 };
@@ -1206,6 +1316,7 @@ impl Shell {
             .children(more)
             .child(ui::row().id(ID_NEW_TAB).w(30.0 * s).h(30.0 * s).center().radius(7.0 * s).hover_bg(t.hover).child(self.icon("\u{E710}", 10.0, t.text_dim)))
             .child(ui::spacer().min_w(48.0 * s).fill_h().id(ID_DRAG))
+            .child(window_button(ID_SETTINGS, "\u{E713}", t.hover))
             .child(window_button(ID_MINIMIZE, "\u{E921}", t.hover))
             .child(window_button(ID_MAXIMIZE, if self.maximized { "\u{E923}" } else { "\u{E922}" }, t.hover))
             .child(window_button(ID_CLOSE, "\u{E8BB}", t.danger));
@@ -1266,7 +1377,7 @@ impl Shell {
         // 1. Chrome and, above it, the palette: layout, paint, hit maps.
         let tree = self.chrome_tree();
         self.chrome.clear();
-        let chrome_pointer = if self.palette.is_some() { None } else { self.pointer };
+        let chrome_pointer = if self.modal() { None } else { self.pointer };
         self.frame = ui::render(&tree, window, chrome_pointer, &mut self.painter.glyphs, &mut self.chrome);
         let area = self.frame.slot(ID_PANE).unwrap_or_default();
         self.overlay.clear();
@@ -1341,6 +1452,11 @@ impl Shell {
         if let Some(p) = &self.palette {
             let tree = self.palette_tree(p);
             self.overlay_frame = ui::render(&tree, window, self.pointer, &mut self.painter.glyphs, &mut self.overlay);
+        }
+        self.settings_frame = Frame::default();
+        if let Some(st) = self.settings.as_mut() {
+            let tree = st.tree(&settings_cx!(self));
+            self.settings_frame = ui::render(&tree, window, self.pointer, &mut self.painter.glyphs, &mut self.overlay);
         }
         self.notice_frame = Frame::default();
         if !self.notices.is_empty() {
