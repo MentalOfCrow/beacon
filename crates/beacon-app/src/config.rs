@@ -1,0 +1,208 @@
+//! User configuration, read from a TOML file. See `config.example.toml`.
+
+use crate::theme::{Backdrop, Theme};
+use beacon_render::Fonts;
+use beacon_ui::rgb;
+use serde::Deserialize;
+use std::path::{Path, PathBuf};
+
+/// A colour written as "#rrggbb".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Hex(pub u32);
+
+impl<'de> Deserialize<'de> for Hex {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        let digits = s.strip_prefix('#').unwrap_or(&s);
+        match u32::from_str_radix(digits, 16) {
+            Ok(v) if digits.len() == 6 => Ok(Hex(v)),
+            _ => Err(serde::de::Error::custom(format!("expected a colour like \"#1a2b3c\", got \"{s}\""))),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct Config {
+    /// Command line started in each new tab.
+    pub shell: String,
+    pub font: FontConfig,
+    pub window: WindowConfig,
+    pub theme: ThemeConfig,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct FontConfig {
+    pub family: Option<String>,
+    pub ui_family: Option<String>,
+    /// Terminal font size in logical pixels.
+    pub size: f32,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct WindowConfig {
+    /// Opacity of the window and terminal background, 0.0 to 1.0.
+    pub opacity: f32,
+    /// Opacity of the active tab's highlight, 0.0 to 1.0.
+    pub tab_opacity: f32,
+    pub backdrop: Backdrop,
+    /// Post-process shader effect on the terminal.
+    pub shader: bool,
+    /// Space between the pane's edge and the terminal grid, logical pixels.
+    pub padding: f32,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct ThemeConfig {
+    pub background: Option<Hex>,
+    pub foreground: Option<Hex>,
+    pub chrome: Option<Hex>,
+    pub tab: Option<Hex>,
+    pub accent: Option<Hex>,
+    pub text: Option<Hex>,
+    pub text_dim: Option<Hex>,
+    pub panel: Option<Hex>,
+    pub danger: Option<Hex>,
+}
+
+fn default_shell() -> String {
+    if cfg!(windows) { "cmd.exe".into() } else { std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into()) }
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config { shell: default_shell(), font: FontConfig::default(), window: WindowConfig::default(), theme: ThemeConfig::default() }
+    }
+}
+
+impl Default for FontConfig {
+    fn default() -> Self {
+        FontConfig { family: None, ui_family: None, size: 16.0 }
+    }
+}
+
+impl Default for WindowConfig {
+    fn default() -> Self {
+        WindowConfig { opacity: 1.0, tab_opacity: 1.0, backdrop: Backdrop::None, shader: false, padding: 10.0 }
+    }
+}
+
+impl WindowConfig {
+    /// Whether the window needs an alpha-capable surface at all.
+    pub fn translucent(&self) -> bool {
+        self.opacity < 1.0
+    }
+}
+
+impl Config {
+    /// Where the configuration file lives on this platform.
+    pub fn default_path() -> Option<PathBuf> {
+        let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+        if cfg!(windows) {
+            Some(var("APPDATA")?.join("Beacon").join("config.toml"))
+        } else if cfg!(target_os = "macos") {
+            Some(var("HOME")?.join("Library/Application Support/Beacon/config.toml"))
+        } else {
+            Some(var("XDG_CONFIG_HOME").or_else(|| var("HOME").map(|h| h.join(".config")))?.join("beacon").join("config.toml"))
+        }
+    }
+
+    pub fn parse(text: &str) -> Result<Config, toml::de::Error> {
+        let mut c: Config = toml::from_str(text)?;
+        c.normalize();
+        Ok(c)
+    }
+
+    /// Bring out-of-range values back into range.
+    pub fn normalize(&mut self) {
+        self.window.opacity = self.window.opacity.clamp(0.0, 1.0);
+        self.window.tab_opacity = self.window.tab_opacity.clamp(0.0, 1.0);
+        self.window.padding = self.window.padding.clamp(0.0, 200.0);
+        self.font.size = self.font.size.clamp(6.0, 96.0);
+    }
+
+    /// Read `explicit`, or the default file. A missing default file is
+    /// normal; any other problem is reported and the defaults are used.
+    pub fn load(explicit: Option<&Path>) -> Config {
+        let Some(path) = explicit.map(Path::to_path_buf).or_else(Self::default_path) else { return Config::default() };
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && explicit.is_none() => return Config::default(),
+            Err(e) => {
+                eprintln!("beacon: cannot read {}: {e}; using defaults", path.display());
+                return Config::default();
+            }
+        };
+        Self::parse(&text).unwrap_or_else(|e| {
+            eprintln!("beacon: {}: {e}\nbeacon: using defaults", path.display());
+            Config::default()
+        })
+    }
+
+    pub fn fonts(&self) -> Fonts {
+        let mut f = Fonts::platform_default();
+        if let Some(name) = &self.font.family {
+            f.mono = name.clone();
+        }
+        if let Some(name) = &self.font.ui_family {
+            f.ui = name.clone();
+        }
+        f
+    }
+
+    /// The built-in theme with this file's colours applied.
+    pub fn theme(&self) -> Theme {
+        let (mut t, c) = (Theme::midnight(), &self.theme);
+        if let Some(Hex(v)) = c.background {
+            t.term_bg = v;
+        }
+        if let Some(Hex(v)) = c.foreground {
+            t.term_fg = v;
+        }
+        for (value, slot) in [(c.chrome, &mut t.chrome), (c.tab, &mut t.tab_active), (c.accent, &mut t.accent), (c.text, &mut t.text), (c.text_dim, &mut t.text_dim), (c.panel, &mut t.panel), (c.danger, &mut t.danger)] {
+            if let Some(Hex(v)) = value {
+                *slot = rgb(v);
+            }
+        }
+        t
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_file_gives_defaults() {
+        let c = Config::parse("").unwrap();
+        assert_eq!((c.window.opacity, c.window.tab_opacity, c.window.backdrop, c.font.size), (1.0, 1.0, Backdrop::None, 16.0));
+        assert!(!c.window.translucent());
+    }
+
+    #[test]
+    fn example_file_parses_to_the_defaults() {
+        let c = Config::parse(include_str!("../../../config.example.toml")).unwrap();
+        let d = Config::default();
+        assert_eq!((c.window.opacity, c.window.padding, c.window.shader, c.font.size), (d.window.opacity, d.window.padding, d.window.shader, d.font.size));
+        assert_eq!(c.theme.background, None);
+    }
+
+    #[test]
+    fn settings_are_read_and_clamped() {
+        let c = Config::parse("shell = \"pwsh.exe\"\n[window]\nopacity = 0.8\ntab-opacity = 7\nbackdrop = \"acrylic\"\n[theme]\naccent = \"#ff8800\"\n[font]\nfamily = \"Consolas\"\n").unwrap();
+        assert_eq!((c.shell.as_str(), c.window.opacity, c.window.tab_opacity, c.window.backdrop), ("pwsh.exe", 0.8, 1.0, Backdrop::Acrylic));
+        assert!(c.window.translucent());
+        assert_eq!(c.theme().accent, rgb(0xff8800));
+        assert_eq!(c.fonts().mono, "Consolas");
+    }
+
+    #[test]
+    fn mistakes_are_errors_not_silently_ignored() {
+        assert!(Config::parse("[window]\nopacty = 0.5\n").is_err(), "misspelled key");
+        assert!(Config::parse("[theme]\naccent = \"blue\"\n").is_err(), "bad colour");
+        assert!(Config::parse("[window]\nbackdrop = \"glass\"\n").is_err(), "unknown backdrop");
+    }
+}

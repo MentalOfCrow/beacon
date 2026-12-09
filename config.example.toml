@@ -1,0 +1,40 @@
+# Beacon configuration. Every setting is optional; the values shown are the
+# defaults unless noted. Location:
+#   Windows  %APPDATA%\Beacon\config.toml
+#   macOS    ~/Library/Application Support/Beacon/config.toml
+#   Linux    $XDG_CONFIG_HOME/beacon/config.toml  (or ~/.config/beacon/config.toml)
+# Run `beacon --config-path` to print it, or pass `--config <file>`.
+
+# Command line started in each new tab.
+shell = "cmd.exe"
+
+[font]
+size = 16.0
+# family = "Cascadia Mono"     # terminal font; default depends on the platform
+# ui-family = "Segoe UI"       # tabs and menus
+
+[window]
+# Opacity of the title bar and the terminal's default background, 0.0 to 1.0.
+# Text and cells with their own background colour stay solid.
+opacity = 1.0
+# Opacity of the active tab's highlight. At 0.0 the tab blends into the bar.
+tab-opacity = 1.0
+# What the system draws behind a translucent window:
+# "none", "mica", "acrylic" or "tabbed" (Windows 11). Needs opacity below 1.0.
+backdrop = "none"
+# Post-process shader effect on the terminal.
+shader = false
+# Space between the pane's edge and the terminal grid.
+padding = 10.0
+
+[theme]
+# Colours as "#rrggbb". Unset colours come from the built-in theme.
+# background = "#0b1020"
+# foreground = "#d6deeb"
+# chrome = "#070b17"
+# tab = "#1a2238"
+# accent = "#82aaff"
+# text = "#d6deeb"
+# text-dim = "#7a86a8"
+# panel = "#111829"
+# danger = "#e5484d"

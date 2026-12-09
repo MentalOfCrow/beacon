@@ -2,9 +2,9 @@
 //! command palette, and frame composition. Independent of the windowing
 //! library so the same code renders on screen and headlessly.
 
-use crate::theme::Theme;
+use crate::{config::Config, theme::Theme};
 use beacon_pty::{Pty, SpawnOptions};
-use beacon_render::{Font, Fonts, Instance, PaneDraw, PaneSurface, Painter, Renderer};
+use beacon_render::{Font, Instance, PaneDraw, PaneSurface, Painter, Renderer};
 use beacon_ui::{self as ui, El, Frame, Id, TextInput};
 use beacon_vt::{KeyEncoder, KeyInput, RenderState, Terminal};
 use std::{
@@ -13,9 +13,6 @@ use std::{
     thread,
 };
 
-const FONT_PX: f32 = 16.0;
-/// Space between the pane's edge and the terminal grid, in logical pixels.
-const PANE_PAD: f32 = 10.0;
 /// Most palette rows shown at once.
 const PALETTE_ROWS: usize = 9;
 
@@ -182,6 +179,8 @@ pub struct Shell {
     pub maximized: bool,
     /// Physical pixels per logical pixel.
     scale: f32,
+    /// Space between the pane's edge and the terminal grid, logical pixels.
+    padding: f32,
     size: (u32, u32),
     default_cmd: String,
     wake: Arc<dyn Fn() + Send + Sync>,
@@ -189,12 +188,12 @@ pub struct Shell {
 }
 
 impl Shell {
-    pub fn new(default_cmd: String, scale: f32, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
+    pub fn new(config: &Config, scale: f32, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
         Shell {
             tabs: Vec::new(),
             active: 0,
-            painter: Painter::new(FONT_PX * scale, Fonts::platform_default()),
-            theme: Theme::midnight(),
+            painter: Painter::new(config.font.size * scale, config.fonts()),
+            theme: config.theme(),
             palette: None,
             pane: None,
             chrome: Vec::new(),
@@ -202,13 +201,14 @@ impl Shell {
             frame: Frame::default(),
             overlay_frame: Frame::default(),
             pointer: None,
-            shader_on: false,
-            opacity: 1.0,
-            tab_opacity: 1.0,
+            shader_on: config.window.shader,
+            opacity: config.window.opacity,
+            tab_opacity: config.window.tab_opacity,
             maximized: false,
             scale,
+            padding: config.window.padding,
             size: (0, 0),
-            default_cmd,
+            default_cmd: config.shell.clone(),
             wake,
             next_number: 1,
         }
@@ -491,7 +491,7 @@ impl Shell {
         let pane_size = (pane_rect.w.max(1.0) as u32, pane_rect.h.max(1.0) as u32);
 
         // 2. Active terminal: fit the grid to the pane and paint its cells.
-        let pad = (PANE_PAD * self.scale).round();
+        let pad = (self.padding * self.scale).round();
         let m = self.painter.glyphs.metrics;
         let chrome = [self.theme.chrome[0], self.theme.chrome[1], self.theme.chrome[2]];
         let mut clear = chrome;

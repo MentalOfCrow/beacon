@@ -20,3 +20,5 @@ wgpu = "31.0.1"
 pollster = "1.0.3"
 png = "0.18.1"
 beacon-ui.workspace = true
+serde = { version = "1.0.230", features = ["derive"] }
+toml = "1.2.3"

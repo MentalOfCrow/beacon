@@ -5,7 +5,9 @@
 //!     [--cmd "<command line>"] [--wait-ms N] [--size WxH] [--tabs N] [--active N]
 //!     [--hover X,Y] [--shader on|off] [--feed file] [--palette "query"]
 //!
-//! Translucency (both modes; a config file will replace these flags):
+//! Settings come from the config file (see config.example.toml);
+//! `--config <file>` picks another one and `--config-path` prints the
+//! default location. These flags override the file:
 //!   --opacity 0.0..1.0           window and terminal background opacity
 //!   --tab-opacity 0.0..1.0       opacity of the active tab's highlight
 //!   --backdrop none|mica|acrylic|tabbed   what the OS draws behind it (Windows 11)
@@ -16,6 +18,7 @@
 //!   Ctrl+Shift+P command palette, Ctrl+Shift+T new tab, Ctrl+Shift+W close tab, Ctrl+Tab / Ctrl+Shift+Tab switch,
 //!   F12 toggle the post-process shader.
 
+mod config;
 mod keymap;
 mod shell;
 mod theme;
@@ -23,7 +26,8 @@ mod theme;
 use beacon_render::Renderer;
 use beacon_vt::{KeyAction, KeyInput, mods};
 use shell::{Action, EditKey, Shell};
-use theme::{Appearance, Backdrop};
+use config::Config;
+use theme::Backdrop;
 use std::{
     sync::{Arc, mpsc},
     time::{Duration, Instant},
@@ -50,19 +54,16 @@ async fn device(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>) 
 
 struct SnapshotArgs {
     path: String,
-    cmd: String,
     wait: Duration,
     size: (u32, u32),
     tabs: usize,
     active: Option<usize>,
     hover: Option<(f32, f32)>,
-    shader: bool,
     /// Bytes fed straight to the active terminal, bypassing the PTY.
     feed: Option<Vec<u8>>,
     /// Open the command palette with this query typed in.
     palette: Option<String>,
-    opacity: f32,
-    tab_opacity: f32,
+    config: Config,
 }
 
 fn snapshot(a: SnapshotArgs) {
@@ -70,8 +71,8 @@ fn snapshot(a: SnapshotArgs) {
     let (adapter, device, queue) = pollster::block_on(device(&instance, None));
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let mut renderer = Renderer::new(&device, format);
-    let mut shell = Shell::new("cmd.exe".into(), 1.0, Arc::new(|| {}));
-    shell.new_tab(Some(&a.cmd));
+    let mut shell = Shell::new(&a.config, 1.0, Arc::new(|| {}));
+    shell.new_tab(None);
     for _ in 1..a.tabs {
         shell.new_tab(None);
     }
@@ -79,9 +80,6 @@ fn snapshot(a: SnapshotArgs) {
         shell.select(i);
     }
     shell.pointer = a.hover;
-    shell.shader_on = a.shader;
-    shell.opacity = a.opacity;
-    shell.tab_opacity = a.tab_opacity;
 
     let target = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("snapshot"),
@@ -175,8 +173,7 @@ struct Gfx {
 
 struct App {
     proxy: EventLoopProxy<()>,
-    cmd: String,
-    appearance: Appearance,
+    config: Config,
     backend: Option<wgpu::Backends>,
     /// Initial window position in physical pixels, if given.
     position: Option<(i32, i32)>,
@@ -292,7 +289,7 @@ impl ApplicationHandler<()> for App {
         if self.gfx.is_some() {
             return;
         }
-        let look = self.appearance;
+        let look = self.config.window;
         let mut attrs = Window::default_attributes().with_title("Beacon").with_decorations(false).with_transparent(look.translucent()).with_inner_size(winit::dpi::LogicalSize::new(1100.0, 700.0));
         if let Some((x, y)) = self.position {
             attrs = attrs.with_position(winit::dpi::PhysicalPosition::new(x, y));
@@ -349,14 +346,13 @@ impl ApplicationHandler<()> for App {
         let renderer = Renderer::new(&device, format);
         let proxy = self.proxy.clone();
         let mut shell = Shell::new(
-            self.cmd.clone(),
+            &self.config,
             window.scale_factor() as f32,
             Arc::new(move || {
                 let _ = proxy.send_event(());
             }),
         );
         shell.opacity = opacity;
-        shell.tab_opacity = look.tab_opacity;
         shell.new_tab(None);
         self.gfx = Some(Gfx { window, surface, config, device, queue, renderer, shell });
     }
@@ -509,10 +505,31 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let get = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
     let pair = |s: String, sep: char| s.split_once(sep).map(|(a, b)| (a.parse().unwrap(), b.parse().unwrap()));
-    let cmd = get("--cmd").unwrap_or_else(|| "cmd.exe".into());
-    let opacity = get("--opacity").and_then(|s| s.parse::<f32>().ok()).unwrap_or(1.0).clamp(0.0, 1.0);
-    let tab_opacity = get("--tab-opacity").and_then(|s| s.parse::<f32>().ok()).unwrap_or(1.0).clamp(0.0, 1.0);
-    let backdrop = get("--backdrop").map(|s| Backdrop::parse(&s).unwrap_or_else(|| panic!("unknown --backdrop {s}"))).unwrap_or_default();
+    if args.iter().any(|a| a == "--config-path") {
+        match Config::default_path() {
+            Some(p) => println!("{}", p.display()),
+            None => eprintln!("beacon: no configuration directory on this system"),
+        }
+        return;
+    }
+    // The file first, then command-line flags on top of it.
+    let mut config = Config::load(get("--config").as_deref().map(std::path::Path::new));
+    if let Some(cmd) = get("--cmd") {
+        config.shell = cmd;
+    }
+    if let Some(v) = get("--opacity").and_then(|s| s.parse().ok()) {
+        config.window.opacity = v;
+    }
+    if let Some(v) = get("--tab-opacity").and_then(|s| s.parse().ok()) {
+        config.window.tab_opacity = v;
+    }
+    if let Some(s) = get("--backdrop") {
+        config.window.backdrop = Backdrop::parse(&s).unwrap_or_else(|| panic!("unknown --backdrop {s}"));
+    }
+    if let Some(s) = get("--shader") {
+        config.window.shader = s == "on";
+    }
+    config.normalize();
     let backend = get("--backend").map(|s| match s.as_str() {
         "vulkan" => wgpu::Backends::VULKAN,
         "dx12" => wgpu::Backends::DX12,
@@ -522,22 +539,19 @@ fn main() {
     if let Some(path) = get("--snapshot") {
         snapshot(SnapshotArgs {
             path,
-            cmd,
             wait: Duration::from_millis(get("--wait-ms").and_then(|s| s.parse().ok()).unwrap_or(1500)),
             size: get("--size").and_then(|s| s.split_once('x').map(|(w, h)| (w.parse().unwrap(), h.parse().unwrap()))).unwrap_or((1100, 700)),
             tabs: get("--tabs").and_then(|s| s.parse().ok()).unwrap_or(1),
             active: get("--active").and_then(|s| s.parse().ok()),
             hover: get("--hover").and_then(|s| pair(s, ',')),
-            shader: get("--shader").as_deref() == Some("on"),
             feed: get("--feed").map(|p| std::fs::read(p).expect("read --feed file")),
             palette: get("--palette"),
-            opacity,
-            tab_opacity,
+            config,
         });
         return;
     }
 
     let event_loop = EventLoop::<()>::with_user_event().build().unwrap();
-    let mut app = App { proxy: event_loop.create_proxy(), cmd, appearance: Appearance { opacity, tab_opacity, backdrop }, backend, position: get("--pos").and_then(|s| s.split_once(',').map(|(x, y)| (x.parse().unwrap(), y.parse().unwrap()))), gfx: None, modifiers: ModifiersState::empty(), last_title_click: None, started: Instant::now() };
+    let mut app = App { proxy: event_loop.create_proxy(), config, backend, position: get("--pos").and_then(|s| s.split_once(',').map(|(x, y)| (x.parse().unwrap(), y.parse().unwrap()))), gfx: None, modifiers: ModifiersState::empty(), last_title_click: None, started: Instant::now() };
     event_loop.run_app(&mut app).unwrap();
 }
