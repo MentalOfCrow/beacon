@@ -9,7 +9,7 @@ use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Bumped whenever the messages change incompatibly.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// Largest payload either side accepts.
 const MAX_FRAME: usize = 64 << 20;
@@ -21,6 +21,8 @@ pub struct PaneInfo {
     pub id: PaneId,
     pub cols: u16,
     pub rows: u16,
+    /// The title the program in the pane set, or empty.
+    pub title: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,6 +37,10 @@ pub enum ClientMsg {
     Kill { pane: PaneId },
     /// Store the client's arrangement of panes, to give to the next client.
     SetLayout(Vec<u8>),
+    /// Ask for a pane's text, scrollback included. `req` comes back in the answer.
+    Read { req: u32, pane: PaneId },
+    /// Ask for the current list of panes.
+    List { req: u32 },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,6 +53,12 @@ pub enum ServerMsg {
     Replay { pane: PaneId, cols: u16, rows: u16, bytes: Vec<u8> },
     Output { pane: PaneId, bytes: Vec<u8> },
     Exited { pane: PaneId },
+    /// The answer to Read.
+    Text { req: u32, text: String },
+    /// The answer to List.
+    Panes { req: u32, panes: Vec<PaneInfo> },
+    /// Another client started a pane.
+    Added { pane: PaneId, cols: u16, rows: u16 },
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -76,8 +88,27 @@ impl<'a> Reader<'a> {
     fn rest(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.0).to_vec()
     }
+    fn panes(&mut self) -> io::Result<Vec<PaneInfo>> {
+        let mut panes = Vec::new();
+        while !self.0.is_empty() {
+            let (id, cols, rows) = (self.u64()?, self.u16()?, self.u16()?);
+            let title = String::from_utf8(self.sized()?.to_vec()).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "title is not UTF-8"))?;
+            panes.push(PaneInfo { id, cols, rows, title });
+        }
+        Ok(panes)
+    }
     fn text(&mut self) -> io::Result<String> {
         String::from_utf8(self.rest()).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "text is not UTF-8"))
+    }
+}
+
+fn put_panes(p: &mut Vec<u8>, panes: &[PaneInfo]) {
+    for pane in panes {
+        p.extend(pane.id.to_le_bytes());
+        p.extend(pane.cols.to_le_bytes());
+        p.extend(pane.rows.to_le_bytes());
+        p.extend((pane.title.len() as u32).to_le_bytes());
+        p.extend(pane.title.as_bytes());
     }
 }
 
@@ -124,6 +155,15 @@ impl ClientMsg {
                 p.extend(bytes);
                 6
             }
+            ClientMsg::Read { req, pane } => {
+                p.extend(req.to_le_bytes());
+                p.extend(pane.to_le_bytes());
+                7
+            }
+            ClientMsg::List { req } => {
+                p.extend(req.to_le_bytes());
+                8
+            }
         };
         (ty, p)
     }
@@ -138,6 +178,8 @@ impl ClientMsg {
             4 => ClientMsg::Resize { pane: r.u64()?, cols: r.u16()?, rows: r.u16()?, cell_w: r.u16()?, cell_h: r.u16()? },
             5 => ClientMsg::Kill { pane: r.u64()? },
             6 => ClientMsg::SetLayout(r.rest()),
+            7 => ClientMsg::Read { req: r.u32()?, pane: r.u64()? },
+            8 => ClientMsg::List { req: r.u32()? },
             other => return Err(unknown(other)),
         })
     }
@@ -151,11 +193,7 @@ impl ServerMsg {
                 p.extend(version.to_le_bytes());
                 p.extend((layout.len() as u32).to_le_bytes());
                 p.extend(layout);
-                for pane in panes {
-                    p.extend(pane.id.to_le_bytes());
-                    p.extend(pane.cols.to_le_bytes());
-                    p.extend(pane.rows.to_le_bytes());
-                }
+                put_panes(&mut p, panes);
                 10
             }
             ServerMsg::Spawned { req, pane } => {
@@ -184,6 +222,22 @@ impl ServerMsg {
                 p.extend(pane.to_le_bytes());
                 15
             }
+            ServerMsg::Text { req, text } => {
+                p.extend(req.to_le_bytes());
+                p.extend(text.as_bytes());
+                16
+            }
+            ServerMsg::Panes { req, panes } => {
+                p.extend(req.to_le_bytes());
+                put_panes(&mut p, panes);
+                17
+            }
+            ServerMsg::Added { pane, cols, rows } => {
+                p.extend(pane.to_le_bytes());
+                p.extend(cols.to_le_bytes());
+                p.extend(rows.to_le_bytes());
+                18
+            }
         };
         (ty, p)
     }
@@ -193,17 +247,16 @@ impl ServerMsg {
         Ok(match ty {
             10 => {
                 let (version, layout) = (r.u32()?, r.sized()?.to_vec());
-                let mut panes = Vec::new();
-                while !r.0.is_empty() {
-                    panes.push(PaneInfo { id: r.u64()?, cols: r.u16()?, rows: r.u16()? });
-                }
-                ServerMsg::Hello { version, layout, panes }
+                ServerMsg::Hello { version, layout, panes: r.panes()? }
             }
             11 => ServerMsg::Spawned { req: r.u32()?, pane: r.u64()? },
             12 => ServerMsg::Error { req: r.u32()?, message: r.text()? },
             13 => ServerMsg::Replay { pane: r.u64()?, cols: r.u16()?, rows: r.u16()?, bytes: r.rest() },
             14 => ServerMsg::Output { pane: r.u64()?, bytes: r.rest() },
             15 => ServerMsg::Exited { pane: r.u64()? },
+            16 => ServerMsg::Text { req: r.u32()?, text: r.text()? },
+            17 => ServerMsg::Panes { req: r.u32()?, panes: r.panes()? },
+            18 => ServerMsg::Added { pane: r.u64()?, cols: r.u16()?, rows: r.u16()? },
             other => return Err(unknown(other)),
         })
     }
@@ -244,19 +297,24 @@ mod tests {
             ClientMsg::Resize { pane: 3, cols: 80, rows: 24, cell_w: 9, cell_h: 18 },
             ClientMsg::Kill { pane: u64::MAX },
             ClientMsg::SetLayout(b"{\"tabs\":[]}".to_vec()),
+            ClientMsg::Read { req: 9, pane: 3 },
+            ClientMsg::List { req: 10 },
         ];
         for m in client {
             let (ty, p) = m.encode();
             assert_eq!(ClientMsg::decode(ty, &p).unwrap(), m);
         }
         let server = [
-            ServerMsg::Hello { version: VERSION, layout: vec![1, 2, 3], panes: vec![PaneInfo { id: 1, cols: 80, rows: 24 }, PaneInfo { id: 9, cols: 200, rows: 60 }] },
+            ServerMsg::Hello { version: VERSION, layout: vec![1, 2, 3], panes: vec![PaneInfo { id: 1, cols: 80, rows: 24, title: "pwsh".into() }, PaneInfo { id: 9, cols: 200, rows: 60, title: String::new() }] },
             ServerMsg::Hello { version: VERSION, layout: vec![], panes: vec![] },
             ServerMsg::Spawned { req: 7, pane: 4 },
             ServerMsg::Error { req: 7, message: "no such program".into() },
             ServerMsg::Replay { pane: 4, cols: 80, rows: 24, bytes: b"\x1b[2Jhello".to_vec() },
             ServerMsg::Output { pane: 4, bytes: vec![0, 255, 27] },
             ServerMsg::Exited { pane: 4 },
+            ServerMsg::Text { req: 9, text: "prompt> \u{11f}".into() },
+            ServerMsg::Panes { req: 10, panes: vec![PaneInfo { id: 2, cols: 80, rows: 24, title: "top \u{2014} 1".into() }] },
+            ServerMsg::Added { pane: 5, cols: 100, rows: 30 },
         ];
         for m in server {
             let (ty, p) = m.encode();

@@ -7,6 +7,7 @@
 //!
 //!   beacon --daemon [--pipe name]  the session daemon (normally started by a window)
 //!   beacon --end-sessions          end every shell the session daemon holds
+//!   beacon ctl <command>           script the session daemon (see ctl.rs)
 //!
 //! Settings come from the config file (see config.example.toml);
 //! `--config <file>` picks another one and `--config-path` prints the
@@ -26,6 +27,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod config;
+mod ctl;
 mod keymap;
 mod keys;
 mod panes;
@@ -779,6 +781,11 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // The session daemon: owns shells so they outlive windows. Started
     // by a window when needed; it ends when nothing is left to serve.
+    // Scripting: `beacon ctl <command>` talks to the session daemon.
+    if args.first().is_some_and(|a| a == "ctl") {
+        let shell = Config::read(None).map(|c| c.shell).unwrap_or_else(|_| Config::default().shell);
+        std::process::exit(ctl::run(&args[1..], &shell));
+    }
     // End every shell the session daemon holds; the daemon then ends too.
     #[cfg(windows)]
     if args.iter().any(|a| a == "--end-sessions") {

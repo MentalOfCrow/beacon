@@ -61,7 +61,7 @@ fn shells_outlive_their_clients() {
     drop(first); // the window closes
 
     // Second client: the shell is still there, with what it showed.
-    let second = connect(&pipe);
+    let mut second = connect(&pipe);
     assert_eq!(second.panes.iter().map(|p| (p.id, p.cols, p.rows)).collect::<Vec<_>>(), vec![(pane, 80, 24)]);
     assert_eq!(second.layout, b"one tab");
     second.attach(pane);
@@ -70,6 +70,24 @@ fn shells_outlive_their_clients() {
     // And it still takes input.
     second.input(pane, b"echo second-marker\r");
     until(&second, &mut term, pane, "second-marker\n");
+
+    // A third client, as a script would be: it can list and read panes,
+    // and the pane it starts is announced to the client already there.
+    let mut script = connect(&pipe);
+    assert_eq!(script.list().unwrap().iter().map(|p| p.id).collect::<Vec<_>>(), vec![pane]);
+    assert!(script.read(pane).unwrap().contains("second-marker"));
+    assert!(script.read(pane + 100).is_err(), "no such pane");
+    let extra = script.spawn_wait("cmd.exe /d /q /k prompt $G", 60, 10).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match second.wait(Duration::from_millis(200)) {
+            Some(Event::Added { pane: p, cols: 60, rows: 10 }) if p == extra => break,
+            _ => assert!(Instant::now() < deadline, "the new pane was not announced"),
+        }
+    }
+    assert_eq!(second.list().unwrap().len(), 2);
+    script.kill(extra);
+    drop(script);
 
     // Ending the last shell with no client left ends the daemon.
     second.kill(pane);

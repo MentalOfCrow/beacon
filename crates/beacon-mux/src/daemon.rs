@@ -75,16 +75,35 @@ impl Daemon {
         Ok(id)
     }
 
+    fn list(&self) -> Vec<PaneInfo> {
+        let mut panes: Vec<PaneInfo> = self.panes.iter().map(|(id, p)| PaneInfo { id: *id, cols: p.size.0, rows: p.size.1, title: p.term.title().unwrap_or_default() }).collect();
+        panes.sort_by_key(|p| p.id);
+        panes
+    }
+
     fn handle(&mut self, client: ClientId, msg: ClientMsg) {
         match msg {
-            ClientMsg::Hello { .. } => {
-                let mut panes: Vec<PaneInfo> = self.panes.iter().map(|(id, p)| PaneInfo { id: *id, cols: p.size.0, rows: p.size.1 }).collect();
-                panes.sort_by_key(|p| p.id);
-                self.send(client, ServerMsg::Hello { version: VERSION, layout: self.layout.clone(), panes });
+            ClientMsg::Hello { .. } => self.send(client, ServerMsg::Hello { version: VERSION, layout: self.layout.clone(), panes: self.list() }),
+            ClientMsg::List { req } => self.send(client, ServerMsg::Panes { req, panes: self.list() }),
+            ClientMsg::Read { req, pane } => {
+                let answer = match self.panes.get(&pane) {
+                    Some(p) => ServerMsg::Text { req, text: p.term.plain_text().unwrap_or_default() },
+                    None => ServerMsg::Error { req, message: format!("there is no pane {pane}") },
+                };
+                self.send(client, answer);
             }
             ClientMsg::Spawn { req, cols, rows, command } => {
                 let answer = match self.spawn(cols, rows, &command) {
-                    Ok(pane) => ServerMsg::Spawned { req, pane },
+                    Ok(pane) => {
+                        // Other clients hear of it, so an open window can show it.
+                        let size = self.panes[&pane].size;
+                        for (other, tx) in &self.clients {
+                            if *other != client {
+                                let _ = tx.send(ServerMsg::Added { pane, cols: size.0, rows: size.1 });
+                            }
+                        }
+                        ServerMsg::Spawned { req, pane }
+                    }
                     Err(e) => ServerMsg::Error { req, message: e.to_string() },
                 };
                 self.send(client, answer);

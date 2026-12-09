@@ -23,6 +23,11 @@ pub enum Event {
     Replay { pane: PaneId, cols: u16, rows: u16, bytes: Vec<u8> },
     Output { pane: PaneId, bytes: Vec<u8> },
     Exited { pane: PaneId },
+    /// An answer to a request made with [`Client::read`] or the like.
+    Text { req: u32, text: String },
+    Panes { req: u32, panes: Vec<PaneInfo> },
+    /// Another client started a pane.
+    Added { pane: PaneId, cols: u16, rows: u16 },
     /// The daemon went away; nothing more will arrive.
     Disconnected,
 }
@@ -181,6 +186,9 @@ impl Client {
                             Ok(ServerMsg::Replay { pane, cols, rows, bytes }) => Event::Replay { pane, cols, rows, bytes },
                             Ok(ServerMsg::Output { pane, bytes }) => Event::Output { pane, bytes },
                             Ok(ServerMsg::Exited { pane }) => Event::Exited { pane },
+                            Ok(ServerMsg::Text { req, text }) => Event::Text { req, text },
+                            Ok(ServerMsg::Panes { req, panes }) => Event::Panes { req, panes },
+                            Ok(ServerMsg::Added { pane, cols, rows }) => Event::Added { pane, cols, rows },
                             Ok(ServerMsg::Hello { .. }) => continue,
                             Err(_) => {
                                 let _ = event_tx.send(Event::Disconnected);
@@ -219,24 +227,58 @@ impl Client {
 
     /// Ask for a new shell; the answer is an event carrying the returned number.
     pub fn spawn(&mut self, command: &str, cols: u16, rows: u16) -> u32 {
-        let req = self.next_req;
-        self.next_req += 1;
+        let req = self.request();
         self.send(ClientMsg::Spawn { req, cols, rows, command: command.into() });
         req
+    }
+
+    /// Wait for the answer to request `req`, keeping other events for later.
+    fn answer<T>(&self, req: u32, mut pick: impl FnMut(Event) -> Result<io::Result<T>, Event>) -> io::Result<T> {
+        loop {
+            match self.events.recv_timeout(Duration::from_secs(10)) {
+                Ok(Event::SpawnFailed { req: r, message }) if r == req => return Err(io::Error::other(message)),
+                Ok(Event::Disconnected) | Err(mpsc::RecvTimeoutError::Disconnected) => return Err(io::Error::new(io::ErrorKind::BrokenPipe, "the session daemon went away")),
+                Ok(event) => match pick(event) {
+                    Ok(result) => return result,
+                    Err(other) => self.backlog.borrow_mut().push_back(other),
+                },
+                Err(mpsc::RecvTimeoutError::Timeout) => return Err(io::Error::new(io::ErrorKind::TimedOut, "the session daemon did not answer")),
+            }
+        }
+    }
+
+    fn request(&mut self) -> u32 {
+        self.next_req += 1;
+        self.next_req - 1
     }
 
     /// Start a new shell and wait for the daemon to say it is running.
     pub fn spawn_wait(&mut self, command: &str, cols: u16, rows: u16) -> io::Result<PaneId> {
         let req = self.spawn(command, cols, rows);
-        loop {
-            match self.events.recv_timeout(Duration::from_secs(10)) {
-                Ok(Event::Spawned { req: r, pane }) if r == req => return Ok(pane),
-                Ok(Event::SpawnFailed { req: r, message }) if r == req => return Err(io::Error::other(message)),
-                Ok(Event::Disconnected) | Err(mpsc::RecvTimeoutError::Disconnected) => return Err(io::Error::new(io::ErrorKind::BrokenPipe, "the session daemon went away")),
-                Ok(other) => self.backlog.borrow_mut().push_back(other),
-                Err(mpsc::RecvTimeoutError::Timeout) => return Err(io::Error::new(io::ErrorKind::TimedOut, "the session daemon did not answer")),
-            }
-        }
+        self.answer(req, |event| match event {
+            Event::Spawned { req: r, pane } if r == req => Ok(Ok(pane)),
+            other => Err(other),
+        })
+    }
+
+    /// The text of a pane, scrollback included.
+    pub fn read(&mut self, pane: PaneId) -> io::Result<String> {
+        let req = self.request();
+        self.send(ClientMsg::Read { req, pane });
+        self.answer(req, |event| match event {
+            Event::Text { req: r, text } if r == req => Ok(Ok(text)),
+            other => Err(other),
+        })
+    }
+
+    /// The panes the daemon has now.
+    pub fn list(&mut self) -> io::Result<Vec<PaneInfo>> {
+        let req = self.request();
+        self.send(ClientMsg::List { req });
+        self.answer(req, |event| match event {
+            Event::Panes { req: r, panes } if r == req => Ok(Ok(panes)),
+            other => Err(other),
+        })
     }
 
     pub fn handle(&self, pane: PaneId) -> PaneHandle {

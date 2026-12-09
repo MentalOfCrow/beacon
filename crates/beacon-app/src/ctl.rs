@@ -1,0 +1,140 @@
+//! `beacon ctl`: drive the session daemon from a command line, for
+//! scripts and agents.
+//!
+//!   beacon ctl list [--json]            the panes: id, size, title
+//!   beacon ctl read <pane> [--lines N]  a pane's text (the last N lines)
+//!   beacon ctl send <pane> <text> [--enter]
+//!                                       type text into a pane
+//!   beacon ctl spawn [command]          start a shell; prints its pane id
+//!   beacon ctl kill <pane>              end a pane's shell
+//!   beacon ctl wait <pane> <text> [--timeout seconds]
+//!                                       wait until the pane shows the text
+//!
+//! All take `--pipe <name>` to talk to a daemon other than the user's
+//! own. The exit code is 0 on success, 1 on failure, 2 on bad usage.
+
+use beacon_mux::{Client, Launch};
+use std::io::ErrorKind;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const USAGE: &str = "usage: beacon ctl list [--json] | read <pane> [--lines N] | send <pane> <text> [--enter] | spawn [command] | kill <pane> | wait <pane> <text> [--timeout seconds]   (all: [--pipe name])";
+
+/// The last `n` lines of `text` that are not trailing blank lines.
+fn tail(text: &str, n: usize) -> String {
+    let lines: Vec<&str> = text.trim_end().lines().collect();
+    lines[lines.len().saturating_sub(n)..].join("\n")
+}
+
+/// Run a `ctl` command; `args` are the words after `ctl`. `shell` is the
+/// command `spawn` runs when none is given. Returns the exit code.
+pub fn run(args: &[String], shell: &str) -> i32 {
+    let flag = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
+    let has = |name: &str| args.iter().any(|a| a == name);
+    // Positional words: everything that is not a flag or a flag's value.
+    let mut words = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--pipe" | "--lines" | "--timeout" => i += 1,
+            "--json" | "--enter" => {}
+            word => words.push(word.to_string()),
+        }
+        i += 1;
+    }
+    let Some(command) = words.first().cloned() else {
+        eprintln!("{USAGE}");
+        return 2;
+    };
+    let pane = || words.get(1).and_then(|w| w.parse::<u64>().ok());
+    let pipe = flag("--pipe").unwrap_or_else(beacon_mux::default_pipe);
+
+    // Only `spawn` starts a daemon; everything else needs one running.
+    let launch = (command == "spawn").then(|| std::env::current_exe().ok()).flatten().map(|program| Launch { program, args: vec!["--daemon".into(), "--pipe".into(), pipe.clone()] });
+    let mut client = match Client::connect(&pipe, launch, Arc::new(|| {})) {
+        Ok(client) => client,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            eprintln!("beacon: no session daemon is running (start Beacon with session.persist, or use `beacon ctl spawn`)");
+            return 1;
+        }
+        Err(e) => {
+            eprintln!("beacon: session daemon: {e}");
+            return 1;
+        }
+    };
+
+    let result: std::io::Result<()> = (|| {
+        match (command.as_str(), pane()) {
+            ("list", _) => {
+                let panes = client.list()?;
+                if has("--json") {
+                    let items: Vec<serde_json::Value> = panes.iter().map(|p| serde_json::json!({ "id": p.id, "cols": p.cols, "rows": p.rows, "title": p.title })).collect();
+                    println!("{}", serde_json::Value::Array(items));
+                } else {
+                    for p in panes {
+                        println!("{}\t{}x{}\t{}", p.id, p.cols, p.rows, p.title);
+                    }
+                }
+            }
+            ("read", Some(pane)) => {
+                let text = client.read(pane)?;
+                let lines = flag("--lines").and_then(|n| n.parse().ok()).unwrap_or(usize::MAX);
+                println!("{}", tail(&text, lines));
+            }
+            ("send", Some(pane)) if words.len() >= 3 => {
+                let mut text = words[2..].join(" ");
+                if has("--enter") {
+                    text.push('\r');
+                }
+                client.read(pane)?; // fails if there is no such pane
+                client.input(pane, text.as_bytes());
+                client.list()?; // an answer after the input proves it was taken
+            }
+            ("spawn", _) => {
+                let line = if words.len() > 1 { words[1..].join(" ") } else { shell.to_string() };
+                println!("{}", client.spawn_wait(&line, 120, 30)?);
+            }
+            ("kill", Some(pane)) => {
+                client.read(pane)?;
+                client.kill(pane);
+                client.list()?;
+            }
+            ("wait", Some(pane)) if words.len() >= 3 => {
+                let needle = words[2..].join(" ");
+                let deadline = Instant::now() + Duration::from_secs_f64(flag("--timeout").and_then(|s| s.parse().ok()).unwrap_or(30.0));
+                while !client.read(pane)?.contains(&needle) {
+                    if Instant::now() >= deadline {
+                        return Err(std::io::Error::new(ErrorKind::TimedOut, format!("pane {pane} did not show {needle:?} in time")));
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+            _ => return Err(std::io::Error::new(ErrorKind::InvalidInput, USAGE)),
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => 0,
+        Err(e) if e.kind() == ErrorKind::InvalidInput => {
+            eprintln!("{e}");
+            2
+        }
+        Err(e) => {
+            eprintln!("beacon: {e}");
+            1
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tail;
+
+    #[test]
+    fn tail_keeps_the_last_lines_and_drops_trailing_blanks() {
+        assert_eq!(tail("a\nb\nc\n\n\n", 2), "b\nc");
+        assert_eq!(tail("a\nb", 10), "a\nb");
+        assert_eq!(tail("", 3), "");
+        assert_eq!(tail("a\n\nb\n", 2), "\nb");
+    }
+}

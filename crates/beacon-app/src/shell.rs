@@ -617,6 +617,16 @@ impl Shell {
                 eprintln!("beacon: the session daemon went away");
                 self.mux = None;
             }
+            // A pane started from outside this window gets a tab here.
+            if let (Event::Added { pane, cols, rows }, Some(mux)) = (&event, &self.mux)
+                && let Ok(session) = Session::remote(mux.handle(*pane), (*cols, *rows), &self.theme)
+            {
+                mux.attach(*pane);
+                self.tabs.push(Tab { tree: Tree::new(self.next_pane, PaneState::new(session)), focus: self.next_pane, zoomed: false, number: self.next_number });
+                self.next_pane += 1;
+                self.next_number += 1;
+                continue;
+            }
             for tab in &mut self.tabs {
                 for (_, _, state) in tab.tree.leaves_mut() {
                     let s = &mut state.session;
