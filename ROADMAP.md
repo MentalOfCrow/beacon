@@ -86,4 +86,6 @@ Version 0.4.0, December 2026.
 - Links need Ctrl+Shift in programs that track the mouse.
 - cmd's own `PROMPT` is replaced while "Follow the shell's directory" is on.
 - A login bash (`bash -l`) does not report its directory.
+- Bash writes the terminal's size back as it gets a prompt ready, so a
+  resize in that instant is lost on it until the next one.
 - A daemon of an older protocol version is left running after an upgrade.

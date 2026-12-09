@@ -67,7 +67,10 @@ fn interactive_input_and_resize() {
     feed_until(&rx, &mut term, |t| t.contains(sh::PROMPT));
 
     w.write_all(sh::TYPED).unwrap();
-    let text = feed_until(&rx, &mut term, |t| t.contains("typed-marker-42"));
+    // Until the next prompt, not just the output: while it gets a prompt
+    // ready, bash reads the terminal's size and writes it back, and a
+    // resize that lands between the two is undone.
+    let text = feed_until(&rx, &mut term, |t| t.contains("typed-marker-42") && t.trim_end().ends_with(sh::PROMPT));
     assert!(text.contains("typed-marker-42"), "screen was: {text:?}");
 
     pty.resize(100, 30).unwrap();
