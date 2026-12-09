@@ -674,6 +674,9 @@ pub struct Settings {
     /// The drop-down list that is open, its first row and its marked row.
     open: Option<Drop>,
     list_first: usize,
+    /// What the open list's setting was when the arrow keys first changed
+    /// it, for Escape to put back.
+    list_before: Option<String>,
     list_marked: usize,
     /// Whether the pointer is over the open list.
     over_list: bool,
@@ -716,6 +719,7 @@ impl Settings {
             picker_shut: false,
             open: None,
             list_first: 0,
+            list_before: None,
             list_marked: 0,
             over_list: false,
             recording: None,
@@ -877,6 +881,18 @@ impl Settings {
         edit
     }
 
+    /// Put the marked choice into effect and leave the list open: the
+    /// arrow keys show each choice as they pass it.
+    fn try_marked(&mut self, cx: &Cx<'_>) -> Vec<Edit> {
+        let (Some(drop), Some((_, value))) = (self.open, self.choices(cx).into_iter().nth(self.list_marked)) else { return Vec::new() };
+        let now = drop.value(cx);
+        if value == now {
+            return Vec::new();
+        }
+        self.list_before.get_or_insert(now);
+        vec![if value.is_empty() { unset(drop.path()) } else { set(drop.path(), value) }]
+    }
+
     fn focus_field(&mut self, field: Field, cx: &Cx<'_>) {
         if !self.focus.as_ref().is_some_and(|(f, _)| *f == field) {
             let mut input = TextInput::default();
@@ -974,6 +990,7 @@ impl Settings {
                 let opening = self.open != Some(drop);
                 self.open = opening.then_some(drop);
                 self.focus = opening.then(|| (Field::Filter, TextInput::default()));
+                self.list_before = None;
                 self.reveal = true;
                 // Start at the value in effect.
                 let now = drop.value(cx);
@@ -1167,8 +1184,14 @@ impl Settings {
                 if field == Field::Search {
                     self.query.clear();
                 }
+                // What the arrow keys tried out is taken back.
+                let back = match (self.open, self.list_before.take()) {
+                    (Some(drop), Some(before)) if before.is_empty() => vec![unset(drop.path())],
+                    (Some(drop), Some(before)) => vec![set(drop.path(), before)],
+                    _ => Vec::new(),
+                };
                 (self.focus, self.open) = (None, None);
-                return Vec::new();
+                return back;
             }
             Some(EditKey::Enter) if field == Field::Filter => return self.choose(self.list_marked, cx),
             // Enter in the name saves the profile.
@@ -1200,7 +1223,12 @@ impl Settings {
             }
             Field::Filter if edited => (self.list_first, self.list_marked) = (0, 0),
             // Keep the marked choice in view.
-            Field::Filter => self.list_first = self.list_first.min(self.list_marked).max((self.list_marked + 1).saturating_sub(LIST_ROWS)),
+            Field::Filter => {
+                self.list_first = self.list_first.min(self.list_marked).max((self.list_marked + 1).saturating_sub(LIST_ROWS));
+                if matches!(edit, Some(EditKey::Up | EditKey::Down)) {
+                    return self.try_marked(cx);
+                }
+            }
             _ => {}
         }
         Vec::new()
@@ -1338,9 +1366,12 @@ impl Settings {
         let (choices, now) = (self.choices(cx), drop.value(cx));
         let width = 280.0 * s;
         let filter = self.field(Field::Filter, width, if drop.custom() { "Filter, or type your own" } else { "Type to filter" }, Some("\u{E721}"), cx);
-        let mut list = ui::col().w(width).gap(1.0 * s).child(filter).child(El::default().h(4.0 * s));
+        // A long list has a bar down its side that shows where in it one is.
+        let long = choices.len() > LIST_ROWS;
+        let row_w = if long { width - 10.0 * s } else { width };
+        let mut list = ui::col().w(row_w).gap(1.0 * s);
         for (n, (label, value)) in choices.iter().enumerate().skip(self.list_first).take(LIST_ROWS) {
-            let mut item = ui::row().id(self.id(Ctl::DropPick(n))).h(26.0 * s).pad(10.0 * s, 0.0).gap(8.0 * s).radius(5.0 * s).hover_bg(t.hover).child(ui::text(label.as_str(), 12.5 * s, t.text).truncate());
+            let mut item = ui::row().id(self.id(Ctl::DropPick(n))).w(row_w).h(26.0 * s).pad(10.0 * s, 0.0).gap(8.0 * s).radius(5.0 * s).hover_bg(t.hover).child(ui::text(label.as_str(), 12.5 * s, t.text).truncate());
             if n == self.list_marked {
                 item = item.bg(t.selected);
             }
@@ -1356,7 +1387,16 @@ impl Settings {
         }
         if choices.is_empty() {
             list = list.child(ui::row().h(26.0 * s).pad(10.0 * s, 0.0).child(ui::text("Nothing matches", 12.0 * s, t.text_dim)));
-        } else if choices.len() > LIST_ROWS {
+        }
+        let mut rows_and_bar = ui::row().w(width).child(list);
+        if long {
+            let track = LIST_ROWS as f32 * 27.0 * s - s;
+            let thumb = (track * LIST_ROWS as f32 / choices.len() as f32).max(18.0 * s);
+            let at = (track - thumb) * self.list_first as f32 / (choices.len() - LIST_ROWS) as f32;
+            rows_and_bar = rows_and_bar.child(El::default().w(6.0 * s)).child(ui::col().w(4.0 * s).h(track).radius(2.0 * s).bg(t.sunken).child(El::default().h(at)).child(El::default().w(4.0 * s).h(thumb).radius(2.0 * s).bg(t.text_dim)));
+        }
+        let mut list = ui::col().w(width).gap(1.0 * s).child(filter).child(El::default().h(4.0 * s)).child(rows_and_bar);
+        if long {
             list = list.child(ui::row().h(20.0 * s).pad(10.0 * s, 0.0).child(ui::text(format!("{} of {} \u{2014} scroll for more", (self.list_first + LIST_ROWS).min(choices.len()), choices.len()), 11.0 * s, t.text_dim)));
         }
         let rows = choices.len().clamp(1, LIST_ROWS) as f32;
@@ -2476,6 +2516,27 @@ mod tests {
         assert_eq!(ops(rig.click(Ctl::ProfileDelete(0))), ["delete Play"]);
         // None of this is a change to the file.
         assert_eq!(apply("", &[profile_edit("save", "Work")]).unwrap(), "");
+    }
+
+    #[test]
+    fn the_arrow_keys_try_out_each_choice_of_a_list() {
+        let mut rig = Rig::new();
+        rig.click(Ctl::Page(Page::Appearance));
+        rig.click(Ctl::DropOpen(Drop::Shader));
+        // Each step is in effect at once, and the list stays open.
+        assert_eq!(rig.press_key(EditKey::Down), vec![set(&["window", "shader-file"], "builtin:glow")]);
+        assert_eq!(rig.press_key(EditKey::Down), vec![set(&["window", "shader-file"], "builtin:scanlines")]);
+        assert!(rig.st.open.is_some());
+        // Back on the one in effect there is nothing to change.
+        rig.press_key(EditKey::Up);
+        assert!(rig.press_key(EditKey::Up).is_empty());
+        // Escape puts back what was there when the list opened.
+        rig.press_key(EditKey::Down);
+        assert_eq!(rig.press_key(EditKey::Escape), vec![unset(&["window", "shader-file"])]);
+        assert!(rig.st.open.is_none());
+        // With nothing tried, Escape changes nothing.
+        rig.click(Ctl::DropOpen(Drop::Shader));
+        assert!(rig.press_key(EditKey::Escape).is_empty());
     }
 
     #[test]

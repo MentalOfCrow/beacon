@@ -1745,7 +1745,8 @@ impl Shell {
     pub fn settings_wheel(&mut self, rows: f32) {
         if let Some(st) = self.settings.as_mut() {
             if let Some(pointer) = self.pointer {
-                st.hover(&self.frame, pointer);
+                // The dialog's own layout: the window's knows nothing of the list.
+                st.hover(&self.settings_frame, pointer);
             }
             st.wheel(rows, &settings_cx!(self));
         }
