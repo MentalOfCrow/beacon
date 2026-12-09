@@ -83,6 +83,11 @@ pub enum Action {
     SelectTab(usize),
     CloseTab(usize),
     DismissNotice(usize),
+    FontBigger,
+    FontSmaller,
+    FontReset,
+    /// Let the focused pane fill the tab, or put the others back.
+    ZoomPane,
     /// Close the tab that is showing.
     CloseCurrentTab,
     Copy,
@@ -231,6 +236,8 @@ pub struct Tab {
     tree: Tree<PaneState>,
     /// The pane that receives keyboard input.
     focus: PaneId,
+    /// Whether the focused pane fills the tab, hiding the others.
+    zoomed: bool,
     number: usize,
 }
 
@@ -276,6 +283,10 @@ pub struct Shell {
     pub theme: Theme,
     pub palette: Option<Palette>,
     notices: Vec<Notice>,
+    /// The configured font, and the user's temporary change to its size.
+    font_size: f32,
+    fonts: beacon_render::Fonts,
+    font_zoom: f32,
     notice_frame: Frame,
     /// Shortcut text shown beside palette commands, by action.
     pub hints: std::collections::HashMap<Action, String>,
@@ -326,6 +337,9 @@ impl Shell {
             theme,
             palette: None,
             notices: Vec::new(),
+            font_size: config.font.size,
+            fonts: config.fonts(),
+            font_zoom: 0.0,
             notice_frame: Frame::default(),
             hints: Default::default(),
             chrome: Vec::new(),
@@ -359,7 +373,9 @@ impl Shell {
     pub fn apply_config(&mut self, config: &Config, fonts: bool) {
         self.theme = config.theme();
         if fonts {
-            self.painter = Painter::new(config.font.size * self.scale, config.fonts());
+            self.font_size = config.font.size;
+            self.fonts = config.fonts();
+            self.rebuild_painter();
         }
         let sel = self.theme.selection;
         self.painter.selection = beacon_vt::Rgb { r: (sel >> 16) as u8, g: (sel >> 8) as u8, b: sel as u8 };
@@ -435,7 +451,7 @@ impl Shell {
 
     pub fn new_tab(&mut self, cmd: Option<&str>) {
         let Some((id, pane)) = self.spawn_pane(cmd) else { return };
-        self.tabs.push(Tab { tree: Tree::new(id, pane), focus: id, number: self.next_number });
+        self.tabs.push(Tab { tree: Tree::new(id, pane), focus: id, zoomed: false, number: self.next_number });
         self.next_number += 1;
         self.active = self.tabs.len() - 1;
     }
@@ -457,6 +473,7 @@ impl Shell {
     pub fn split(&mut self, dir: Dir) {
         let Some((id, pane)) = self.spawn_pane(None) else { return };
         let Some(tab) = self.tabs.get_mut(self.active) else { return };
+        tab.zoomed = false;
         match tab.tree.split(tab.focus, dir, id, pane) {
             Ok(()) => tab.focus = id,
             Err(pane) => {
@@ -474,6 +491,7 @@ impl Shell {
 
     fn remove_pane(&mut self, tab_index: usize, id: PaneId) {
         let Some(tab) = self.tabs.get_mut(tab_index) else { return };
+        tab.zoomed = false;
         if tab.focus == id
             && let Some(next) = [Move::Left, Move::Up, Move::Right, Move::Down].into_iter().find_map(|m| tab.tree.neighbor(id, m))
         {
@@ -489,7 +507,37 @@ impl Shell {
         }
     }
 
+    pub fn toggle_zoom(&mut self) {
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.zoomed = !tab.zoomed && tab.tree.len() > 1;
+        }
+    }
+
+    /// Change the font size by `step` points, or back to the configured
+    /// size with `None`.
+    pub fn zoom_font(&mut self, step: Option<f32>) {
+        self.font_zoom = match step {
+            Some(step) => (self.font_zoom + step).max(6.0 - self.font_size).min(72.0 - self.font_size),
+            None => 0.0,
+        };
+        self.rebuild_painter();
+    }
+
+    fn rebuild_painter(&mut self) {
+        let selection = self.painter.selection;
+        self.painter = Painter::new((self.font_size + self.font_zoom).max(4.0) * self.scale, self.fonts.clone());
+        self.painter.selection = selection;
+    }
+
     pub fn focus_move(&mut self, towards: Move) {
+        if let Some(tab) = self.tabs.get_mut(self.active)
+            && tab.zoomed
+        {
+            // Other panes are hidden; show them again and lay them out
+            // so there is something to move to.
+            tab.zoomed = false;
+            return;
+        }
         if let Some(tab) = self.tabs.get_mut(self.active)
             && let Some(next) = tab.tree.neighbor(tab.focus, towards)
         {
@@ -772,6 +820,10 @@ impl Shell {
             ("Split pane right", Action::SplitRight),
             ("Split pane down", Action::SplitDown),
             ("Close pane", Action::ClosePane),
+            ("Zoom pane", Action::ZoomPane),
+            ("Increase font size", Action::FontBigger),
+            ("Decrease font size", Action::FontSmaller),
+            ("Reset font size", Action::FontReset),
             ("Copy selection", Action::Copy),
             ("Paste", Action::Paste),
             ("Next tab", Action::NextTab),
@@ -990,13 +1042,21 @@ impl Shell {
         let (thumb_color, line_color, cursor_color) = (self.theme.text_dim, self.theme.panel_border, self.theme.text);
         let solid = |r: ui::Rect, color: ui::Color| Instance { pos: [r.x, r.y], size: [r.w, r.h], uv_pos: [0.0; 2], uv_size: [0.0; 2], color, kind: beacon_render::KIND_SOLID };
         if let Some(tab) = self.tabs.get_mut(self.active) {
-            tab.tree.layout(area, s.round().max(1.0));
+            if tab.zoomed {
+                tab.tree.layout_only(tab.focus, area);
+            } else {
+                tab.tree.layout(area, s.round().max(1.0));
+            }
             self.pane_rect = tab.tree.rect_of(tab.focus).unwrap_or_default();
             for divider in tab.tree.dividers() {
                 self.chrome.push(solid(divider.rect, line_color));
             }
             let (focus, several) = (tab.focus, tab.tree.len() > 1);
             for (id, rect, pane) in tab.tree.leaves_mut() {
+                if rect.w < 1.0 || rect.h < 1.0 {
+                    pane.drawn = false; // hidden behind a zoomed pane
+                    continue;
+                }
                 let cols = ((rect.w - 2.0 * pad) / m.w).floor().max(2.0) as u16;
                 let rows = ((rect.h - 2.0 * pad) / m.h).floor().max(1.0) as u16;
                 pane.session.resize((cols, rows), (m.w as u32, m.h as u32));

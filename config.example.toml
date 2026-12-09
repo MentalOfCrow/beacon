@@ -63,6 +63,8 @@ padding = 10.0
 #   close-tab         (none)            focus-up          alt+up
 #   toggle-maximize   (none)            focus-down        alt+down
 #   minimize          (none)            quit              (none)
+#   zoom-pane         ctrl+shift+z      increase-font-size  ctrl+equal
+#   reset-font-size   ctrl+0            decrease-font-size  ctrl+minus
 #
 # "alt+left" = "none"
 # "ctrl+alt+left" = "focus-left"

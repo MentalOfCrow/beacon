@@ -138,6 +138,17 @@ impl<T> Node<T> {
         }
     }
 
+    fn set_rect(&mut self, target: PaneId, to: Rect) {
+        match self {
+            Node::Leaf { id, rect, .. } if *id == target => *rect = to,
+            Node::Leaf { .. } => {}
+            Node::Split { a, b, .. } => {
+                a.set_rect(target, to);
+                b.set_rect(target, to);
+            }
+        }
+    }
+
     fn set_ratio(&mut self, split: u64, x: f32, y: f32) -> bool {
         match self {
             Node::Leaf { .. } => false,
@@ -175,6 +186,15 @@ impl<T> Tree<T> {
     }
 
     /// Panes in reading order with their rectangles from the last layout.
+    /// Give the whole of `rect` to pane `id`; every other pane and all
+    /// dividers get an empty rectangle until the next [`Tree::layout`].
+    pub fn layout_only(&mut self, id: PaneId, rect: Rect) {
+        if let Some(root) = &mut self.root {
+            root.layout(Rect::default(), 0.0);
+            root.set_rect(id, rect);
+        }
+    }
+
     pub fn leaves(&self) -> Vec<(PaneId, Rect, &T)> {
         let mut out = Vec::new();
         if let Some(root) = &self.root {
@@ -216,6 +236,7 @@ impl<T> Tree<T> {
         if let Some(root) = &self.root {
             root.dividers(&mut out);
         }
+        out.retain(|d| d.rect.w > 0.0 && d.rect.h > 0.0);
         out
     }
 
@@ -367,5 +388,21 @@ mod tests {
         t.drag_divider(d.id, 5.0, 0.0);
         t.layout(AREA, 1.0);
         assert_eq!(t.rect_of(1).unwrap().w, 80.0, "a pane keeps at least a tenth");
+    }
+
+    #[test]
+    fn zooming_gives_one_pane_everything_until_the_next_layout() {
+        let area = Rect { x: 0.0, y: 0.0, w: 100.0, h: 50.0 };
+        let mut t = Tree::new(1, ());
+        t.split(1, Dir::Right, 2, ()).unwrap();
+        t.layout(area, 2.0);
+        t.layout_only(2, area);
+        assert_eq!(t.rect_of(2), Some(area));
+        assert_eq!(t.rect_of(1), Some(Rect::default()));
+        assert!(t.dividers().is_empty());
+        assert_eq!(t.pane_at(10.0, 10.0), Some(2));
+        t.layout(area, 2.0);
+        assert_eq!(t.pane_at(10.0, 10.0), Some(1));
+        assert_eq!(t.dividers().len(), 1);
     }
 }

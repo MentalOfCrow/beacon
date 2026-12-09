@@ -18,6 +18,10 @@
 //! `[keys]` section of the config file. Hold Shift to keep the mouse from a
 //! program that tracks it.
 
+// No console window of its own on Windows; output still reaches the
+// terminal or pipe it was started from.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod config;
 mod keymap;
 mod keys;
@@ -141,6 +145,8 @@ fn snapshot(a: SnapshotArgs) {
             'j' => shell.focus_move(Move::Down),
             'k' => shell.focus_move(Move::Up),
             'l' => shell.focus_move(Move::Right),
+            'z' => shell.toggle_zoom(),
+            '+' => shell.zoom_font(Some(4.0)),
             other => panic!("unknown --split step {other}"),
         }
     }
@@ -408,6 +414,10 @@ impl App {
             Action::SelectTab(i) => g.shell.select(i),
             Action::CloseTab(i) => g.shell.close_tab(i),
             Action::DismissNotice(i) => g.shell.dismiss_notice(i),
+            Action::ZoomPane => g.shell.toggle_zoom(),
+            Action::FontBigger => g.shell.zoom_font(Some(1.0)),
+            Action::FontSmaller => g.shell.zoom_font(Some(-1.0)),
+            Action::FontReset => g.shell.zoom_font(None),
             Action::CloseCurrentTab => g.shell.close_tab(g.shell.active),
             Action::Copy => {
                 if let Some(text) = g.shell.selection_text() {
@@ -732,6 +742,11 @@ fn files_changed(seen: &mut HashMap<PathBuf, Option<SystemTime>>, paths: &[PathB
 }
 
 fn main() {
+    #[cfg(windows)]
+    // SAFETY: a plain system call with no pointers; failing is fine.
+    unsafe {
+        windows_sys::Win32::System::Console::AttachConsole(windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let get = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
     let pair = |s: String, sep: char| s.split_once(sep).map(|(a, b)| (a.parse().unwrap(), b.parse().unwrap()));

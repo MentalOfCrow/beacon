@@ -157,6 +157,7 @@ dependencies = [
  "serde",
  "toml",
  "wgpu",
+ "windows-sys 0.101.0",
  "winit",
 ]
 
