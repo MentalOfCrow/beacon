@@ -87,13 +87,23 @@ fn load_shader(config: &Config, device: &wgpu::Device, renderer: &mut Renderer) 
 
 /// Connect the shell to the session daemon if the settings ask for it,
 /// and open what it has: the previous window's tabs, or one new tab.
-fn open_tabs(shell: &mut Shell, config: &Config) {
-    if config.session.persist {
-        let pipe = config.session.pipe.clone().unwrap_or_else(beacon_mux::default_pipe);
-        match std::env::current_exe() {
-            Ok(program) => shell.connect_sessions(&pipe, beacon_mux::Launch { program, args: vec!["--daemon".into(), "--pipe".into(), pipe.clone()] }),
-            Err(e) => eprintln!("beacon: cannot find this program to start the session daemon: {e}"),
+/// The session daemon's pipe, and how to start the daemon on it.
+fn daemon(config: &Config) -> Option<(String, beacon_mux::Launch)> {
+    let pipe = config.session.pipe.clone().unwrap_or_else(beacon_mux::default_pipe);
+    match std::env::current_exe() {
+        Ok(program) => Some((pipe.clone(), beacon_mux::Launch { program, args: vec!["--daemon".into(), "--pipe".into(), pipe] })),
+        Err(e) => {
+            eprintln!("beacon: cannot find this program to start the session daemon: {e}");
+            None
         }
+    }
+}
+
+fn open_tabs(shell: &mut Shell, config: &Config) {
+    if config.session.persist
+        && let Some((pipe, launch)) = daemon(config)
+    {
+        shell.connect_sessions(&pipe, launch);
     }
     if !shell.restore_sessions() {
         shell.new_tab(None);
@@ -433,15 +443,22 @@ impl App {
         apply_flags(&mut config, &self.args);
         let (keymap, mut problems) = Keymap::new(&config.keys);
         self.keymap = keymap;
-        let (old, new) = (&self.config.window, &config.window);
-        if old.translucent() != new.translucent() || std::mem::discriminant(&old.backdrop) != std::mem::discriminant(&new.backdrop) {
-            problems.push("Changing window.backdrop, or between an opaque and a translucent window, takes effect after a restart.".into());
-        }
         if let Some(g) = &mut self.gfx {
             problems.extend(load_shader(&config, &g.device, &mut g.renderer));
             g.shell.apply_config(&config, config.font != self.config.font);
             if g.config.alpha_mode != wgpu::CompositeAlphaMode::PreMultiplied {
-                g.shell.opacity = 1.0; // this window was created opaque
+                g.shell.opacity = 1.0;
+                if config.window.translucent() && !self.config.window.translucent() {
+                    problems.push("This graphics backend cannot show a see-through window, so it stays solid.".into());
+                }
+            }
+            if config.session.persist != self.config.session.persist
+                && let Some((pipe, launch)) = daemon(&config)
+            {
+                g.shell.set_persist(config.session.persist, &pipe, launch);
+            }
+            if config.window.backdrop != self.config.window.backdrop {
+                set_backdrop(&g.window, config.window.backdrop);
             }
             g.shell.hints = self.keymap.hints();
             g.shell.bindings = self.keymap.bindings();
@@ -590,13 +607,32 @@ impl App {
     }
 }
 
+#[cfg(windows)]
+fn backdrop_type(backdrop: Backdrop) -> winit::platform::windows::BackdropType {
+    use winit::platform::windows::BackdropType;
+    match backdrop {
+        Backdrop::None => BackdropType::None,
+        Backdrop::Mica => BackdropType::MainWindow,
+        Backdrop::Acrylic => BackdropType::TransientWindow,
+        Backdrop::Tabbed => BackdropType::TabbedWindow,
+    }
+}
+
+/// Change what the system draws behind the window, where it can.
+fn set_backdrop(window: &Window, backdrop: Backdrop) {
+    #[cfg(windows)]
+    winit::platform::windows::WindowExtWindows::set_system_backdrop(window, backdrop_type(backdrop));
+    #[cfg(not(windows))]
+    let _ = (window, backdrop);
+}
+
 impl ApplicationHandler<()> for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if self.gfx.is_some() {
             return;
         }
         let look = self.config.window.clone();
-        let mut attrs = Window::default_attributes().with_title("Beacon").with_visible(false).with_decorations(false).with_transparent(look.translucent()).with_inner_size(winit::dpi::LogicalSize::new(1100.0, 700.0));
+        let mut attrs = Window::default_attributes().with_title("Beacon").with_visible(false).with_decorations(false).with_transparent(true).with_inner_size(winit::dpi::LogicalSize::new(1100.0, 700.0));
         if let Some((x, y)) = self.position {
             attrs = attrs.with_position(winit::dpi::PhysicalPosition::new(x, y));
         }
@@ -606,27 +642,23 @@ impl ApplicationHandler<()> for App {
         }
         #[cfg(windows)]
         {
-            use winit::platform::windows::{BackdropType, WindowAttributesExtWindows};
+            use winit::platform::windows::WindowAttributesExtWindows;
             attrs = attrs.with_undecorated_shadow(true);
             // The icon embedded in the program by build.rs, for the
             // taskbar and the window switcher.
             use winit::platform::windows::IconExtWindows;
             let icon = |px: u32| winit::window::Icon::from_resource(1, Some(winit::dpi::PhysicalSize::new(px, px))).ok();
             attrs = attrs.with_window_icon(icon(32)).with_taskbar_icon(icon(256));
-            if look.translucent() {
-                // Per-pixel alpha on Windows needs a DirectComposition swap
-                // chain, which only the DX12 backend provides.
-                attrs = attrs.with_no_redirection_bitmap(true).with_system_backdrop(match look.backdrop {
-                    Backdrop::None => BackdropType::None,
-                    Backdrop::Mica => BackdropType::MainWindow,
-                    Backdrop::Acrylic => BackdropType::TransientWindow,
-                    Backdrop::Tabbed => BackdropType::TabbedWindow,
-                });
-                if self.backend.is_none() {
-                    desc.backends = wgpu::Backends::DX12;
-                }
-                desc.backend_options.dx12.presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual;
+            // The window is always made able to be see-through, so that
+            // opacity and backdrop can change while it is open: per-pixel
+            // alpha on Windows needs a window without a redirection
+            // bitmap and a DirectComposition swap chain, which only the
+            // DX12 backend provides, and both are fixed when it is made.
+            attrs = attrs.with_no_redirection_bitmap(true).with_system_backdrop(backdrop_type(look.backdrop));
+            if self.backend.is_none() {
+                desc.backends = wgpu::Backends::DX12;
             }
+            desc.backend_options.dx12.presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual;
         }
         let window = Arc::new(el.create_window(attrs).unwrap());
         window.set_ime_allowed(true);
@@ -640,13 +672,13 @@ impl ApplicationHandler<()> for App {
         config.format = format;
         config.present_mode = wgpu::PresentMode::AutoVsync;
         let mut opacity = look.opacity.clamp(0.0, 1.0);
-        if look.translucent() {
-            if caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::PreMultiplied) {
-                config.alpha_mode = wgpu::CompositeAlphaMode::PreMultiplied;
-            } else {
+        if caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::PreMultiplied) {
+            config.alpha_mode = wgpu::CompositeAlphaMode::PreMultiplied;
+        } else {
+            if look.translucent() {
                 eprintln!("beacon: this graphics backend cannot present a translucent window (offers {:?}); drawing opaque", caps.alpha_modes);
-                opacity = 1.0;
             }
+            opacity = 1.0;
         }
         if std::env::var_os("BEACON_DEBUG_GPU").is_some() {
             let info = adapter.get_info();
