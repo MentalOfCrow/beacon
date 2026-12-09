@@ -210,6 +210,8 @@ pub struct Session {
     status: Status,
     /// The name the pane was started under, for an agent; else empty.
     label: String,
+    /// The directory the shell was started in; empty for Beacon's own.
+    cwd: String,
 }
 
 /// Where a session's shell runs.
@@ -270,7 +272,7 @@ impl Session {
         let mut term = Terminal::new(grid.0, grid.1).map_err(std::io::Error::other)?;
         apply_terminal(&mut term, opts);
         term.write(theme_colors(theme).as_bytes());
-        Ok(Session { term, frame: RenderState::new().map_err(std::io::Error::other)?, keys: KeyEncoder::new().map_err(std::io::Error::other)?, mouse: MouseEncoder::new().map_err(std::io::Error::other)?, link, writer, grid, tracker: Default::default(), status: Status::Idle, label: String::new() })
+        Ok(Session { term, frame: RenderState::new().map_err(std::io::Error::other)?, keys: KeyEncoder::new().map_err(std::io::Error::other)?, mouse: MouseEncoder::new().map_err(std::io::Error::other)?, link, writer, grid, tracker: Default::default(), status: Status::Idle, label: String::new(), cwd: String::new() })
     }
 
     /// The daemon's id for this session's pane, if it lives there.
@@ -751,6 +753,7 @@ impl Shell {
         match session {
             Ok(mut session) => {
                 session.label = label.to_string();
+                session.cwd = cwd.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
                 let id = self.next_pane;
                 self.next_pane += 1;
                 Some((id, PaneState::new(session)))
@@ -796,6 +799,7 @@ impl Shell {
             if let Ok(mut session) = Session::remote(mux.handle(info.id), (info.cols, info.rows), &self.theme, &self.config.terminal) {
                 mux.attach(info.id);
                 session.label = info.label.clone();
+                session.cwd = info.cwd.clone();
                 self.tabs.push(Tab { tree: Tree::new(self.next_pane, PaneState::new(session)), focus: self.next_pane, zoomed: false, number: self.next_number });
                 self.next_pane += 1;
                 self.next_number += 1;
@@ -815,6 +819,7 @@ impl Shell {
             let info = alive.remove(alive.iter().position(|p| p.id == remote)?);
             let mut session = Session::remote(mux.handle(info.id), (info.cols, info.rows), &theme, &opts).ok()?;
             session.label = info.label.clone();
+            session.cwd = info.cwd.clone();
             mux.attach(info.id);
             next_pane += 1;
             Some((next_pane - 1, PaneState::new(session)))
@@ -1254,7 +1259,12 @@ impl Shell {
             }
         }
         for (index, id) in exited.into_iter().rev() {
+            // An agent that ends says so: its tab is about to go.
+            let agent = self.tabs.get(index).and_then(|t| t.tree.get(id)).map(|p| p.session.label.clone()).filter(|l| !l.is_empty());
             self.remove_pane(index, id);
+            if let Some(name) = agent {
+                self.notify(&format!("Agent {name} has ended. Its branch and worktree are still there."), false);
+            }
             changed = true;
         }
         // A busy shell goes idle by staying quiet, which sends nothing:
@@ -1751,7 +1761,8 @@ impl Shell {
     /// the configured repository, and a tab running the agent command.
     pub fn start_agent(&mut self, name: &str) {
         let name = name.trim();
-        let Some(dir) = self.config.agent.repo.clone().or_else(|| std::env::current_dir().ok()) else { return self.notify("There is no directory to start the agent in.", true) };
+        // The repository: the one set, else where the focused pane is.
+        let Some(dir) = self.config.agent.repo.clone().or_else(|| self.pane_dir()).or_else(|| std::env::current_dir().ok()) else { return self.notify("There is no directory to start the agent in.", true) };
         let (place, made) = match agent::prepare(&dir, name, None) {
             Ok(prepared) => prepared,
             Err(e) => return self.notify(&format!("Could not start the agent: {e}\nSet the repository under Settings, Terminal, Agents."), true),
@@ -1763,6 +1774,14 @@ impl Shell {
         self.active = self.tabs.len() - 1;
         self.sidebar = true;
         self.notify(&format!("Agent {name} works on branch {} in {}{}", place.branch, place.path.display(), if made { "" } else { " (an existing worktree)" }), false);
+    }
+
+    /// The directory of the focused pane: where its shell says it is, if
+    /// it says, else where it was started. None when neither is known.
+    fn pane_dir(&self) -> Option<std::path::PathBuf> {
+        let s = self.tabs.get(self.active)?.session()?;
+        let said = s.term.pwd().and_then(|pwd| beacon_vt::directory_of(&pwd)).map(std::path::PathBuf::from).filter(|p| p.is_dir());
+        said.or_else(|| (!s.cwd.is_empty()).then(|| std::path::PathBuf::from(&s.cwd)))
     }
 
     /// The agents' panes in tab order: tab, pane, name and status.

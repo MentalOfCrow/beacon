@@ -60,6 +60,30 @@ pub enum Format {
     Html,
 }
 
+/// The path in what a shell reported as its directory: the address
+/// without `file://` and the host, its `%xx` escapes undone, and on
+/// Windows without the slash before a drive letter.
+pub fn directory_of(pwd: &str) -> Option<String> {
+    let path = match pwd.strip_prefix("file://") {
+        Some(rest) => &rest[rest.find('/')?..],
+        None => pwd,
+    };
+    let mut bytes = Vec::with_capacity(path.len());
+    let mut rest = path.as_bytes();
+    while let Some((&b, tail)) = rest.split_first() {
+        let hex = (b == b'%' && tail.len() >= 2).then(|| std::str::from_utf8(&tail[..2]).ok().and_then(|h| u8::from_str_radix(h, 16).ok())).flatten();
+        bytes.push(hex.unwrap_or(b));
+        rest = if hex.is_some() { &tail[2..] } else { tail };
+    }
+    let path = String::from_utf8(bytes).ok()?;
+    let drive = |p: &str| p.len() >= 2 && p.as_bytes()[0].is_ascii_alphabetic() && p.as_bytes()[1] == b':';
+    let path = match path.strip_prefix('/') {
+        Some(rest) if drive(rest) => rest.to_string(),
+        _ => path,
+    };
+    (!path.is_empty()).then_some(path)
+}
+
 /// A terminal: parser plus screen state.
 pub struct Terminal {
     raw: sys::GhosttyTerminal,
@@ -207,6 +231,16 @@ impl Terminal {
         }
         let bytes = unsafe { std::slice::from_raw_parts(out.ptr, out.len) };
         Some(String::from_utf8_lossy(bytes).into_owned())
+    }
+
+    /// The directory the shell says it is in (OSC 7), as it said it:
+    /// usually a `file://host/path` address. See [`directory_of`].
+    pub fn pwd(&self) -> Option<String> {
+        let mut out = sys::GhosttyString { ptr: ptr::null(), len: 0 };
+        if !self.get(sys::GHOSTTY_TERMINAL_DATA_PWD, &mut out) || out.ptr.is_null() || out.len == 0 {
+            return None;
+        }
+        Some(String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(out.ptr, out.len) }).into_owned())
     }
 
     fn get<T>(&self, what: sys::GhosttyTerminalData, out: &mut T) -> bool {
@@ -1140,6 +1174,19 @@ mod tests {
         let mut b = Terminal::new(30, 4).unwrap();
         b.write(&replay);
         assert_eq!(a.plain_text().unwrap(), b.plain_text().unwrap());
+    }
+
+    #[test]
+    fn the_shell_s_directory_is_read_from_what_it_reports() {
+        let mut term = Terminal::new(20, 4).unwrap();
+        assert_eq!(term.pwd(), None);
+        term.write(b"\x1b]7;file://host/C:/Users/me/my%20work\x1b\\");
+        assert_eq!(term.pwd().as_deref(), Some("file://host/C:/Users/me/my%20work"));
+        assert_eq!(directory_of("file://host/C:/Users/me/my%20work").as_deref(), Some("C:/Users/me/my work"));
+        assert_eq!(directory_of("file:///home/me/src").as_deref(), Some("/home/me/src"));
+        assert_eq!(directory_of("file://host").as_deref(), None, "no path in it");
+        assert_eq!(directory_of(r"C:\work\app").as_deref(), Some(r"C:\work\app"), "a plain path is taken as it is");
+        assert_eq!(directory_of("/tmp/100%").as_deref(), Some("/tmp/100%"), "a stray % stays");
     }
 
     #[test]
