@@ -165,6 +165,10 @@ pub struct PaneSurface {
     view: wgpu::TextureView,
     post_uniform: wgpu::Buffer,
     post_bind: wgpu::BindGroup,
+    /// Up to two more textures of the pane's size, made when more than one
+    /// custom shader is in use: each shader but the last draws into one,
+    /// and the next reads it.
+    between: std::cell::RefCell<Vec<(wgpu::TextureView, wgpu::BindGroup)>>,
     size: (u32, u32),
 }
 
@@ -183,6 +187,13 @@ pub struct PaneDraw<'a> {
     pub cursor: CursorInputs,
 }
 
+/// A custom shader ready for use: built once to draw into the window,
+/// and once to draw into a texture that the next shader reads.
+pub struct CustomShader {
+    window: wgpu::RenderPipeline,
+    between: wgpu::RenderPipeline,
+}
+
 pub struct Renderer {
     cell_pane: wgpu::RenderPipeline,
     cell_window: wgpu::RenderPipeline,
@@ -192,8 +203,9 @@ pub struct Renderer {
     post_shader: wgpu::ShaderModule,
     post_pl: wgpu::PipelineLayout,
     window_format: wgpu::TextureFormat,
-    /// The user's shader, used in place of the built-in effect when set.
-    custom: Option<wgpu::RenderPipeline>,
+    /// The user's shaders, used in place of the built-in effect when there
+    /// are any: each is applied to what the one before it drew.
+    custom: Vec<CustomShader>,
     text: [f32; 2],
     dual: bool,
     last_time: f32,
@@ -356,38 +368,37 @@ impl Renderer {
         });
 
         let ui = Layer::new(device, &cell_layout, &atlas_view, &sampler);
-        Renderer { cell_pane, cell_window, cell_layout, post_pipeline, post_layout, post_shader, post_pl, window_format, custom: None, text: [1.8, 0.5], dual, last_time: 0.0, frame: 0, atlas, atlas_view, sampler, ui }
+        Renderer { cell_pane, cell_window, cell_layout, post_pipeline, post_layout, post_shader, post_pl, window_format, custom: Vec::new(), text: [1.8, 0.5], dual, last_time: 0.0, frame: 0, atlas, atlas_view, sampler, ui }
     }
 
-    /// Use a Ghostty / Shadertoy style GLSL shader (a `mainImage`
-    /// function) as the pane effect, or go back to the built-in one with
-    /// `None`. On a compile error the previous shader stays in place.
-    pub fn set_custom_shader(&mut self, device: &wgpu::Device, source: Option<&str>) -> Result<(), String> {
-        let Some(source) = source else {
-            self.custom = None;
-            return Ok(());
-        };
+    /// Build a Ghostty / Shadertoy style GLSL shader (a `mainImage`
+    /// function) for use as a pane effect: the compiler's complaint when
+    /// it cannot be.
+    pub fn compile_custom_shader(&self, device: &wgpu::Device, source: &str) -> Result<CustomShader, String> {
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("custom shader"),
             source: wgpu::ShaderSource::Glsl { shader: format!("{GLSL_PRELUDE}{source}{GLSL_POSTLUDE}").into(), stage: wgpu::naga::ShaderStage::Fragment, defines: &[] },
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("custom shader"),
-            layout: Some(&self.post_pl),
-            vertex: wgpu::VertexState { module: &self.post_shader, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("main"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState { format: self.window_format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let pipeline = |format| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("custom shader"),
+                layout: Some(&self.post_pl),
+                vertex: wgpu::VertexState { module: &self.post_shader, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("main"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let shader = CustomShader { window: pipeline(self.window_format), between: pipeline(PANE_FORMAT) };
         let info = pollster::block_on(module.get_compilation_info());
         let error = pollster::block_on(scope.pop());
         // Prefer the compiler's own messages; line numbers are shifted back
@@ -408,8 +419,13 @@ impl Renderer {
         if let Some(error) = error {
             return Err(error.to_string());
         }
-        self.custom = Some(pipeline);
-        Ok(())
+        Ok(shader)
+    }
+
+    /// Use these shaders as the pane effect, one after the other: each
+    /// sees what the one before it drew. With none, the built-in effect.
+    pub fn set_custom_shaders(&mut self, shaders: Vec<CustomShader>) {
+        self.custom = shaders;
     }
 
     /// Whether this device can draw sub-pixel (LCD) text.
@@ -418,7 +434,7 @@ impl Renderer {
     }
 
     pub fn has_custom_shader(&self) -> bool {
-        self.custom.is_some()
+        !self.custom.is_empty()
     }
 
     fn pane_target(&self, device: &wgpu::Device, post_uniform: &wgpu::Buffer, size: (u32, u32)) -> (wgpu::TextureView, wgpu::BindGroup) {
@@ -455,7 +471,7 @@ impl Renderer {
             mapped_at_creation: false,
         });
         let (view, post_bind) = self.pane_target(device, &post_uniform, size);
-        PaneSurface { layer: Layer::new(device, &self.cell_layout, &self.atlas_view, &self.sampler), view, post_uniform, post_bind, size }
+        PaneSurface { layer: Layer::new(device, &self.cell_layout, &self.atlas_view, &self.sampler), view, post_uniform, post_bind, between: Default::default(), size }
     }
 
     /// Upload new glyphs. Call once per frame after all instances are built
@@ -484,6 +500,7 @@ impl Renderer {
             let (view, bind) = self.pane_target(device, &pane.post_uniform, size);
             pane.view = view;
             pane.post_bind = bind;
+            pane.between.get_mut().clear(); // made again at the new size when needed
             pane.size = size;
         }
         pane.layer.upload(device, queue, size, self.text, &[instances]);
@@ -523,7 +540,7 @@ impl Renderer {
         self.frame = self.frame.wrapping_add(1);
         for p in panes {
             let (w, h) = (p.surface.size.0 as f32, p.surface.size.1 as f32);
-            if p.shader && self.custom.is_some() {
+            if p.shader && !self.custom.is_empty() {
                 let u = CustomUniform {
                     resolution: [w, h, 1.0],
                     time,
@@ -547,6 +564,33 @@ impl Renderer {
         }
         let (tw, th) = (target_size.0 as f32, target_size.1 as f32);
         let mut enc = device.create_command_encoder(&Default::default());
+        // With more than one shader, all but the last draw into textures of
+        // the pane's size, taking turns at two of them; the last draws into
+        // the window, as a single one does.
+        let (before, last) = self.custom.split_at(self.custom.len().saturating_sub(1));
+        let chained: Vec<_> = panes
+            .iter()
+            .map(|p| {
+                let mut between = p.surface.between.borrow_mut();
+                while p.shader && between.len() < before.len().min(2) {
+                    between.push(self.pane_target(device, &p.surface.post_uniform, p.surface.size));
+                }
+                drop(between);
+                p.surface.between.borrow()
+            })
+            .collect();
+        for (p, between) in panes.iter().zip(&chained).filter(|(p, _)| p.shader) {
+            for (i, shader) in before.iter().enumerate() {
+                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("shader"),
+                    color_attachments: &[color_attachment(&between[i % 2].0, [0.0; 4])],
+                    ..Default::default()
+                });
+                pass.set_pipeline(&shader.between);
+                pass.set_bind_group(0, if i == 0 { &p.surface.post_bind } else { &between[(i - 1) % 2].1 }, &[]);
+                pass.draw(0..3, 0..1);
+            }
+        }
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("window"),
@@ -561,9 +605,9 @@ impl Renderer {
             pass.set_vertex_buffer(0, self.ui.instances.slice(..));
             pass.draw(0..4, 0..ui.len() as u32);
 
-            for p in panes {
-                pass.set_pipeline(match &self.custom {
-                    Some(custom) if p.shader => custom,
+            for (p, between) in panes.iter().zip(&chained) {
+                pass.set_pipeline(match last.first() {
+                    Some(custom) if p.shader => &custom.window,
                     _ => &self.post_pipeline,
                 });
                 let x = p.rect[0].clamp(0.0, tw);
@@ -574,7 +618,12 @@ impl Renderer {
                     continue;
                 }
                 pass.set_viewport(x, y, w, h, 0.0, 1.0);
-                pass.set_bind_group(0, &p.surface.post_bind, &[]);
+                // What the last shader reads: the pane, or what the one before it drew.
+                let source = match before.len() {
+                    n if n > 0 && p.shader => &between[(n - 1) % 2].1,
+                    _ => &p.surface.post_bind,
+                };
+                pass.set_bind_group(0, source, &[]);
                 pass.draw(0..3, 0..1);
             }
 

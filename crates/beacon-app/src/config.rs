@@ -141,6 +141,11 @@ pub struct WindowConfig {
     /// A Ghostty / Shadertoy style GLSL file to use as that effect
     /// instead of the built-in one.
     pub shader_file: Option<PathBuf>,
+    /// Two more, each applied to what the one before it draws.
+    #[serde(rename = "shader-file-2")]
+    pub shader_file_2: Option<PathBuf>,
+    #[serde(rename = "shader-file-3")]
+    pub shader_file_3: Option<PathBuf>,
     /// Space between the pane's edge and the terminal grid, logical pixels.
     pub padding: f32,
     /// How much panes without keyboard focus are dimmed, 0.0 to 0.8.
@@ -187,7 +192,7 @@ impl Default for FontConfig {
 
 impl Default for WindowConfig {
     fn default() -> Self {
-        WindowConfig { opacity: 1.0, tab_opacity: 1.0, backdrop: Backdrop::None, shader: false, shader_file: None, padding: 10.0, dim_inactive: 0.35 }
+        WindowConfig { opacity: 1.0, tab_opacity: 1.0, backdrop: Backdrop::None, shader: false, shader_file: None, shader_file_2: None, shader_file_3: None, padding: 10.0, dim_inactive: 0.35 }
     }
 }
 
@@ -195,6 +200,13 @@ impl WindowConfig {
     /// Whether the window needs an alpha-capable surface at all.
     pub fn translucent(&self) -> bool {
         self.opacity < 1.0
+    }
+}
+
+impl WindowConfig {
+    /// The three shader settings, in the order they are applied.
+    pub fn shader_slots(&self) -> [Option<&PathBuf>; 3] {
+        [self.shader_file.as_ref(), self.shader_file_2.as_ref(), self.shader_file_3.as_ref()]
     }
 }
 
@@ -247,10 +259,24 @@ impl Config {
         Ok(config)
     }
 
-    /// The custom shader file, with `~` expanded and relative paths taken
-    /// from the config file's directory.
-    pub fn shader_path(&self) -> Option<PathBuf> {
-        let file = self.window.shader_file.as_ref().filter(|file| crate::effects::named(file).is_none())?;
+    /// The shaders set, in the order they are applied; a slot left empty
+    /// is passed over.
+    pub fn shader_files(&self) -> Vec<&PathBuf> {
+        self.window.shader_slots().into_iter().flatten().collect()
+    }
+
+    /// The custom shader files among them, as [`Config::shader_path`] gives them.
+    pub fn shader_paths(&self) -> Vec<PathBuf> {
+        self.shader_files().into_iter().filter_map(|file| self.shader_path(file)).collect()
+    }
+
+    /// Where the shader file `file` of the settings is, with `~` expanded
+    /// and relative paths taken from the config file's directory. None
+    /// for an effect that comes with Beacon.
+    pub fn shader_path(&self, file: &Path) -> Option<PathBuf> {
+        if crate::effects::named(file).is_some() {
+            return None;
+        }
         if let Ok(rest) = file.strip_prefix("~")
             && let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
         {
@@ -258,7 +284,7 @@ impl Config {
         }
         Some(match (&self.dir, file.is_relative()) {
             (Some(dir), true) => dir.join(file),
-            _ => file.clone(),
+            _ => file.to_path_buf(),
         })
     }
 
@@ -355,8 +381,14 @@ mod tests {
     fn shader_paths_resolve_against_the_config_directory() {
         let mut c = Config::parse("[window]\nshader-file = \"shaders/glow.glsl\"\n").unwrap();
         c.dir = Some(PathBuf::from("base"));
-        assert_eq!(c.shader_path(), Some(PathBuf::from("base").join("shaders/glow.glsl")));
-        assert_eq!(Config::default().shader_path(), None);
+        assert_eq!(c.shader_paths(), [PathBuf::from("base").join("shaders/glow.glsl")]);
+        assert!(Config::default().shader_paths().is_empty());
+        // Three slots, applied in their order; an empty one is passed
+        // over, and effects that come with Beacon are not files.
+        let mut c = Config::parse("[window]\nshader-file-3 = \"/opt/last.glsl\"\nshader-file = \"builtin:glow\"\n").unwrap();
+        c.dir = Some(PathBuf::from("base"));
+        assert_eq!(c.shader_files(), [Path::new("builtin:glow"), Path::new("/opt/last.glsl")]);
+        assert_eq!(c.shader_paths(), [PathBuf::from("/opt/last.glsl")]);
     }
 
     #[test]

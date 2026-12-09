@@ -80,23 +80,25 @@ async fn device(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>) 
     (adapter, device, queue)
 }
 
-/// Compile the configured shader file, if any. Problems are reported and
-/// the effect in use stays in place.
+/// Compile the shaders the settings name, if any, and put them to use.
+/// A problem with one is reported, and the effects in use stay in place.
 fn load_shader(config: &Config, device: &wgpu::Device, renderer: &mut Renderer) -> Option<String> {
-    // One that comes with the program, by name.
-    if let Some(named) = config.window.shader_file.as_deref().and_then(effects::named) {
-        let result = match named {
-            Some(effect) => renderer.set_custom_shader(device, Some(effect.source)),
-            None => Err("There is no built-in effect of that name.".to_string()),
+    let mut shaders = Vec::new();
+    for file in config.shader_files() {
+        let source = match (effects::named(file), config.shader_path(file)) {
+            // One that comes with the program, by name.
+            (Some(Some(effect)), _) => Ok((effect.source.to_string(), file.clone())),
+            (Some(None), _) => Err(("There is no built-in effect of that name.".to_string(), file.clone())),
+            (None, Some(path)) => std::fs::read_to_string(&path).map(|source| (source, path.clone())).map_err(|e| (e.to_string(), path)),
+            (None, None) => continue,
         };
-        return result.err().map(|e| format!("Shader {}\n{e}\nThe effect is unchanged.", config.window.shader_file.as_ref().map(|f| f.display().to_string()).unwrap_or_default()));
+        match source.and_then(|(source, shown)| renderer.compile_custom_shader(device, &source).map_err(|e| (e, shown))) {
+            Ok(shader) => shaders.push(shader),
+            Err((e, shown)) => return Some(format!("Shader {}\n{e}\nThe effect is unchanged.", shown.display())),
+        }
     }
-    let Some(path) = config.shader_path() else {
-        let _ = renderer.set_custom_shader(device, None);
-        return None;
-    };
-    let result = std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|source| renderer.set_custom_shader(device, Some(&source)));
-    result.err().map(|e| format!("Shader {}\n{e}\nThe effect is unchanged.", path.display()))
+    renderer.set_custom_shaders(shaders);
+    None
 }
 
 /// Connect the shell to the session daemon if the settings ask for it,
@@ -1141,7 +1143,7 @@ fn apply_flags(config: &mut Config, args: &[String]) {
 
 /// The files whose changes should reload the settings.
 fn watched_files(config: &Config, args: &[String]) -> Vec<PathBuf> {
-    Config::path(explicit_config(args).as_deref()).into_iter().chain(config.shader_path()).collect()
+    Config::path(explicit_config(args).as_deref()).into_iter().chain(config.shader_paths()).collect()
 }
 
 /// Whether any of `paths` changed since the last call. A path seen for

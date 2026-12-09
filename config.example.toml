@@ -38,6 +38,10 @@ shader = false
 #   matrix, starfield, aurora, plasma, rain, snow, embers, fireflies, rainbow,
 #   synthwave, underwater, heat-haze, glitch, vhs, hologram
 # shader-file = "builtin:aurora"
+# Two more can be set, files or effects alike. Each is applied to what the
+# one before it draws, so their order matters; an empty one is passed over.
+# shader-file-2 = "builtin:scanlines"
+# shader-file-3 = "builtin:vignette"
 # Space between the pane's edge and the terminal grid.
 padding = 10.0
 # How much split panes without keyboard focus are darkened, 0.0 to 0.8.

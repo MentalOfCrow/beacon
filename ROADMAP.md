@@ -36,7 +36,8 @@ Version 0.4.0, December 2026.
   while the window is open.
 - Themes, with every window colour and the sixteen text colours editable.
 - Custom shaders in Shadertoy-style GLSL, and thirty effects that come
-  with Beacon (`shader-file = "builtin:<name>"`).
+  with Beacon (`shader-file = "builtin:<name>"`). Up to three at once,
+  each applied to what the one before it draws.
 - Interface text drawn with DirectWrite, with fallback fonts by language.
 - Resizing a window no longer blinks: its surface is kept as large as the
   screen and is not remade.

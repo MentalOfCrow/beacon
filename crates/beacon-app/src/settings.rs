@@ -310,7 +310,8 @@ enum Drop {
     InterfaceFont,
     Shell,
     Agent,
-    Shader,
+    /// One of the three shaders, counted from 0 in the order they are applied.
+    Shader(usize),
 }
 
 impl Drop {
@@ -320,7 +321,9 @@ impl Drop {
             Drop::InterfaceFont => &["font", "ui-family"],
             Drop::Shell => &["shell"],
             Drop::Agent => &["agent", "command"],
-            Drop::Shader => &["window", "shader-file"],
+            Drop::Shader(0) => &["window", "shader-file"],
+            Drop::Shader(1) => &["window", "shader-file-2"],
+            Drop::Shader(_) => &["window", "shader-file-3"],
         }
     }
 
@@ -336,7 +339,7 @@ impl Drop {
             Drop::InterfaceFont => cx.fonts.ui.clone(),
             Drop::Shell => cx.config.shell.clone(),
             Drop::Agent => cx.config.agent.command.clone(),
-            Drop::Shader => cx.config.window.shader_file.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+            Drop::Shader(n) => cx.config.window.shader_slots()[n].map(|p| p.display().to_string()).unwrap_or_default(),
         }
     }
 
@@ -352,7 +355,8 @@ impl Drop {
                 let run = |program: &str| if cfg!(windows) { format!("cmd.exe /k {program}") } else { program.to_string() };
                 vec![("Claude Code".to_string(), run("claude")), ("Codex".to_string(), run("codex")), ("Gemini CLI".to_string(), run("gemini")), ("Aider".to_string(), run("aider")), ("A plain shell".to_string(), cx.config.shell.clone())]
             }
-            Drop::Shader => std::iter::once(("Old monitor".to_string(), String::new())).chain(crate::effects::EFFECTS.iter().map(|e| (e.name.to_string(), format!("{}{}", crate::effects::PREFIX, e.id)))).chain(cx.shaders.iter().map(|file| (file.rsplit(['/', '\\']).next().unwrap_or(file).to_string(), file.clone()))).collect(),
+            // With no shader chosen at all, the effect is the one built in.
+            Drop::Shader(n) => std::iter::once((if n == 0 && cx.config.shader_files().len() <= usize::from(cx.config.window.shader_file.is_some()) { "Old monitor" } else { "None" }.to_string(), String::new())).chain(crate::effects::EFFECTS.iter().map(|e| (e.name.to_string(), format!("{}{}", crate::effects::PREFIX, e.id)))).chain(cx.shaders.iter().map(|file| (file.rsplit(['/', '\\']).next().unwrap_or(file).to_string(), file.clone()))).collect(),
         };
         // What is set by hand is offered too, so it can be chosen again.
         let now = self.value(cx);
@@ -406,7 +410,7 @@ impl Slot {
             Slot::Drop(Drop::InterfaceFont) => c.font.ui_family.is_some(),
             Slot::Drop(Drop::Shell) => c.shell != d.shell,
             Slot::Drop(Drop::Agent) => c.agent.command != d.agent.command,
-            Slot::Drop(Drop::Shader) => c.window.shader_file.is_some(),
+            Slot::Drop(Drop::Shader(n)) => c.window.shader_slots()[n].is_some(),
             Slot::Repo => c.agent.repo.is_some(),
             Slot::Color(i) => color_set(i, c),
         }
@@ -767,7 +771,7 @@ impl Settings {
                 Page::Text => list(&mut st, Drop::TerminalFont),
                 Page::Terminal => list(&mut st, Drop::Shell),
                 Page::Agents => list(&mut st, Drop::Agent),
-                Page::Appearance => list(&mut st, Drop::Shader),
+                Page::Appearance => list(&mut st, Drop::Shader(0)),
                 Page::Keys => st.recording = Some(1),
                 Page::Profiles => {}
             }
@@ -1496,12 +1500,15 @@ impl Settings {
         rows.push(Self::heading("Effects", cx));
         let control = self.toggle(Toggle::Shader, cx);
         rows.push(self.item("Shader effect", "Post-process the terminal with a shader (F12 switches it too)", control, Some(Slot::Toggle(Toggle::Shader)), cx));
-        let control = self.dropdown(Drop::Shader, cx);
-        // The effect chosen says what it does.
-        let about = cx.config.window.shader_file.as_deref().and_then(crate::effects::named).flatten().map_or("An effect that comes with Beacon, or a GLSL file of your own", |e| e.about);
-        rows.push(self.item("Shader", about, control, Some(Slot::Drop(Drop::Shader)), cx));
-        if self.open == Some(Drop::Shader) {
-            self.popup_row = Some(rows.len() - 1);
+        // Three of them, each applied to what the one before it draws.
+        for (n, (label, unset)) in [("Shader", "An effect that comes with Beacon, or a GLSL file of your own"), ("Second shader", "Another, applied on top of the first"), ("Third shader", "And one more, applied on top of those")].into_iter().enumerate() {
+            let control = self.dropdown(Drop::Shader(n), cx);
+            // The effect chosen says what it does.
+            let about = cx.config.window.shader_slots()[n].and_then(|file| crate::effects::named(file)).flatten().map_or(unset, |e| e.about);
+            rows.push(self.item(label, about, control, Some(Slot::Drop(Drop::Shader(n))), cx));
+            if self.open == Some(Drop::Shader(n)) {
+                self.popup_row = Some(rows.len() - 1);
+            }
         }
         rows
     }
@@ -2070,7 +2077,7 @@ mod tests {
     #[test]
     fn changed_settings_offer_the_way_back_to_the_default() {
         let mut rig = Rig::new();
-        for slot in [Slot::Slider(Slider::Opacity), Slot::Toggle(Toggle::Shader), Slot::Backdrop, Slot::Drop(Drop::Shader)] {
+        for slot in [Slot::Slider(Slider::Opacity), Slot::Toggle(Toggle::Shader), Slot::Backdrop, Slot::Drop(Drop::Shader(0))] {
             assert!(rig.st.id_of(Ctl::Reset(slot)).is_none(), "{slot:?} is at its default");
         }
         rig.load("[window]\nopacity = 0.8\nshader = true\nbackdrop = \"mica\"\ndim-inactive = 0.1\n[font]\nline-height = 1.5\n");
@@ -2201,15 +2208,30 @@ mod tests {
         rig.load("[window]\nshader-file = \"shaders/glow.glsl\"\n");
         rig.click(Ctl::Page(Page::Appearance));
         // The list is long now, with the effects that come with Beacon: found by typing.
-        rig.click(Ctl::DropOpen(Drop::Shader));
+        rig.click(Ctl::DropOpen(Drop::Shader(0)));
         rig.type_text("old monitor");
         assert_eq!(rig.press_key(EditKey::Enter), vec![unset(&["window", "shader-file"])]);
-        rig.click(Ctl::DropOpen(Drop::Shader));
+        rig.click(Ctl::DropOpen(Drop::Shader(0)));
         rig.type_text("glow.glsl");
         assert_eq!(rig.press_key(EditKey::Enter), vec![set(&["window", "shader-file"], "shaders/glow.glsl")]);
-        rig.click(Ctl::DropOpen(Drop::Shader));
+        rig.click(Ctl::DropOpen(Drop::Shader(0)));
         rig.type_text("synthwave");
         assert_eq!(rig.press_key(EditKey::Enter), vec![set(&["window", "shader-file"], "builtin:synthwave")]);
+
+        // Two more shaders, each with a setting of its own. With one of
+        // them chosen, the first no longer offers the effect built in.
+        rig.load("[window]\nshader-file-3 = \"builtin:vignette\"\n");
+        rig.click(Ctl::DropOpen(Drop::Shader(1)));
+        rig.type_text("scanlines");
+        assert_eq!(rig.press_key(EditKey::Enter), vec![set(&["window", "shader-file-2"], "builtin:scanlines")]);
+        rig.click(Ctl::DropOpen(Drop::Shader(2)));
+        rig.type_text("none");
+        assert_eq!(rig.press_key(EditKey::Enter), vec![unset(&["window", "shader-file-3"])]);
+        let first = |rig: &Rig| Drop::Shader(0).options(&cx!(rig))[0].0.clone();
+        assert_eq!(first(&rig), "None");
+        rig.load("[window]\nshader-file = \"builtin:glow\"\n");
+        assert_eq!(first(&rig), "Old monitor");
+        assert_eq!(Drop::Shader(1).options(&cx!(rig))[0].0, "None");
     }
 
     #[test]
@@ -2522,7 +2544,7 @@ mod tests {
     fn the_arrow_keys_try_out_each_choice_of_a_list() {
         let mut rig = Rig::new();
         rig.click(Ctl::Page(Page::Appearance));
-        rig.click(Ctl::DropOpen(Drop::Shader));
+        rig.click(Ctl::DropOpen(Drop::Shader(0)));
         // Each step is in effect at once, and the list stays open.
         assert_eq!(rig.press_key(EditKey::Down), vec![set(&["window", "shader-file"], "builtin:glow")]);
         assert_eq!(rig.press_key(EditKey::Down), vec![set(&["window", "shader-file"], "builtin:scanlines")]);
@@ -2535,7 +2557,7 @@ mod tests {
         assert_eq!(rig.press_key(EditKey::Escape), vec![unset(&["window", "shader-file"])]);
         assert!(rig.st.open.is_none());
         // With nothing tried, Escape changes nothing.
-        rig.click(Ctl::DropOpen(Drop::Shader));
+        rig.click(Ctl::DropOpen(Drop::Shader(0)));
         assert!(rig.press_key(EditKey::Escape).is_empty());
     }
 
