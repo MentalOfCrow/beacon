@@ -107,6 +107,17 @@ impl Terminal {
         result
     }
 
+    /// The window title set by the running program (OSC 0/2), if any.
+    pub fn title(&self) -> Option<String> {
+        let mut out = sys::GhosttyString { ptr: ptr::null(), len: 0 };
+        let r = unsafe { sys::ghostty_terminal_get(self.raw, sys::GHOSTTY_TERMINAL_DATA_TITLE, &mut out as *mut _ as *mut c_void) };
+        if r != sys::GHOSTTY_SUCCESS || out.ptr.is_null() || out.len == 0 {
+            return None;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(out.ptr, out.len) };
+        Some(String::from_utf8_lossy(bytes).into_owned())
+    }
+
     pub fn plain_text(&self) -> Result<String> {
         Ok(String::from_utf8_lossy(&self.format(Format::Plain)?).into_owned())
     }
@@ -490,6 +501,14 @@ mod tests {
         assert_eq!(seen[1].3, Some(Rgb { r: 10, g: 20, b: 30 }));
         assert_eq!(seen[2].2, "ç");
         assert_eq!(seen[2].4, Some(Rgb { r: 1, g: 2, b: 3 }));
+    }
+
+    #[test]
+    fn title_follows_osc() {
+        let mut t = Terminal::new(20, 2).unwrap();
+        assert_eq!(t.title(), None);
+        t.write(b"\x1b]2;build: ok\x07");
+        assert_eq!(t.title().as_deref(), Some("build: ok"));
     }
 
     #[test]

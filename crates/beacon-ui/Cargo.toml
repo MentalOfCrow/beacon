@@ -1,0 +1,12 @@
+[package]
+name = "beacon-ui"
+description = "Beacon's own UI layer: element tree, flexbox layout, painting and hit testing"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+beacon-render.workspace = true
+taffy = "0.16.1"

@@ -8,8 +8,8 @@ mod glyphs;
 mod gpu;
 mod sprites;
 
-pub use glyphs::{CellMetrics, Glyphs};
-pub use gpu::Renderer;
+pub use glyphs::{CellMetrics, Font, Fonts, Glyphs};
+pub use gpu::{PaneDraw, PaneSurface, Renderer};
 
 use beacon_vt::{CellStyle, RenderState, Rgb, Underline};
 use bytemuck::{Pod, Zeroable};
@@ -29,6 +29,10 @@ pub struct Instance {
 pub const KIND_SOLID: u32 = 0;
 pub(crate) const KIND_MASK: u32 = 1;
 pub(crate) const KIND_COLOR: u32 = 2;
+/// Filled rounded rectangle; `uv_pos` = (corner radius, unused).
+pub const KIND_ROUNDED: u32 = 3;
+/// Stroked rounded rectangle; `uv_pos` = (corner radius, stroke width).
+pub const KIND_ROUNDED_STROKE: u32 = 4;
 
 fn rgba(c: Rgb) -> [f32; 4] {
     [c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0, 1.0]
@@ -56,8 +60,8 @@ pub struct Painter {
 }
 
 impl Painter {
-    pub fn new(font_px: f32, family: &str) -> Self {
-        Painter { glyphs: Glyphs::new(font_px, family), instances: Vec::new(), cells: Vec::new(), text: String::new() }
+    pub fn new(font_px: f32, fonts: Fonts) -> Self {
+        Painter { glyphs: Glyphs::new(font_px, fonts), instances: Vec::new(), cells: Vec::new(), text: String::new() }
     }
 
     /// Rebuild `instances` from `frame`, with the grid's top-left at

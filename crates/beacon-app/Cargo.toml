@@ -19,3 +19,4 @@ winit = "0.30"
 wgpu = "31.0.1"
 pollster = "1.0.3"
 png = "0.18.1"
+beacon-ui.workspace = true

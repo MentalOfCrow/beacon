@@ -1,0 +1,324 @@
+//! Beacon's UI layer.
+//!
+//! The application describes the whole window as a tree of [`El`]s every
+//! time something changes. [`render`] lays the tree out with flexbox,
+//! paints it into draw instances, and returns a [`Frame`] recording where
+//! interactive elements and embedded slots (terminal panes) ended up.
+//! Application state lives in the application; this layer keeps none.
+
+use beacon_render::{Font, Glyphs, Instance, KIND_ROUNDED, KIND_ROUNDED_STROKE, KIND_SOLID};
+use taffy::prelude::*;
+
+pub type Color = [f32; 4];
+
+/// Opaque colour from 0xRRGGBB.
+pub const fn rgb(hex: u32) -> Color {
+    [((hex >> 16) & 0xff) as f32 / 255.0, ((hex >> 8) & 0xff) as f32 / 255.0, (hex & 0xff) as f32 / 255.0, 1.0]
+}
+
+/// Colour from 0xRRGGBB with the given opacity.
+pub const fn rgba(hex: u32, alpha: f32) -> Color {
+    let c = rgb(hex);
+    [c[0], c[1], c[2], alpha]
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Rect {
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+    }
+}
+
+/// Identifies an interactive element or a slot. The application chooses values.
+pub type Id = u64;
+
+#[derive(Clone, Debug)]
+struct Text {
+    content: String,
+    font: Font,
+    px: f32,
+    bold: bool,
+    color: Color,
+}
+
+/// One node of the UI tree.
+#[derive(Clone, Debug, Default)]
+pub struct El {
+    style: Style,
+    bg: Option<Color>,
+    hover_bg: Option<Color>,
+    hover_fg: Option<Color>,
+    radius: f32,
+    border: Option<(f32, Color)>,
+    text: Option<Text>,
+    id: Option<Id>,
+    slot: Option<Id>,
+    children: Vec<El>,
+}
+
+/// A container laying its children out left to right, centred vertically.
+pub fn row() -> El {
+    El { style: Style { display: Display::Flex, flex_direction: FlexDirection::Row, align_items: AlignItems::CENTER, ..Default::default() }, ..Default::default() }
+}
+
+/// A container laying its children out top to bottom, stretched horizontally.
+pub fn col() -> El {
+    El { style: Style { display: Display::Flex, flex_direction: FlexDirection::Column, ..Default::default() }, ..Default::default() }
+}
+
+/// A single line of text.
+pub fn text(content: impl Into<String>, px: f32, color: Color) -> El {
+    El { text: Some(Text { content: content.into(), font: Font::Ui, px, bold: false, color }), style: Style { flex_shrink: 0.0, ..Default::default() }, ..Default::default() }
+}
+
+/// An empty element that takes up the remaining space.
+pub fn spacer() -> El {
+    El::default().grow()
+}
+
+/// A region the application fills itself (a terminal pane).
+pub fn slot(id: Id) -> El {
+    El { slot: Some(id), ..Default::default() }.grow()
+}
+
+impl El {
+    pub fn child(mut self, el: El) -> Self {
+        self.children.push(el);
+        self
+    }
+
+    pub fn children(mut self, els: impl IntoIterator<Item = El>) -> Self {
+        self.children.extend(els);
+        self
+    }
+
+    /// Take the remaining space along the parent's main axis.
+    pub fn grow(mut self) -> Self {
+        self.style.flex_grow = 1.0;
+        self.style.flex_basis = length(0.0);
+        self.style.min_size = Size { width: length(0.0), height: length(0.0) };
+        self
+    }
+
+    pub fn w(mut self, px: f32) -> Self {
+        self.style.size.width = length(px);
+        self.style.flex_shrink = 0.0;
+        self
+    }
+
+    pub fn h(mut self, px: f32) -> Self {
+        self.style.size.height = length(px);
+        self.style.flex_shrink = 0.0;
+        self
+    }
+
+    pub fn max_w(mut self, px: f32) -> Self {
+        self.style.max_size.width = length(px);
+        self
+    }
+
+    /// Fill the parent's height (for children of a row).
+    pub fn fill_h(mut self) -> Self {
+        self.style.align_self = Some(AlignSelf::STRETCH);
+        self
+    }
+
+    pub fn gap(mut self, px: f32) -> Self {
+        self.style.gap = Size { width: length(px), height: length(px) };
+        self
+    }
+
+    /// Padding: horizontal, vertical.
+    pub fn pad(mut self, x: f32, y: f32) -> Self {
+        self.style.padding = taffy::Rect { left: length(x), right: length(x), top: length(y), bottom: length(y) };
+        self
+    }
+
+    /// Centre children on both axes.
+    pub fn center(mut self) -> Self {
+        self.style.align_items = AlignItems::CENTER;
+        self.style.justify_content = JustifyContent::CENTER;
+        self
+    }
+
+    pub fn bg(mut self, c: Color) -> Self {
+        self.bg = Some(c);
+        self
+    }
+
+    /// Background while the pointer is over this element. Needs [`El::id`].
+    pub fn hover_bg(mut self, c: Color) -> Self {
+        self.hover_bg = Some(c);
+        self
+    }
+
+    /// Text colour of all descendants while the pointer is over this element.
+    pub fn hover_fg(mut self, c: Color) -> Self {
+        self.hover_fg = Some(c);
+        self
+    }
+
+    pub fn radius(mut self, px: f32) -> Self {
+        self.radius = px;
+        self
+    }
+
+    pub fn border(mut self, width: f32, c: Color) -> Self {
+        self.border = Some((width, c));
+        self
+    }
+
+    /// Make the element interactive: it is reported by [`Frame::hit`].
+    pub fn id(mut self, id: Id) -> Self {
+        self.id = Some(id);
+        self
+    }
+
+    pub fn bold(mut self) -> Self {
+        if let Some(t) = &mut self.text {
+            t.bold = true;
+        }
+        self
+    }
+
+    pub fn font(mut self, font: Font) -> Self {
+        if let Some(t) = &mut self.text {
+            t.font = font;
+        }
+        self
+    }
+}
+
+/// Result of laying out and painting one frame.
+#[derive(Debug, Default)]
+pub struct Frame {
+    hits: Vec<(Id, Rect)>,
+    slots: Vec<(Id, Rect)>,
+}
+
+impl Frame {
+    /// The topmost interactive element under the point.
+    pub fn hit(&self, x: f32, y: f32) -> Option<Id> {
+        self.hits.iter().rev().find(|(_, r)| r.contains(x, y)).map(|(id, _)| *id)
+    }
+
+    pub fn slot(&self, id: Id) -> Option<Rect> {
+        self.slots.iter().find(|(s, _)| *s == id).map(|(_, r)| *r)
+    }
+
+    pub fn rect(&self, id: Id) -> Option<Rect> {
+        self.hits.iter().find(|(s, _)| *s == id).map(|(_, r)| *r)
+    }
+}
+
+fn build(tree: &mut TaffyTree<()>, el: &El, glyphs: &mut Glyphs) -> NodeId {
+    let mut style = el.style.clone();
+    if let Some(t) = &el.text {
+        let (w, h) = glyphs.measure(&t.content, t.font, t.px, t.bold);
+        style.size = Size { width: length(w), height: length(h) };
+    }
+    let children: Vec<NodeId> = el.children.iter().map(|c| build(tree, c, glyphs)).collect();
+    tree.new_with_children(style, &children).expect("taffy node")
+}
+
+struct PaintCtx<'a> {
+    tree: &'a TaffyTree<()>,
+    glyphs: &'a mut Glyphs,
+    out: &'a mut Vec<Instance>,
+    frame: Frame,
+    pointer: Option<(f32, f32)>,
+}
+
+fn paint(ctx: &mut PaintCtx<'_>, el: &El, node: NodeId, ox: f32, oy: f32, inherited_fg: Option<Color>) {
+    let l = ctx.tree.layout(node).expect("layout");
+    let r = Rect { x: (ox + l.location.x).round(), y: (oy + l.location.y).round(), w: l.size.width.round(), h: l.size.height.round() };
+    let hovered = el.id.is_some() && ctx.pointer.is_some_and(|(x, y)| r.contains(x, y));
+
+    let bg = if hovered { el.hover_bg.or(el.bg) } else { el.bg };
+    if let Some(color) = bg {
+        let kind = if el.radius > 0.0 { KIND_ROUNDED } else { KIND_SOLID };
+        ctx.out.push(Instance { pos: [r.x, r.y], size: [r.w, r.h], uv_pos: [el.radius, 0.0], uv_size: [0.0; 2], color, kind });
+    }
+    if let Some((width, color)) = el.border {
+        ctx.out.push(Instance { pos: [r.x, r.y], size: [r.w, r.h], uv_pos: [el.radius, width], uv_size: [0.0; 2], color, kind: KIND_ROUNDED_STROKE });
+    }
+    let fg = if hovered { el.hover_fg.or(inherited_fg) } else { inherited_fg };
+    if let Some(t) = &el.text {
+        ctx.glyphs.push_run(&t.content, t.font, t.px, t.bold, r.x, r.y, fg.unwrap_or(t.color), ctx.out);
+    }
+    if let Some(id) = el.id {
+        ctx.frame.hits.push((id, r));
+    }
+    if let Some(id) = el.slot {
+        ctx.frame.slots.push((id, r));
+    }
+    let children = ctx.tree.children(node).expect("children");
+    for (child, child_node) in el.children.iter().zip(children) {
+        paint(ctx, child, child_node, ox + l.location.x, oy + l.location.y, fg);
+    }
+}
+
+/// Lay out `root` in a `size` window and append its draw instances to
+/// `out`. `pointer` is the pointer position, used for hover styling.
+pub fn render(root: &El, size: (f32, f32), pointer: Option<(f32, f32)>, glyphs: &mut Glyphs, out: &mut Vec<Instance>) -> Frame {
+    let mut tree: TaffyTree<()> = TaffyTree::new();
+    let mut top = root.clone();
+    top.style.size = Size { width: length(size.0), height: length(size.1) };
+    let node = build(&mut tree, &top, glyphs);
+    tree.compute_layout(node, Size { width: AvailableSpace::Definite(size.0), height: AvailableSpace::Definite(size.1) }).expect("layout");
+    let mut ctx = PaintCtx { tree: &tree, glyphs, out, frame: Frame::default(), pointer };
+    paint(&mut ctx, &top, node, 0.0, 0.0, None);
+    ctx.frame
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use beacon_render::Fonts;
+
+    fn glyphs() -> Glyphs {
+        Glyphs::new(16.0, Fonts::platform_default())
+    }
+
+    #[test]
+    fn column_with_fixed_bar_and_growing_slot() {
+        let ui = col().child(row().h(40.0).child(spacer().fill_h().id(1)).child(El::default().w(46.0).fill_h().id(2))).child(slot(9));
+        let mut out = Vec::new();
+        let f = render(&ui, (800.0, 600.0), None, &mut glyphs(), &mut out);
+        assert_eq!(f.slot(9), Some(Rect { x: 0.0, y: 40.0, w: 800.0, h: 560.0 }));
+        assert_eq!(f.rect(2), Some(Rect { x: 754.0, y: 0.0, w: 46.0, h: 40.0 }));
+        assert_eq!(f.hit(10.0, 10.0), Some(1));
+        assert_eq!(f.hit(780.0, 10.0), Some(2));
+        assert_eq!(f.hit(400.0, 300.0), None);
+    }
+
+    #[test]
+    fn nested_hit_prefers_the_inner_element() {
+        let ui = row().child(row().w(200.0).h(30.0).id(1).child(spacer()).child(El::default().w(20.0).h(20.0).id(2)));
+        let mut out = Vec::new();
+        let f = render(&ui, (400.0, 30.0), None, &mut glyphs(), &mut out);
+        assert_eq!(f.hit(190.0, 15.0), Some(2));
+        assert_eq!(f.hit(50.0, 15.0), Some(1));
+    }
+
+    #[test]
+    fn hover_changes_background_and_text_is_measured() {
+        let ui = row().child(row().pad(10.0, 4.0).id(1).bg(rgb(0x111111)).hover_bg(rgb(0xff0000)).child(text("Hello", 13.0, rgb(0xffffff))));
+        let mut g = glyphs();
+        let (mut cold, mut hot) = (Vec::new(), Vec::new());
+        let f = render(&ui, (300.0, 40.0), None, &mut g, &mut cold);
+        render(&ui, (300.0, 40.0), Some((5.0, 20.0)), &mut g, &mut hot);
+        assert_eq!(cold[0].color, rgb(0x111111));
+        assert_eq!(hot[0].color, rgb(0xff0000));
+        let r = f.rect(1).unwrap();
+        assert!(r.w > 20.0 + 20.0, "button is wider than its padding: {r:?}");
+        assert!(cold.len() > 1, "text produced glyph quads");
+    }
+}

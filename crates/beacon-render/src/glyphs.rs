@@ -1,5 +1,8 @@
 //! Glyph atlas: shapes and rasterises text on demand, and holds the
 //! procedural sprites, in one shelf-packed RGBA texture.
+//!
+//! Two kinds of text share the atlas: terminal cells (one grapheme, fixed
+//! cell metrics) and UI text runs (a whole string in a proportional font).
 
 use crate::{Instance, KIND_COLOR, KIND_MASK, sprites};
 use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Style, SwashCache, SwashContent, Weight};
@@ -27,20 +30,67 @@ pub struct CellMetrics {
     pub line: f32,
 }
 
+/// Which font a UI text run uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum Font {
+    /// Proportional interface font.
+    #[default]
+    Ui,
+    /// The terminal's monospace font.
+    Mono,
+    /// Symbol font for window controls and icons.
+    Icons,
+}
+
+/// Font family names. Defaults are per platform.
+#[derive(Clone, Debug)]
+pub struct Fonts {
+    pub mono: String,
+    pub ui: String,
+    pub icons: String,
+}
+
+impl Fonts {
+    pub fn platform_default() -> Self {
+        if cfg!(windows) {
+            Fonts { mono: "Cascadia Mono".into(), ui: "Segoe UI".into(), icons: "Segoe Fluent Icons".into() }
+        } else if cfg!(target_os = "macos") {
+            Fonts { mono: "Menlo".into(), ui: "Helvetica Neue".into(), icons: "Apple Symbols".into() }
+        } else {
+            Fonts { mono: "DejaVu Sans Mono".into(), ui: "DejaVu Sans".into(), icons: "DejaVu Sans".into() }
+        }
+    }
+}
+
 #[derive(Hash, PartialEq, Eq)]
-struct Key {
+struct CellKey {
     text: String,
     bold: bool,
     italic: bool,
+}
+
+#[derive(Hash, PartialEq, Eq)]
+struct RunKey {
+    text: String,
+    font: Font,
+    px_bits: u32,
+    bold: bool,
+}
+
+struct Run {
+    quads: Vec<GlyphQuad>,
+    width: f32,
+    height: f32,
 }
 
 pub struct Glyphs {
     fonts: FontSystem,
     swash: SwashCache,
     font_px: f32,
-    family: String,
+    families: Fonts,
     pub metrics: CellMetrics,
-    cache: HashMap<Key, Vec<GlyphQuad>>,
+    cells: HashMap<CellKey, Vec<GlyphQuad>>,
+    runs: HashMap<RunKey, Run>,
     curly: Option<GlyphQuad>,
     pixels: Vec<u8>,
     shelf_x: u32,
@@ -50,11 +100,12 @@ pub struct Glyphs {
 }
 
 impl Glyphs {
-    pub fn new(font_px: f32, family: &str) -> Self {
+    /// `font_px` is the terminal font size in physical pixels.
+    pub fn new(font_px: f32, families: Fonts) -> Self {
         let mut fonts = FontSystem::new();
         let cell_h = (font_px * 1.3).round();
         let mut buf = Buffer::new(&mut fonts, Metrics::new(font_px, cell_h));
-        buf.set_text("M", &Attrs::new().family(Family::Name(family)), Shaping::Advanced, None);
+        buf.set_text("M", &Attrs::new().family(Family::Name(&families.mono)), Shaping::Advanced, None);
         buf.shape_until_scroll(&mut fonts, false);
         let (mut w, mut baseline) = (font_px * 0.6, font_px);
         if let Some(run) = buf.layout_runs().next() {
@@ -67,9 +118,10 @@ impl Glyphs {
             fonts,
             swash: SwashCache::new(),
             font_px,
-            family: family.to_string(),
+            families,
             metrics: CellMetrics { w: w.round(), h: cell_h, baseline: baseline.round(), line: (font_px / 14.0).round().max(1.0) },
-            cache: HashMap::new(),
+            cells: HashMap::new(),
+            runs: HashMap::new(),
             curly: None,
             pixels: vec![0; (ATLAS_SIZE * ATLAS_SIZE * 4) as usize],
             shelf_x: 1,
@@ -104,7 +156,7 @@ impl Glyphs {
         [ax as f32 / a, ay as f32 / a, w as f32 / a, h as f32 / a]
     }
 
-    /// Store an alpha mask; returns its quad positioned at the cell origin.
+    /// Store an alpha mask; returns its quad positioned at the origin.
     fn insert_mask(&mut self, mask: &[u8], w: u32, h: u32) -> Option<GlyphQuad> {
         let (ax, ay) = self.alloc(w, h)?;
         for row in 0..h {
@@ -116,30 +168,37 @@ impl Glyphs {
         Some(GlyphQuad { dx: 0.0, dy: 0.0, w: w as f32, h: h as f32, uv: Self::uv(ax, ay, w, h), kind: KIND_MASK })
     }
 
-    fn rasterize(&mut self, key: &Key) -> Vec<GlyphQuad> {
-        // Box drawing and blocks: our own cell-sized sprites.
-        let mut chars = key.text.chars();
-        if let (Some(ch), None) = (chars.next(), chars.next()) {
-            let m = self.metrics;
-            if let Some(mask) = sprites::sprite(ch, m.w as u32, m.h as u32, m.line as u32) {
-                return self.insert_mask(&mask, m.w as u32, m.h as u32).into_iter().collect();
-            }
-        }
-
-        let mut attrs = Attrs::new().family(Family::Name(&self.family));
-        if key.bold {
+    /// Shape `text` on one line and rasterise its glyphs into the atlas.
+    /// Quads are relative to the line's top-left. `baseline` overrides the
+    /// font's own baseline (terminal cells use the grid's). Returns the
+    /// quads and the advance width.
+    #[allow(clippy::too_many_arguments)]
+    fn shape_raster(&mut self, text: &str, font: Font, bold: bool, italic: bool, px: f32, line_h: f32, baseline: Option<f32>) -> (Vec<GlyphQuad>, f32) {
+        let family = match font {
+            Font::Ui => self.families.ui.clone(),
+            Font::Mono => self.families.mono.clone(),
+            Font::Icons => self.families.icons.clone(),
+        };
+        let mut attrs = Attrs::new().family(Family::Name(&family));
+        if bold {
             attrs = attrs.weight(Weight::BOLD);
         }
-        if key.italic {
+        if italic {
             attrs = attrs.style(Style::Italic);
         }
-        let mut buf = Buffer::new(&mut self.fonts, Metrics::new(self.font_px, self.metrics.h));
-        buf.set_text(&key.text, &attrs, Shaping::Advanced, None);
+        let mut buf = Buffer::new(&mut self.fonts, Metrics::new(px, line_h));
+        buf.set_text(text, &attrs, Shaping::Advanced, None);
         buf.shape_until_scroll(&mut self.fonts, false);
-        let glyphs: Vec<_> = buf
-            .layout_runs()
-            .flat_map(|run| run.glyphs.iter().map(|g| g.physical((0.0, 0.0), 1.0)).collect::<Vec<_>>())
-            .collect();
+        let mut width = 0.0f32;
+        let mut line_y = px;
+        let mut glyphs = Vec::new();
+        if let Some(run) = buf.layout_runs().next() {
+            width = run.line_w;
+            line_y = run.line_y;
+            glyphs.extend(run.glyphs.iter().map(|g| g.physical((0.0, 0.0), 1.0)));
+        }
+        let base = baseline.unwrap_or(line_y.round());
+
         let mut quads = Vec::new();
         for phys in glyphs {
             let Some(image) = self.swash.get_image(&mut self.fonts, phys.cache_key).clone() else { continue };
@@ -163,25 +222,62 @@ impl Glyphs {
             }
             quads.push(GlyphQuad {
                 dx: (phys.x + image.placement.left) as f32,
-                dy: self.metrics.baseline + (phys.y - image.placement.top) as f32,
+                dy: base + (phys.y - image.placement.top) as f32,
                 w: w as f32,
                 h: h as f32,
                 uv: Self::uv(ax, ay, w, h),
                 kind,
             });
         }
-        quads
+        (quads, width)
     }
 
-    /// Append the quads for `text` drawn in the cell at pixel (x, y).
-    pub fn push(&mut self, text: &str, bold: bool, italic: bool, x: f32, y: f32, color: [f32; 4], out: &mut Vec<Instance>) {
-        // Avoid allocating a key on the hot path once the glyph is cached.
-        let key = Key { text: text.to_string(), bold, italic };
-        if !self.cache.contains_key(&key) {
-            let quads = self.rasterize(&key);
-            self.cache.insert(Key { text: text.to_string(), bold, italic }, quads);
+    fn rasterize_cell(&mut self, key: &CellKey) -> Vec<GlyphQuad> {
+        // Box drawing and blocks: our own cell-sized sprites.
+        let m = self.metrics;
+        let mut chars = key.text.chars();
+        if let (Some(ch), None) = (chars.next(), chars.next())
+            && let Some(mask) = sprites::sprite(ch, m.w as u32, m.h as u32, m.line as u32)
+        {
+            return self.insert_mask(&mask, m.w as u32, m.h as u32).into_iter().collect();
         }
-        for q in &self.cache[&key] {
+        self.shape_raster(&key.text, Font::Mono, key.bold, key.italic, self.font_px, m.h, Some(m.baseline)).0
+    }
+
+    /// Append the quads for a terminal cell's `text` at pixel (x, y).
+    #[allow(clippy::too_many_arguments)]
+    pub fn push(&mut self, text: &str, bold: bool, italic: bool, x: f32, y: f32, color: [f32; 4], out: &mut Vec<Instance>) {
+        let key = CellKey { text: text.to_string(), bold, italic };
+        if !self.cells.contains_key(&key) {
+            let quads = self.rasterize_cell(&key);
+            self.cells.insert(CellKey { text: text.to_string(), bold, italic }, quads);
+        }
+        for q in &self.cells[&key] {
+            out.push(Instance { pos: [x + q.dx, y + q.dy], size: [q.w, q.h], uv_pos: [q.uv[0], q.uv[1]], uv_size: [q.uv[2], q.uv[3]], color, kind: q.kind });
+        }
+    }
+
+    fn run(&mut self, text: &str, font: Font, px: f32, bold: bool) -> &Run {
+        let key = RunKey { text: text.to_string(), font, px_bits: px.to_bits(), bold };
+        if !self.runs.contains_key(&key) {
+            let height = (px * 1.35).round();
+            let (quads, width) = self.shape_raster(text, font, bold, false, px, height, None);
+            self.runs.insert(RunKey { text: text.to_string(), font, px_bits: px.to_bits(), bold }, Run { quads, width: width.ceil(), height });
+        }
+        &self.runs[&key]
+    }
+
+    /// Size in pixels of a single-line UI text run.
+    pub fn measure(&mut self, text: &str, font: Font, px: f32, bold: bool) -> (f32, f32) {
+        let r = self.run(text, font, px, bold);
+        (r.width, r.height)
+    }
+
+    /// Append a single-line UI text run with its top-left at (x, y).
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_run(&mut self, text: &str, font: Font, px: f32, bold: bool, x: f32, y: f32, color: [f32; 4], out: &mut Vec<Instance>) {
+        let (x, y) = (x.round(), y.round());
+        for q in &self.run(text, font, px, bold).quads {
             out.push(Instance { pos: [x + q.dx, y + q.dy], size: [q.w, q.h], uv_pos: [q.uv[0], q.uv[1]], uv_size: [q.uv[2], q.uv[3]], color, kind: q.kind });
         }
     }

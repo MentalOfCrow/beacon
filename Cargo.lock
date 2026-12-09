@@ -132,6 +132,7 @@ version = "0.0.1"
 dependencies = [
  "beacon-pty",
  "beacon-render",
+ "beacon-ui",
  "beacon-vt",
  "png",
  "pollster",
@@ -164,6 +165,14 @@ dependencies = [
  "beacon-pty",
  "beacon-vt",
  "tokio",
+]
+
+[[package]]
+name = "beacon-ui"
+version = "0.0.1"
+dependencies = [
+ "beacon-render",
+ "taffy",
 ]
 
 [[package]]
@@ -2100,6 +2109,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8eab9a99a024a169fe8a903cf9d4a3b3601109bcc13bd9e3c6fff259138626c4"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "taffy"
+version = "0.16.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0540afe6467b1fe9ac55f748212d517f3ae349e77c00aaafb3e57095576c2c8b"
+dependencies = [
+ "rustc-hash 2.1.4",
+ "serde",
+ "slotmap",
+ "smallvec",
 ]
 
 [[package]]
