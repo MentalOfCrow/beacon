@@ -1040,4 +1040,18 @@ mod tests {
         b.write(&replay);
         assert_eq!(a.plain_text().unwrap(), b.plain_text().unwrap());
     }
+
+    #[test]
+    fn format_state_rebuilds_a_terminal_including_scrollback() {
+        let mut a = Terminal::new(40, 6).unwrap();
+        for n in 1..=30 {
+            a.write(format!("line {n}\r\n").as_bytes());
+        }
+        a.write(b"\x1b[1;31mred\x1b[0m tail");
+        let mut b = Terminal::new(40, 6).unwrap();
+        b.write(&a.format_state().unwrap());
+        assert_eq!(b.plain_text().unwrap(), a.plain_text().unwrap(), "same text, scrollback included");
+        let (sa, sb) = (a.scrollbar().unwrap(), b.scrollbar().unwrap());
+        assert_eq!((sb.total, sb.len), (sa.total, sa.len), "same amount of scrollback");
+    }
 }

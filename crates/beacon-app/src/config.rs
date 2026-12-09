@@ -29,6 +29,7 @@ pub struct Config {
     pub font: FontConfig,
     pub window: WindowConfig,
     pub theme: ThemeConfig,
+    pub session: SessionConfig,
     /// Shortcut changes: key combination to action name, or "none".
     pub keys: std::collections::BTreeMap<String, String>,
     /// Directory of the file this was read from, for relative paths.
@@ -43,6 +44,17 @@ pub struct FontConfig {
     pub ui_family: Option<String>,
     /// Terminal font size in logical pixels.
     pub size: f32,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct SessionConfig {
+    /// Keep shells running in a background process when the window
+    /// closes, and bring them back in the next window.
+    pub persist: bool,
+    /// The daemon's pipe, when not the user's default one.
+    #[serde(skip)]
+    pub pipe: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -83,7 +95,7 @@ fn default_shell() -> String {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { shell: default_shell(), font: FontConfig::default(), window: WindowConfig::default(), theme: ThemeConfig::default(), keys: Default::default(), dir: None }
+        Config { shell: default_shell(), font: FontConfig::default(), window: WindowConfig::default(), theme: ThemeConfig::default(), session: SessionConfig::default(), keys: Default::default(), dir: None }
     }
 }
 

@@ -6,6 +6,7 @@
 //!     [--hover X,Y] [--shader on|off] [--feed file] [--palette "query"] [--scroll rows] [--select c1,r1,c2,r2] [--split rdhjkl] [--scale N]
 //!
 //!   beacon --daemon [--pipe name]  the session daemon (normally started by a window)
+//!   beacon --end-sessions          end every shell the session daemon holds
 //!
 //! Settings come from the config file (see config.example.toml);
 //! `--config <file>` picks another one and `--config-path` prints the
@@ -76,6 +77,21 @@ fn load_shader(config: &Config, device: &wgpu::Device, renderer: &mut Renderer) 
     result.err().map(|e| format!("Shader {}\n{e}\nThe effect is unchanged.", path.display()))
 }
 
+/// Connect the shell to the session daemon if the settings ask for it,
+/// and open what it has: the previous window's tabs, or one new tab.
+fn open_tabs(shell: &mut Shell, config: &Config) {
+    if config.session.persist {
+        let pipe = config.session.pipe.clone().unwrap_or_else(beacon_mux::default_pipe);
+        match std::env::current_exe() {
+            Ok(program) => shell.connect_sessions(&pipe, beacon_mux::Launch { program, args: vec!["--daemon".into(), "--pipe".into(), pipe.clone()] }),
+            Err(e) => eprintln!("beacon: cannot find this program to start the session daemon: {e}"),
+        }
+    }
+    if !shell.restore_sessions() {
+        shell.new_tab(None);
+    }
+}
+
 // ---------------------------------------------------------------- headless
 
 struct SnapshotArgs {
@@ -115,7 +131,8 @@ fn snapshot(a: SnapshotArgs) {
     }
     let mut shell = Shell::new(&a.config, a.scale, Arc::new(|| {}));
     shell.hints = Keymap::new(&a.config.keys).0.hints();
-    shell.new_tab(None);
+    open_tabs(&mut shell, &a.config);
+    println!("tabs at start: {}{}", shell.tabs.len(), if shell.persistent() { " (session daemon)" } else { "" });
     for _ in 1..a.tabs {
         shell.new_tab(None);
     }
@@ -527,7 +544,7 @@ impl ApplicationHandler<()> for App {
         );
         shell.opacity = opacity;
         shell.hints = self.keymap.hints();
-        shell.new_tab(None);
+        open_tabs(&mut shell, &self.config);
         for problem in std::mem::take(&mut self.problems).into_iter().chain(shader_problem) {
             eprintln!("beacon: {problem}");
             shell.notify(&problem, true);
@@ -728,6 +745,10 @@ fn apply_flags(config: &mut Config, args: &[String]) {
     if let Some(s) = get("--shader") {
         config.window.shader = s == "on";
     }
+    if let Some(s) = get("--persist") {
+        config.session.persist = s == "on";
+    }
+    config.session.pipe = get("--pipe");
     config.normalize();
 }
 
@@ -758,6 +779,26 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // The session daemon: owns shells so they outlive windows. Started
     // by a window when needed; it ends when nothing is left to serve.
+    // End every shell the session daemon holds; the daemon then ends too.
+    #[cfg(windows)]
+    if args.iter().any(|a| a == "--end-sessions") {
+        let pipe = flag(&args, "--pipe").unwrap_or_else(beacon_mux::default_pipe);
+        match beacon_mux::Client::connect(&pipe, None, Arc::new(|| {})) {
+            Ok(client) => {
+                for pane in &client.panes {
+                    client.kill(pane.id);
+                }
+                let mut left = client.panes.len();
+                while left > 0 && matches!(client.wait(Duration::from_secs(5)), Some(beacon_mux::Event::Exited { .. })) {
+                    left -= 1;
+                }
+                println!("ended {} shell(s)", client.panes.len() - left);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => println!("no session daemon is running"),
+            Err(e) => eprintln!("beacon: session daemon: {e}"),
+        }
+        return;
+    }
     #[cfg(windows)]
     if args.iter().any(|a| a == "--daemon") {
         let pipe = flag(&args, "--pipe").unwrap_or_else(beacon_mux::default_pipe);
@@ -792,6 +833,8 @@ fn main() {
     });
 
     if let Some(path) = get("--snapshot") {
+        // A snapshot only uses the session daemon when the command line says so.
+        config.session.persist = get("--persist").is_some_and(|s| s == "on");
         for problem in &problems {
             eprintln!("beacon: {problem}");
         }

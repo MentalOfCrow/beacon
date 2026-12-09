@@ -95,7 +95,11 @@ impl Daemon {
                     p.watchers.push(client);
                 }
                 let (cols, rows) = p.size;
-                let bytes = p.term.format_state().unwrap_or_default();
+                let mut bytes = p.term.format_state().unwrap_or_default();
+                // The window title is not part of that state; send it along.
+                if let Some(title) = p.term.title() {
+                    bytes.extend(format!("\x1b]2;{}\x07", title.replace(['\x07', '\x1b'], "")).into_bytes());
+                }
                 self.send(client, ServerMsg::Replay { pane, cols, rows, bytes });
             }
             ClientMsg::Input { pane, bytes } => {

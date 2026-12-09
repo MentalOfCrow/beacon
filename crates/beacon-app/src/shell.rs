@@ -4,7 +4,7 @@
 
 use crate::{
     config::Config,
-    panes::{Dir, Move, PaneId, Tree},
+    panes::{Dir, Move, PaneId, Shape, Tree},
     theme::Theme,
 };
 use beacon_pty::{Pty, SpawnOptions};
@@ -124,16 +124,44 @@ pub enum EditKey {
     End,
 }
 
+/// The escape sequences that set a terminal's default colours from the theme.
+fn theme_colors(theme: &Theme) -> String {
+    format!("\x1b]10;#{:06x}\x07\x1b]11;#{:06x}\x07", theme.term_fg, theme.term_bg)
+}
+
 /// One shell: PTY, terminal state and the last captured frame.
 pub struct Session {
     pub term: Terminal,
     frame: RenderState,
     keys: KeyEncoder,
     mouse: MouseEncoder,
-    pub pty: Pty,
+    link: Link,
     writer: Box<dyn Write + Send>,
-    rx: mpsc::Receiver<Vec<u8>>,
     grid: (u16, u16),
+}
+
+/// Where a session's shell runs.
+enum Link {
+    /// In this process; it ends with the window.
+    Local { pty: Pty, rx: mpsc::Receiver<Vec<u8>> },
+    /// In the session daemon; it outlives the window.
+    Remote { handle: beacon_mux::PaneHandle, exited: bool },
+}
+
+/// The tabs and splits of a window, as kept by the session daemon.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedLayout {
+    active: usize,
+    tabs: Vec<SavedTab>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedTab {
+    number: usize,
+    /// The daemon's id of the focused pane.
+    focus: u64,
+    /// Leaves are the daemon's pane ids.
+    shape: Shape,
 }
 
 impl Session {
@@ -157,17 +185,54 @@ impl Session {
                 wake();
             }
         });
+        Self::new(Link::Local { pty, rx }, writer, grid, theme)
+    }
+
+    /// A session whose shell runs in the daemon. Its screen arrives as a
+    /// replay once the daemon answers the attach.
+    fn remote(handle: beacon_mux::PaneHandle, grid: (u16, u16), theme: &Theme) -> std::io::Result<Self> {
+        Self::new(Link::Remote { handle: handle.clone(), exited: false }, Box::new(handle), grid, theme)
+    }
+
+    fn new(link: Link, writer: Box<dyn Write + Send>, grid: (u16, u16), theme: &Theme) -> std::io::Result<Self> {
         let mut term = Terminal::new(grid.0, grid.1).map_err(std::io::Error::other)?;
-        term.write(format!("\x1b]10;#{:06x}\x07\x1b]11;#{:06x}\x07", theme.term_fg, theme.term_bg).as_bytes());
-        Ok(Session { term, frame: RenderState::new().map_err(std::io::Error::other)?, keys: KeyEncoder::new().map_err(std::io::Error::other)?, mouse: MouseEncoder::new().map_err(std::io::Error::other)?, pty, writer, rx, grid })
+        term.write(theme_colors(theme).as_bytes());
+        Ok(Session { term, frame: RenderState::new().map_err(std::io::Error::other)?, keys: KeyEncoder::new().map_err(std::io::Error::other)?, mouse: MouseEncoder::new().map_err(std::io::Error::other)?, link, writer, grid })
+    }
+
+    /// The daemon's id for this session's pane, if it lives there.
+    fn remote_id(&self) -> Option<u64> {
+        match &self.link {
+            Link::Remote { handle, .. } => Some(handle.pane),
+            Link::Local { .. } => None,
+        }
+    }
+
+    /// End the shell.
+    fn kill(&self) {
+        match &self.link {
+            Link::Local { pty, .. } => {
+                let _ = pty.kill();
+            }
+            Link::Remote { handle, .. } => handle.kill(),
+        }
+    }
+
+    fn exited(&self) -> bool {
+        match &self.link {
+            Link::Local { pty, .. } => pty.try_wait().ok().flatten().is_some(),
+            Link::Remote { exited, .. } => *exited,
+        }
     }
 
     /// Feed pending PTY output to the terminal. Returns true if any arrived.
     fn pump(&mut self) -> bool {
         let mut any = false;
-        while let Ok(chunk) = self.rx.try_recv() {
-            self.term.write(&chunk);
-            any = true;
+        if let Link::Local { rx, .. } = &self.link {
+            while let Ok(chunk) = rx.try_recv() {
+                self.term.write(&chunk);
+                any = true;
+            }
         }
         any
     }
@@ -175,7 +240,12 @@ impl Session {
     fn resize(&mut self, grid: (u16, u16), cell: (u32, u32)) {
         if grid != self.grid && grid.0 > 0 && grid.1 > 0 {
             self.grid = grid;
-            let _ = self.pty.resize(grid.0, grid.1);
+            match &self.link {
+                Link::Local { pty, .. } => {
+                    let _ = pty.resize(grid.0, grid.1);
+                }
+                Link::Remote { handle, .. } => handle.resize(grid.0, grid.1, cell.0 as u16, cell.1 as u16),
+            }
             let _ = self.term.resize(grid.0, grid.1, cell.0, cell.1);
         }
     }
@@ -288,6 +358,10 @@ pub struct Shell {
     fonts: beacon_render::Fonts,
     font_zoom: f32,
     notice_frame: Frame,
+    /// The session daemon, when shells are kept there.
+    mux: Option<beacon_mux::Client>,
+    /// The layout last given to the daemon.
+    saved_layout: Vec<u8>,
     /// Shortcut text shown beside palette commands, by action.
     pub hints: std::collections::HashMap<Action, String>,
     chrome: Vec<Instance>,
@@ -341,6 +415,8 @@ impl Shell {
             fonts: config.fonts(),
             font_zoom: 0.0,
             notice_frame: Frame::default(),
+            mux: None,
+            saved_layout: Vec::new(),
             hints: Default::default(),
             chrome: Vec::new(),
             overlay: Vec::new(),
@@ -385,7 +461,7 @@ impl Shell {
         self.padding = config.window.padding;
         self.default_cmd = config.shell.clone();
         // Running terminals take the new default colours too.
-        let colors = format!("\x1b]10;#{:06x}\x07\x1b]11;#{:06x}\x07", self.theme.term_fg, self.theme.term_bg);
+        let colors = theme_colors(&self.theme);
         for tab in &mut self.tabs {
             for (_, _, pane) in tab.tree.leaves_mut() {
                 pane.session.term.write(colors.as_bytes());
@@ -435,7 +511,15 @@ impl Shell {
 
     fn spawn_pane(&mut self, cmd: Option<&str>) -> Option<(PaneId, PaneState)> {
         let grid = self.tabs.get(self.active).and_then(|t| t.session()).map_or((80, 24), |s| s.grid);
-        match Session::spawn(cmd.unwrap_or(&self.default_cmd), grid, &self.theme, self.wake.clone()) {
+        let cmd = cmd.unwrap_or(&self.default_cmd);
+        let session = match &mut self.mux {
+            Some(mux) => mux.spawn_wait(cmd, grid.0, grid.1).and_then(|pane| {
+                mux.attach(pane);
+                Session::remote(mux.handle(pane), grid, &self.theme)
+            }),
+            None => Session::spawn(cmd, grid, &self.theme, self.wake.clone()),
+        };
+        match session {
             Ok(session) => {
                 let id = self.next_pane;
                 self.next_pane += 1;
@@ -446,6 +530,138 @@ impl Shell {
                 self.notify(&format!("Could not start the shell: {e}"), true);
                 None
             }
+        }
+    }
+
+    /// Keep shells in the session daemon from now on, starting it if it
+    /// is not running. On failure shells stay in this process.
+    pub fn connect_sessions(&mut self, pipe: &str, launch: beacon_mux::Launch) {
+        match beacon_mux::Client::connect(pipe, Some(launch), self.wake.clone()) {
+            Ok(client) => self.mux = Some(client),
+            Err(e) => {
+                eprintln!("beacon: session daemon: {e}");
+                self.notify(&format!("Could not reach the session daemon: {e}\nShells will end with this window."), true);
+            }
+        }
+    }
+
+    /// Bring back the tabs and panes the daemon still has. Panes are
+    /// arranged as the last window left them; any the saved layout does
+    /// not mention get a tab each. Returns whether there was anything.
+    pub fn restore_sessions(&mut self) -> bool {
+        let Some(mux) = self.mux.take() else { return false };
+        let mut alive: Vec<beacon_mux::PaneInfo> = mux.panes.clone();
+        let saved: Option<SavedLayout> = serde_json::from_slice(&mux.layout).ok();
+        let (theme, mut next_pane) = (self.theme.clone(), self.next_pane);
+        let mut adopt = |remote: u64, alive: &mut Vec<beacon_mux::PaneInfo>| {
+            let info = alive.remove(alive.iter().position(|p| p.id == remote)?);
+            let session = Session::remote(mux.handle(info.id), (info.cols, info.rows), &theme).ok()?;
+            mux.attach(info.id);
+            next_pane += 1;
+            Some((next_pane - 1, PaneState::new(session)))
+        };
+        let mut active = 0;
+        if let Some(saved) = saved {
+            for tab in saved.tabs {
+                let mut focus = None;
+                let tree = Tree::from_shape(&tab.shape, |remote| {
+                    let made = adopt(remote, &mut alive)?;
+                    if remote == tab.focus {
+                        focus = Some(made.0);
+                    }
+                    Some(made)
+                });
+                if let Some(tree) = tree {
+                    let focus = focus.or(tree.first()).unwrap_or(0);
+                    self.tabs.push(Tab { tree, focus, zoomed: false, number: tab.number });
+                }
+            }
+            active = saved.active;
+        }
+        for info in alive.clone() {
+            if let Some((id, pane)) = adopt(info.id, &mut alive) {
+                self.tabs.push(Tab { tree: Tree::new(id, pane), focus: id, zoomed: false, number: self.next_number });
+                self.next_number += 1;
+            }
+        }
+        self.next_pane = next_pane;
+        self.next_number = self.tabs.iter().map(|t| t.number + 1).max().unwrap_or(1).max(self.next_number);
+        self.active = active.min(self.tabs.len().saturating_sub(1));
+        self.mux = Some(mux);
+        !self.tabs.is_empty()
+    }
+
+    /// Whether shells are kept in the session daemon.
+    pub fn persistent(&self) -> bool {
+        self.mux.is_some()
+    }
+
+    /// Apply what the daemon sent: output, restored screens, exits.
+    fn pump_daemon(&mut self) -> bool {
+        let mut events = Vec::new();
+        if let Some(mux) = &self.mux {
+            while let Some(event) = mux.poll() {
+                events.push(event);
+            }
+        }
+        let changed = !events.is_empty();
+        let m = self.painter.glyphs.metrics;
+        let colors = theme_colors(&self.theme);
+        for event in events {
+            use beacon_mux::Event;
+            let target = match &event {
+                Event::Output { pane, .. } | Event::Replay { pane, .. } | Event::Exited { pane } => Some(*pane),
+                _ => None,
+            };
+            if matches!(event, Event::Disconnected) {
+                eprintln!("beacon: the session daemon went away");
+                self.mux = None;
+            }
+            for tab in &mut self.tabs {
+                for (_, _, state) in tab.tree.leaves_mut() {
+                    let s = &mut state.session;
+                    if s.remote_id().is_none() || (target.is_some() && s.remote_id() != target) {
+                        continue;
+                    }
+                    match &event {
+                        Event::Output { bytes, .. } => s.term.write(bytes),
+                        Event::Replay { cols, rows, bytes, .. } => {
+                            // Rebuild at the size the daemon has; the next
+                            // frame fits the pane and tells the daemon.
+                            let _ = s.term.resize(*cols, *rows, m.w as u32, m.h as u32);
+                            s.grid = (*cols, *rows);
+                            s.term.write(bytes);
+                            s.term.write(colors.as_bytes());
+                        }
+                        Event::Exited { .. } | Event::Disconnected => {
+                            if let Link::Remote { exited, .. } = &mut s.link {
+                                *exited = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    /// Tell the daemon how the tabs and panes are arranged, when that changed.
+    fn save_layout(&mut self) {
+        let Some(mux) = &self.mux else { return };
+        let tabs: Vec<SavedTab> = self
+            .tabs
+            .iter()
+            .filter_map(|tab| {
+                let shape = tab.tree.shape(|_, pane| pane.session.remote_id())?;
+                let focus = tab.session().and_then(|s| s.remote_id()).unwrap_or(0);
+                Some(SavedTab { number: tab.number, focus, shape })
+            })
+            .collect();
+        let Ok(bytes) = serde_json::to_vec(&SavedLayout { active: self.active, tabs }) else { return };
+        if bytes != self.saved_layout {
+            mux.set_layout(&bytes);
+            self.saved_layout = bytes;
         }
     }
 
@@ -462,7 +678,7 @@ impl Shell {
         }
         let tab = self.tabs.remove(index);
         for (_, _, pane) in tab.tree.leaves() {
-            let _ = pane.session.pty.kill();
+            pane.session.kill();
         }
         if self.active > index || self.active >= self.tabs.len() {
             self.active = self.active.saturating_sub(1);
@@ -477,7 +693,7 @@ impl Shell {
         match tab.tree.split(tab.focus, dir, id, pane) {
             Ok(()) => tab.focus = id,
             Err(pane) => {
-                let _ = pane.session.pty.kill();
+                pane.session.kill();
             }
         }
     }
@@ -498,7 +714,7 @@ impl Shell {
             tab.focus = next; // focus goes to a neighbour
         }
         if let Some(pane) = tab.tree.remove(id) {
-            let _ = pane.session.pty.kill();
+            pane.session.kill();
         }
         if tab.tree.is_empty() {
             self.close_tab(tab_index);
@@ -604,12 +820,12 @@ impl Shell {
     /// Read output from every pane and drop panes whose shell exited.
     /// Returns true if anything changed on screen.
     pub fn pump(&mut self) -> bool {
-        let mut changed = false;
+        let mut changed = self.pump_daemon();
         let mut exited = Vec::new();
         for (index, tab) in self.tabs.iter_mut().enumerate() {
             for (id, _, pane) in tab.tree.leaves_mut() {
                 changed |= pane.session.pump();
-                if pane.session.pty.try_wait().ok().flatten().is_some() {
+                if pane.session.exited() {
                     exited.push((index, id));
                 }
             }
@@ -618,6 +834,7 @@ impl Shell {
             self.remove_pane(index, id);
             changed = true;
         }
+        self.save_layout();
         changed
     }
 

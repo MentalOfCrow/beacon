@@ -7,7 +7,7 @@ use beacon_ui::Rect;
 pub type PaneId = u64;
 
 /// How a split arranges its two halves.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Dir {
     /// Side by side: the new pane goes to the right.
     Right,
@@ -38,6 +38,14 @@ pub struct Divider {
     pub id: u64,
     pub dir: Dir,
     pub rect: Rect,
+}
+
+/// The arrangement of a tree without its contents, for saving and
+/// restoring: each leaf carries a label chosen by the caller.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum Shape {
+    Leaf(u64),
+    Split { dir: Dir, ratio: f32, a: Box<Shape>, b: Box<Shape> },
 }
 
 pub struct Tree<T> {
@@ -138,6 +146,29 @@ impl<T> Node<T> {
         }
     }
 
+    fn shape(&self, label: &impl Fn(PaneId, &T) -> Option<u64>) -> Option<Shape> {
+        match self {
+            Node::Leaf { id, item, .. } => label(*id, item).map(Shape::Leaf),
+            Node::Split { dir, ratio, a, b, .. } => match (a.shape(label), b.shape(label)) {
+                (Some(a), Some(b)) => Some(Shape::Split { dir: *dir, ratio: *ratio, a: Box::new(a), b: Box::new(b) }),
+                (one, other) => one.or(other),
+            },
+        }
+    }
+
+    fn from_shape(shape: &Shape, next_split: &mut u64, make: &mut impl FnMut(u64) -> Option<(PaneId, T)>) -> Option<Self> {
+        match shape {
+            Shape::Leaf(label) => make(*label).map(|(id, item)| Node::Leaf { id, rect: Rect::default(), item }),
+            Shape::Split { dir, ratio, a, b } => match (Self::from_shape(a, next_split, make), Self::from_shape(b, next_split, make)) {
+                (Some(a), Some(b)) => {
+                    *next_split += 1;
+                    Some(Node::Split { id: *next_split, dir: *dir, ratio: ratio.clamp(MIN_RATIO, 1.0 - MIN_RATIO), area: Rect::default(), divider: Rect::default(), a: Box::new(a), b: Box::new(b) })
+                }
+                (one, other) => one.or(other),
+            },
+        }
+    }
+
     fn set_rect(&mut self, target: PaneId, to: Rect) {
         match self {
             Node::Leaf { id, rect, .. } if *id == target => *rect = to,
@@ -186,6 +217,21 @@ impl<T> Tree<T> {
     }
 
     /// Panes in reading order with their rectangles from the last layout.
+    /// The arrangement, with each pane labelled by `label`. Panes it
+    /// gives no label for are left out and their neighbours close up.
+    pub fn shape(&self, label: impl Fn(PaneId, &T) -> Option<u64>) -> Option<Shape> {
+        self.root.as_ref()?.shape(&label)
+    }
+
+    /// Rebuild a tree from a saved arrangement. `make` turns a leaf's
+    /// label into a pane, or None to leave that leaf out. None if no
+    /// leaf could be made.
+    pub fn from_shape(shape: &Shape, mut make: impl FnMut(u64) -> Option<(PaneId, T)>) -> Option<Self> {
+        let mut next_split = 0;
+        let root = Node::from_shape(shape, &mut next_split, &mut make)?;
+        Some(Tree { root: Some(root), next_split: next_split + 1 })
+    }
+
     /// Give the whole of `rect` to pane `id`; every other pane and all
     /// dividers get an empty rectangle until the next [`Tree::layout`].
     pub fn layout_only(&mut self, id: PaneId, rect: Rect) {
@@ -404,5 +450,29 @@ mod tests {
         t.layout(area, 2.0);
         assert_eq!(t.pane_at(10.0, 10.0), Some(1));
         assert_eq!(t.dividers().len(), 1);
+    }
+
+    #[test]
+    fn a_shape_round_trips_and_drops_missing_panes() {
+        let area = Rect { x: 0.0, y: 0.0, w: 100.0, h: 50.0 };
+        let mut t = Tree::new(1, "a");
+        t.split(1, Dir::Right, 2, "b").unwrap();
+        t.split(2, Dir::Down, 3, "c").unwrap();
+        let shape = t.shape(|id, _| Some(id * 10)).unwrap();
+        assert_eq!(serde_json::from_str::<Shape>(&serde_json::to_string(&shape).unwrap()).unwrap(), shape);
+
+        let mut all = Tree::from_shape(&shape, |label| Some((label / 10, label))).unwrap();
+        all.layout(area, 2.0);
+        assert_eq!(all.leaves().iter().map(|(id, _, item)| (*id, **item)).collect::<Vec<_>>(), vec![(1, 10), (2, 20), (3, 30)]);
+        assert_eq!(all.neighbor(1, Move::Right), Some(2));
+        assert_eq!(all.dividers().len(), 2);
+
+        // Pane 20 is gone: its sibling takes its place.
+        let some = Tree::from_shape(&shape, |label| (label != 20).then_some((label / 10, label))).unwrap();
+        assert_eq!(some.leaves().iter().map(|(id, ..)| *id).collect::<Vec<_>>(), vec![1, 3]);
+        assert_eq!(some.dividers().len(), 0, "not laid out yet");
+        assert!(Tree::<u64>::from_shape(&shape, |_| None).is_none());
+        // Leaves without a label are left out of the saved shape.
+        assert_eq!(t.shape(|id, _| (id == 3).then_some(7)), Some(Shape::Leaf(7)));
     }
 }

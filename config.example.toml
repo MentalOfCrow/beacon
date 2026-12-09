@@ -44,6 +44,13 @@ padding = 10.0
 # danger = "#e5484d"
 # selection = "#2c447a"     # background of selected text
 
+[session]
+# Keep shells running in a background process when the window closes, and
+# bring them back, with their screens, tabs and splits, in the next window.
+# Closing a tab or pane still ends its shell. `beacon --end-sessions` ends
+# them all.
+persist = false
+
 [keys]
 # Change a shortcut by mapping a key combination to an action, or to "none"
 # to free it for the program running in the terminal. Modifiers: ctrl, shift,

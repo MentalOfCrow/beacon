@@ -12,7 +12,7 @@ pub mod client;
 pub mod daemon;
 pub mod protocol;
 
-pub use client::{Client, Event, Launch};
+pub use client::{Client, Event, Launch, PaneHandle};
 pub use protocol::{PaneId, PaneInfo};
 
 /// The pipe the current user's daemon listens on.

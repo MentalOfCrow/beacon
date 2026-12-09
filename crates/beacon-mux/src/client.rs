@@ -27,9 +27,41 @@ pub enum Event {
     Disconnected,
 }
 
+/// A way to reach one pane that can be handed around and kept after
+/// the [`Client`] it came from is borrowed elsewhere. Writing to it
+/// sends input to the pane's shell.
+#[derive(Clone)]
+pub struct PaneHandle {
+    pub pane: PaneId,
+    out: async_mpsc::UnboundedSender<ClientMsg>,
+}
+
+impl PaneHandle {
+    pub fn resize(&self, cols: u16, rows: u16, cell_w: u16, cell_h: u16) {
+        let _ = self.out.send(ClientMsg::Resize { pane: self.pane, cols, rows, cell_w, cell_h });
+    }
+
+    pub fn kill(&self) {
+        let _ = self.out.send(ClientMsg::Kill { pane: self.pane });
+    }
+}
+
+impl io::Write for PaneHandle {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.out.send(ClientMsg::Input { pane: self.pane, bytes: bytes.to_vec() }).map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 pub struct Client {
     out: async_mpsc::UnboundedSender<ClientMsg>,
     events: mpsc::Receiver<Event>,
+    /// Events that arrived while waiting for a particular answer.
+    backlog: std::cell::RefCell<std::collections::VecDeque<Event>>,
     next_req: u32,
     /// What the daemon had when we connected.
     pub panes: Vec<PaneInfo>,
@@ -38,18 +70,55 @@ pub struct Client {
     pub started_daemon: bool,
 }
 
+/// Quote one argument the way the Windows command-line rules expect.
+fn quote(arg: &str) -> String {
+    let mut out = String::from("\"");
+    let mut backslashes = 0;
+    for c in arg.chars() {
+        match c {
+            '\\' => backslashes += 1,
+            '"' => {
+                out.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+                backslashes = 0;
+                out.push('"');
+                continue;
+            }
+            _ => {
+                out.extend(std::iter::repeat_n('\\', backslashes));
+                backslashes = 0;
+            }
+        }
+        if c != '\\' {
+            out.push(c);
+        }
+    }
+    out.extend(std::iter::repeat_n('\\', backslashes * 2));
+    out.push('"');
+    out
+}
+
+/// Start the daemon as a process of its own: no console, and none of
+/// our handles, so it does not keep the terminal or pipes of whoever
+/// started this program open after we are gone.
 fn start_detached(launch: &Launch) -> io::Result<()> {
-    use std::os::windows::process::CommandExt;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
-    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-    std::process::Command::new(&launch.program)
-        .args(&launch.args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
-        .spawn()
-        .map(|_| ())
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CreateProcessW, DETACHED_PROCESS, PROCESS_INFORMATION, STARTUPINFOW};
+    let program: Vec<u16> = launch.program.as_os_str().encode_wide().chain([0]).collect();
+    let line = std::iter::once(quote(&launch.program.to_string_lossy())).chain(launch.args.iter().map(|a| quote(a))).collect::<Vec<_>>().join(" ");
+    let mut line: Vec<u16> = line.encode_utf16().chain([0]).collect();
+    // SAFETY: every pointer is to a buffer that lives across the call,
+    // and the two handles we are given back are closed exactly once.
+    unsafe {
+        let startup = STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOW>() as u32, ..std::mem::zeroed() };
+        let mut info: PROCESS_INFORMATION = std::mem::zeroed();
+        if CreateProcessW(program.as_ptr(), line.as_mut_ptr(), std::ptr::null(), std::ptr::null(), 0, DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP, std::ptr::null(), std::ptr::null(), &startup, &mut info) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        CloseHandle(info.hThread);
+        CloseHandle(info.hProcess);
+    }
+    Ok(())
 }
 
 async fn open(pipe: &str, launch: Option<&Launch>) -> io::Result<(NamedPipeClient, bool)> {
@@ -141,7 +210,7 @@ impl Client {
             });
         });
         let (panes, layout, started_daemon) = hello_rx.recv().map_err(|_| io::Error::other("the connection thread ended early"))??;
-        Ok(Client { out, events, next_req: 1, panes, layout, started_daemon })
+        Ok(Client { out, events, backlog: Default::default(), next_req: 1, panes, layout, started_daemon })
     }
 
     fn send(&self, msg: ClientMsg) {
@@ -154,6 +223,24 @@ impl Client {
         self.next_req += 1;
         self.send(ClientMsg::Spawn { req, cols, rows, command: command.into() });
         req
+    }
+
+    /// Start a new shell and wait for the daemon to say it is running.
+    pub fn spawn_wait(&mut self, command: &str, cols: u16, rows: u16) -> io::Result<PaneId> {
+        let req = self.spawn(command, cols, rows);
+        loop {
+            match self.events.recv_timeout(Duration::from_secs(10)) {
+                Ok(Event::Spawned { req: r, pane }) if r == req => return Ok(pane),
+                Ok(Event::SpawnFailed { req: r, message }) if r == req => return Err(io::Error::other(message)),
+                Ok(Event::Disconnected) | Err(mpsc::RecvTimeoutError::Disconnected) => return Err(io::Error::new(io::ErrorKind::BrokenPipe, "the session daemon went away")),
+                Ok(other) => self.backlog.borrow_mut().push_back(other),
+                Err(mpsc::RecvTimeoutError::Timeout) => return Err(io::Error::new(io::ErrorKind::TimedOut, "the session daemon did not answer")),
+            }
+        }
+    }
+
+    pub fn handle(&self, pane: PaneId) -> PaneHandle {
+        PaneHandle { pane, out: self.out.clone() }
     }
 
     pub fn attach(&self, pane: PaneId) {
@@ -178,11 +265,26 @@ impl Client {
 
     /// The next waiting event, if any.
     pub fn poll(&self) -> Option<Event> {
-        self.events.try_recv().ok()
+        let waiting = self.backlog.borrow_mut().pop_front();
+        waiting.or_else(|| self.events.try_recv().ok())
     }
 
     /// Wait up to `timeout` for the next event.
     pub fn wait(&self, timeout: Duration) -> Option<Event> {
-        self.events.recv_timeout(timeout).ok()
+        let waiting = self.backlog.borrow_mut().pop_front();
+        waiting.or_else(|| self.events.recv_timeout(timeout).ok())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::quote;
+
+    #[test]
+    fn arguments_are_quoted_for_windows() {
+        assert_eq!(quote("--daemon"), r#""--daemon""#);
+        assert_eq!(quote(r"\\.\pipe\beacon mux"), r#""\\.\pipe\beacon mux""#);
+        assert_eq!(quote(r"C:\dir\"), r#""C:\dir\\""#, "a trailing backslash must not escape the quote");
+        assert_eq!(quote(r#"say "hi""#), r#""say \"hi\"""#);
     }
 }
