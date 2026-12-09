@@ -57,13 +57,49 @@ pub enum Format {
 /// A terminal: parser plus screen state.
 pub struct Terminal {
     raw: sys::GhosttyTerminal,
+    gesture: Option<Gesture>,
+}
+
+/// Library state that turns pointer presses and drags into a selection,
+/// with one reusable event object per event type.
+struct Gesture {
+    g: sys::GhosttySelectionGesture,
+    press: sys::GhosttySelectionGestureEvent,
+    drag: sys::GhosttySelectionGestureEvent,
+    release: sys::GhosttySelectionGestureEvent,
+    tick: sys::GhosttySelectionGestureEvent,
+}
+
+/// Presses closer together than this, in time and distance, count as a
+/// double or triple click.
+const REPEAT_INTERVAL_NS: u64 = 500_000_000;
+const REPEAT_DISTANCE_PX: f64 = 8.0;
+
+/// Where the pointer is during a selection gesture.
+#[derive(Clone, Copy, Debug)]
+pub struct SelectPoint {
+    /// Viewport cell under the pointer.
+    pub col: u16,
+    pub row: u16,
+    /// Pointer position in pane pixels.
+    pub x: f32,
+    pub y: f32,
+}
+
+/// Pane layout needed to interpret a selection drag.
+#[derive(Clone, Copy, Debug)]
+pub struct SelectGeometry {
+    pub columns: u32,
+    pub cell_width: u32,
+    pub padding_left: u32,
+    pub height: u32,
 }
 
 impl Terminal {
     pub fn new(cols: u16, rows: u16) -> Result<Self> {
         let mut raw: sys::GhosttyTerminal = ptr::null_mut();
         check(unsafe { sys::ghostty_terminal_new(ptr::null(), &mut raw, cols, rows) })?;
-        Ok(Terminal { raw })
+        Ok(Terminal { raw, gesture: None })
     }
 
     /// Feed bytes from the PTY.
@@ -77,6 +113,10 @@ impl Terminal {
 
     /// Render the terminal contents in the given format.
     pub fn format(&self, format: Format) -> Result<Vec<u8>> {
+        self.format_range(format, None)
+    }
+
+    fn format_range(&self, format: Format, selection: Option<&sys::GhosttySelection>) -> Result<Vec<u8>> {
         let mut f: sys::GhosttyFormatter = ptr::null_mut();
         check(unsafe { sys::ghostty_formatter_terminal_new(ptr::null(), &mut f, self.raw) })?;
         let emit: sys::GhosttyFormatterFormat = match format {
@@ -92,6 +132,9 @@ impl Terminal {
                     &emit as *const _ as *const c_void,
                 )
             })?;
+            if let Some(sel) = selection {
+                check(unsafe { sys::ghostty_formatter_set(f, sys::GHOSTTY_FORMATTER_OPT_SELECTION, sel as *const _ as *const c_void) })?;
+            }
             let (mut p, mut len) = (ptr::null_mut::<u8>(), 0usize);
             check(unsafe { sys::ghostty_formatter_format_alloc(f, ptr::null(), &mut p, &mut len) })?;
             let out = if p.is_null() {
@@ -120,6 +163,132 @@ impl Terminal {
 
     fn get<T>(&self, what: sys::GhosttyTerminalData, out: &mut T) -> bool {
         unsafe { sys::ghostty_terminal_get(self.raw, what, out as *mut T as *mut c_void) == sys::GHOSTTY_SUCCESS }
+    }
+
+    fn selection(&self) -> Option<sys::GhosttySelection> {
+        let mut sel: sys::GhosttySelection = unsafe { std::mem::zeroed() };
+        self.get(sys::GHOSTTY_TERMINAL_DATA_SELECTION, &mut sel).then_some(sel)
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.selection().is_some()
+    }
+
+    /// The selected text, if there is a selection.
+    pub fn selection_text(&self) -> Option<String> {
+        let sel = self.selection()?;
+        let bytes = self.format_range(Format::Plain, Some(&sel)).ok()?;
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    pub fn clear_selection(&mut self) {
+        unsafe { sys::ghostty_terminal_set(self.raw, sys::GHOSTTY_TERMINAL_OPT_SELECTION, ptr::null()) };
+    }
+
+    fn gesture(&mut self) -> Result<&Gesture> {
+        if self.gesture.is_none() {
+            let mut g = Gesture { g: ptr::null_mut(), press: ptr::null_mut(), drag: ptr::null_mut(), release: ptr::null_mut(), tick: ptr::null_mut() };
+            unsafe {
+                check(sys::ghostty_selection_gesture_new(ptr::null(), &mut g.g))?;
+                // If one of these fails the others leak; that only happens when out of memory.
+                check(sys::ghostty_selection_gesture_event_new(ptr::null(), &mut g.press, sys::GHOSTTY_SELECTION_GESTURE_EVENT_TYPE_PRESS))?;
+                check(sys::ghostty_selection_gesture_event_new(ptr::null(), &mut g.drag, sys::GHOSTTY_SELECTION_GESTURE_EVENT_TYPE_DRAG))?;
+                check(sys::ghostty_selection_gesture_event_new(ptr::null(), &mut g.release, sys::GHOSTTY_SELECTION_GESTURE_EVENT_TYPE_RELEASE))?;
+                check(sys::ghostty_selection_gesture_event_new(ptr::null(), &mut g.tick, sys::GHOSTTY_SELECTION_GESTURE_EVENT_TYPE_AUTOSCROLL_TICK))?;
+            }
+            self.gesture = Some(g);
+        }
+        Ok(self.gesture.as_ref().unwrap())
+    }
+
+    fn viewport_ref(&self, col: u16, row: u16) -> Option<sys::GhosttyGridRef> {
+        let mut point: sys::GhosttyPoint = unsafe { std::mem::zeroed() };
+        point.tag = sys::GHOSTTY_POINT_TAG_VIEWPORT;
+        point.value.coordinate = sys::GhosttyPointCoordinate { x: col, y: row as u32 };
+        let mut r: sys::GhosttyGridRef = unsafe { std::mem::zeroed() };
+        (unsafe { sys::ghostty_terminal_grid_ref(self.raw, point, &mut r) } == sys::GHOSTTY_SUCCESS).then_some(r)
+    }
+
+    /// Run a gesture event and make its result the active selection.
+    /// Returns whether the event produced a selection.
+    fn apply_gesture(&mut self, ev: sys::GhosttySelectionGestureEvent, g: sys::GhosttySelectionGesture) -> bool {
+        let mut sel: sys::GhosttySelection = unsafe { std::mem::zeroed() };
+        if unsafe { sys::ghostty_selection_gesture_event(g, self.raw, ev, &mut sel) } != sys::GHOSTTY_SUCCESS {
+            return false;
+        }
+        unsafe { sys::ghostty_terminal_set(self.raw, sys::GHOSTTY_TERMINAL_OPT_SELECTION, &sel as *const _ as *const c_void) };
+        true
+    }
+
+    /// The left button went down at `at`. `time_ns` is a monotonic clock,
+    /// used to recognise double clicks (word) and triple clicks (line). A
+    /// plain single click clears the selection.
+    pub fn select_press(&mut self, at: SelectPoint, time_ns: u64) {
+        let Some(r) = self.viewport_ref(at.col, at.row) else { return };
+        let Ok(&Gesture { g, press, .. }) = self.gesture() else { return };
+        let pos = sys::GhosttySurfacePosition { x: at.x as f64, y: at.y as f64 };
+        unsafe {
+            sys::ghostty_selection_gesture_event_set(press, sys::GHOSTTY_SELECTION_GESTURE_EVENT_OPT_REF, &r as *const _ as *const c_void);
+            sys::ghostty_selection_gesture_event_set(press, sys::GHOSTTY_SELECTION_GESTURE_EVENT_OPT_POSITION, &pos as *const _ as *const c_void);
+            sys::ghostty_selection_gesture_event_set(press, sys::GHOSTTY_SELECTION_GESTURE_EVENT_OPT_TIME_NS, &time_ns as *const _ as *const c_void);
+            sys::ghostty_selection_gesture_event_set(press, sys::GHOSTTY_SELECTION_GESTURE_EVENT_OPT_REPEAT_INTERVAL_NS, &REPEAT_INTERVAL_NS as *const _ as *const c_void);
+            sys::ghostty_selection_gesture_event_set(press, sys::GHOSTTY_SELECTION_GESTURE_EVENT_OPT_REPEAT_DISTANCE, &REPEAT_DISTANCE_PX as *const _ as *const c_void);
+        }
+        if !self.apply_gesture(press, g) {
+            self.clear_selection();
+        }
+    }
+
+    /// The pointer moved to `at` with the left button held.
+    pub fn select_drag(&mut self, at: SelectPoint, geometry: SelectGeometry, rectangle: bool) {
+        let Some(r) = self.viewport_ref(at.col, at.row) else { return };
+        let Ok(&Gesture { g, drag, .. }) = self.gesture() else { return };
+        let pos = sys::GhosttySurfacePosition { x: at.x as f64, y: at.y as f64 };
+        let geo = sys::GhosttySelectionGestureGeometry { columns: geometry.columns, cell_width: geometry.cell_width, padding_left: geometry.padding_left, screen_height: geometry.height };
+        unsafe {
+            sys::ghostty_selection_gesture_event_set(drag, sys::GHOSTTY_SELECTION_GESTURE_EVENT_OPT_REF, &r as *const _ as *const c_void);
+            sys::ghostty_selection_gesture_event_set(drag, sys::GHOSTTY_SELECTION_GESTURE_EVENT_OPT_POSITION, &pos as *const _ as *const c_void);
+            sys::ghostty_selection_gesture_event_set(drag, sys::GHOSTTY_SELECTION_GESTURE_EVENT_OPT_GEOMETRY, &geo as *const _ as *const c_void);
+            sys::ghostty_selection_gesture_event_set(drag, sys::GHOSTTY_SELECTION_GESTURE_EVENT_OPT_RECTANGLE, &rectangle as *const _ as *const c_void);
+        }
+        self.apply_gesture(drag, g);
+    }
+
+    /// The left button was released.
+    pub fn select_release(&mut self, at: SelectPoint) {
+        let r = self.viewport_ref(at.col, at.row);
+        let Ok(&Gesture { g, release, .. }) = self.gesture() else { return };
+        let value = r.as_ref().map_or(ptr::null(), |r| r as *const _ as *const c_void);
+        unsafe { sys::ghostty_selection_gesture_event_set(release, sys::GHOSTTY_SELECTION_GESTURE_EVENT_OPT_REF, value) };
+        self.apply_gesture(release, g);
+    }
+
+    /// While a drag holds the pointer above or below the pane: -1 to
+    /// scroll up, 1 to scroll down, 0 otherwise.
+    pub fn select_autoscroll(&mut self) -> i8 {
+        let raw = self.raw;
+        let Some(g) = &self.gesture else { return 0 };
+        let mut dir: sys::GhosttySelectionGestureAutoscroll = sys::GHOSTTY_SELECTION_GESTURE_AUTOSCROLL_NONE;
+        unsafe { sys::ghostty_selection_gesture_get(g.g, raw, sys::GHOSTTY_SELECTION_GESTURE_DATA_AUTOSCROLL, &mut dir as *mut _ as *mut c_void) };
+        match dir {
+            sys::GHOSTTY_SELECTION_GESTURE_AUTOSCROLL_UP => -1,
+            sys::GHOSTTY_SELECTION_GESTURE_AUTOSCROLL_DOWN => 1,
+            _ => 0,
+        }
+    }
+
+    /// Scroll one row in the autoscroll direction and extend the drag.
+    pub fn select_autoscroll_tick(&mut self, at: SelectPoint, geometry: SelectGeometry) {
+        let Ok(&Gesture { g, tick, .. }) = self.gesture() else { return };
+        let coord = sys::GhosttyPointCoordinate { x: at.col, y: at.row as u32 };
+        let pos = sys::GhosttySurfacePosition { x: at.x as f64, y: at.y as f64 };
+        let geo = sys::GhosttySelectionGestureGeometry { columns: geometry.columns, cell_width: geometry.cell_width, padding_left: geometry.padding_left, screen_height: geometry.height };
+        unsafe {
+            sys::ghostty_selection_gesture_event_set(tick, sys::GHOSTTY_SELECTION_GESTURE_EVENT_OPT_VIEWPORT, &coord as *const _ as *const c_void);
+            sys::ghostty_selection_gesture_event_set(tick, sys::GHOSTTY_SELECTION_GESTURE_EVENT_OPT_POSITION, &pos as *const _ as *const c_void);
+            sys::ghostty_selection_gesture_event_set(tick, sys::GHOSTTY_SELECTION_GESTURE_EVENT_OPT_GEOMETRY, &geo as *const _ as *const c_void);
+        }
+        self.apply_gesture(tick, g);
     }
 
     /// Scroll the viewport through the scrollback. Negative is up.
@@ -191,6 +360,14 @@ impl Terminal {
 
 impl Drop for Terminal {
     fn drop(&mut self) {
+        if let Some(g) = self.gesture.take() {
+            unsafe {
+                sys::ghostty_selection_gesture_free(g.g, self.raw);
+                for ev in [g.press, g.drag, g.release, g.tick] {
+                    sys::ghostty_selection_gesture_event_free(ev);
+                }
+            }
+        }
         unsafe { sys::ghostty_terminal_free(self.raw) }
     }
 }
@@ -269,6 +446,8 @@ pub struct Cell<'a> {
     /// `None` means "use the default colour".
     pub fg: Option<Rgb>,
     pub bg: Option<Rgb>,
+    /// Whether the cell is inside the active selection.
+    pub selected: bool,
 }
 
 /// A copy of everything needed to draw one frame.
@@ -352,6 +531,9 @@ impl RenderState {
                     &mut cells as *mut _ as *mut c_void,
                 )
             })?;
+            // One query per row tells which columns are selected.
+            let mut range = sys::GhosttyRenderStateRowSelection { size: std::mem::size_of::<sys::GhosttyRenderStateRowSelection>(), start_x: 0, end_x: 0 };
+            let has_selection = unsafe { sys::ghostty_render_state_row_get(self.rows, sys::GHOSTTY_RENDER_STATE_ROW_DATA_SELECTION, &mut range as *mut _ as *mut c_void) } == sys::GHOSTTY_SUCCESS;
             let mut x = 0u16;
             while unsafe { sys::ghostty_render_state_row_cells_next(self.cells) } {
                 let len = self.cell_text()?;
@@ -359,7 +541,8 @@ impl RenderState {
                 let bg = self.cell_color(sys::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR)?;
                 let style = self.cell_style()?;
                 let text = std::str::from_utf8(&self.scratch[..len]).unwrap_or("\u{FFFD}");
-                f(Cell { style, x, y, text, fg, bg });
+                let selected = has_selection && x >= range.start_x && x <= range.end_x;
+                f(Cell { style, x, y, text, fg, bg, selected });
                 x += 1;
             }
             y += 1;
@@ -742,6 +925,46 @@ mod tests {
         assert!(!t.alt_screen());
         t.write(b"\x1b[?1049h");
         assert!(t.alt_screen());
+    }
+
+    #[test]
+    fn gestures_select_and_copy_text() {
+        let mut t = Terminal::new(40, 5).unwrap();
+        t.write(b"hello brave world\r\nsecond line here");
+        let geo = SelectGeometry { columns: 40, cell_width: 10, padding_left: 0, height: 100 };
+        // A cell joins the selection by which side of it the pointer is on,
+        // so presses land near a cell's left edge and drags end near its right.
+        let point = |col: u16, row: u16, dx: f32| SelectPoint { col, row, x: col as f32 * 10.0 + dx, y: row as f32 * 20.0 + 10.0 };
+        let at = |col: u16, row: u16| point(col, row, 2.0);
+        assert!(!t.has_selection());
+
+        // Drag across "brave".
+        t.select_press(at(6, 0), 1_000_000_000);
+        t.select_drag(point(10, 0, 8.0), geo, false);
+        t.select_release(point(10, 0, 8.0));
+        assert_eq!(t.selection_text().as_deref(), Some("brave"));
+
+        // The render state reports the same columns as selected.
+        let mut rs = RenderState::new().unwrap();
+        rs.update(&t).unwrap();
+        let mut selected = Vec::new();
+        rs.for_each_cell(|c| {
+            if c.selected {
+                selected.push((c.x, c.y));
+            }
+        })
+        .unwrap();
+        assert_eq!(selected, (6..=10).map(|x| (x, 0)).collect::<Vec<_>>());
+
+        // Double click selects a word, a later single click clears.
+        t.select_press(at(8, 1), 5_000_000_000);
+        t.select_release(at(8, 1));
+        t.select_press(at(8, 1), 5_100_000_000);
+        t.select_release(at(8, 1));
+        assert_eq!(t.selection_text().as_deref(), Some("line"));
+        t.select_press(at(1, 3), 9_000_000_000);
+        t.select_release(at(1, 3));
+        assert!(!t.has_selection());
     }
 
     #[test]

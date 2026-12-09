@@ -3,7 +3,7 @@
 //!   beacon                       interactive window
 //!   beacon --snapshot out.png    headless: render one frame of the whole window and save it
 //!     [--cmd "<command line>"] [--wait-ms N] [--size WxH] [--tabs N] [--active N]
-//!     [--hover X,Y] [--shader on|off] [--feed file] [--palette "query"] [--scroll rows]
+//!     [--hover X,Y] [--shader on|off] [--feed file] [--palette "query"] [--scroll rows] [--select c1,r1,c2,r2]
 //!
 //! Settings come from the config file (see config.example.toml);
 //! `--config <file>` picks another one and `--config-path` prints the
@@ -16,7 +16,8 @@
 //!
 //! Shortcuts (temporary, until keybindings are configurable):
 //!   Ctrl+Shift+P command palette, Ctrl+Shift+T new tab, Ctrl+Shift+W close tab, Ctrl+Tab / Ctrl+Shift+Tab switch,
-//!   F12 toggle the post-process shader, Ctrl+Shift+V or Shift+Insert paste,
+//!   F12 toggle the post-process shader, Ctrl+Shift+C copy the selection,
+//!   Ctrl+Shift+V or Shift+Insert paste, right-click copy (or paste if nothing is selected),
 //!   Shift+PageUp / Shift+PageDown scroll. Hold Shift to keep the mouse from
 //!   a program that tracks it.
 
@@ -67,6 +68,8 @@ struct SnapshotArgs {
     palette: Option<String>,
     /// Rows to scroll up into the scrollback before the final frame.
     scroll: isize,
+    /// Select from one viewport cell to another: col, row, col, row.
+    select: Option<[u16; 4]>,
     config: Config,
 }
 
@@ -115,6 +118,17 @@ fn snapshot(a: SnapshotArgs) {
         && let Some(s) = shell.active_session()
     {
         s.term.scroll_rows(-a.scroll);
+    }
+    if let Some([c1, r1, c2, r2]) = a.select
+        && let Some(s) = shell.active_session()
+    {
+        let m = (10.0, 21.0); // only the cell indices matter here
+        let geometry = beacon_vt::SelectGeometry { columns: 500, cell_width: 10, padding_left: 0, height: 10_000 };
+        let at = |c: u16, r: u16, dx: f32| beacon_vt::SelectPoint { col: c, row: r, x: c as f32 * m.0 + dx, y: r as f32 * m.1 + 5.0 };
+        s.term.select_press(at(c1, r1, 1.0), 1);
+        s.term.select_drag(at(c2, r2, 9.0), geometry, false);
+        s.term.select_release(at(c2, r2, 9.0));
+        println!("selected: {:?}", s.term.selection_text());
     }
     if let Some(query) = &a.palette {
         shell.toggle_palette();
@@ -200,6 +214,12 @@ fn mod_bits(modifiers: ModifiersState) -> u16 {
         }
     }
     m
+}
+
+fn copy_text(text: &str) {
+    if let Ok(mut c) = arboard::Clipboard::new() {
+        let _ = c.set_text(text.to_owned());
+    }
 }
 
 fn clipboard_text() -> Option<String> {
@@ -431,6 +451,7 @@ impl ApplicationHandler<()> for App {
                     self.perform(el, action);
                 } else {
                     g.shell.mouse(beacon_vt::MouseAction::Press, Some(beacon_vt::MouseButton::Left), mod_bits(self.modifiers));
+                    g.window.request_redraw();
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
@@ -441,7 +462,17 @@ impl ApplicationHandler<()> for App {
                     _ => return,
                 };
                 let action = if state == ElementState::Pressed { beacon_vt::MouseAction::Press } else { beacon_vt::MouseAction::Release };
-                g.shell.mouse(action, Some(button), mod_bits(self.modifiers));
+                let consumed = g.shell.mouse(action, Some(button), mod_bits(self.modifiers));
+                // Right click: copy the selection, or paste when there is none.
+                if !consumed && button == beacon_vt::MouseButton::Right && state == ElementState::Pressed && g.shell.pointer_in_pane() {
+                    if let Some(text) = g.shell.selection_text() {
+                        copy_text(&text);
+                        g.shell.clear_selection();
+                    } else if let Some(text) = clipboard_text() {
+                        g.shell.paste(&text);
+                    }
+                }
+                g.window.request_redraw();
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let rows = match delta {
@@ -499,6 +530,12 @@ impl ApplicationHandler<()> for App {
                     let shortcut = match event.physical_key {
                         PhysicalKey::Code(KeyCode::KeyT) if ctrl && shift => Some(Action::NewTab),
                         PhysicalKey::Code(KeyCode::KeyW) if ctrl && shift => Some(Action::CloseTab(g.shell.active)),
+                        PhysicalKey::Code(KeyCode::KeyC) if ctrl && shift => {
+                            if let Some(text) = g.shell.selection_text() {
+                                copy_text(&text);
+                            }
+                            return;
+                        }
                         PhysicalKey::Code(KeyCode::KeyV) if ctrl && shift => {
                             if let Some(text) = clipboard_text() {
                                 g.shell.paste(&text);
@@ -541,6 +578,7 @@ impl ApplicationHandler<()> for App {
             }
             WindowEvent::RedrawRequested => {
                 g.shell.pump();
+                let animating = g.shell.tick();
                 let frame = match g.surface.get_current_texture() {
                     wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
                     _ => {
@@ -553,8 +591,8 @@ impl ApplicationHandler<()> for App {
                 g.shell.render(&g.device, &g.queue, &mut g.renderer, &view, (g.config.width, g.config.height), self.started.elapsed().as_secs_f32());
                 g.window.pre_present_notify();
                 g.queue.present(frame);
-                if g.shell.shader_on {
-                    g.window.request_redraw(); // the effect animates
+                if g.shell.shader_on || animating {
+                    g.window.request_redraw(); // the effect animates, or a drag is autoscrolling
                 }
             }
             _ => {}
@@ -608,6 +646,10 @@ fn main() {
             feed: get("--feed").map(|p| std::fs::read(p).expect("read --feed file")),
             palette: get("--palette"),
             scroll: get("--scroll").and_then(|s| s.parse().ok()).unwrap_or(0),
+            select: get("--select").and_then(|s| {
+                let v: Vec<u16> = s.split(',').filter_map(|n| n.parse().ok()).collect();
+                <[u16; 4]>::try_from(v).ok()
+            }),
             config,
         });
         return;

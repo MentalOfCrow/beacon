@@ -49,6 +49,8 @@ pub struct Theme {
     /// Terminal default colours, 0xRRGGBB.
     pub term_bg: u32,
     pub term_fg: u32,
+    /// Background of selected terminal text, 0xRRGGBB.
+    pub selection: u32,
 }
 
 impl Theme {
@@ -68,6 +70,7 @@ impl Theme {
             scrim: rgba(0x000000, 0.45),
             term_bg: 0x0b1020,
             term_fg: 0xd6deeb,
+            selection: 0x2c447a,
         }
     }
 }

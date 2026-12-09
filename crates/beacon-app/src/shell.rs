@@ -6,7 +6,7 @@ use crate::{config::Config, theme::Theme};
 use beacon_pty::{Pty, SpawnOptions};
 use beacon_render::{Font, Instance, PaneDraw, PaneSurface, Painter, Renderer};
 use beacon_ui::{self as ui, El, Frame, Id, TextInput};
-use beacon_vt::{KeyAction, KeyEncoder, KeyInput, MouseAction, MouseButton, MouseEncoder, MouseGeometry, MouseInput, RenderState, Terminal, mods, sys};
+use beacon_vt::{KeyAction, KeyEncoder, KeyInput, MouseAction, MouseButton, MouseEncoder, MouseGeometry, MouseInput, RenderState, SelectGeometry, SelectPoint, Terminal, mods, sys};
 use std::{
     io::{Read, Write},
     sync::{Arc, mpsc},
@@ -120,6 +120,7 @@ impl Session {
         let mut bytes = Vec::new();
         if self.keys.encode(&self.term, input, &mut bytes).is_ok() && !bytes.is_empty() {
             self.term.scroll_to_bottom(); // typing returns to the live screen
+            self.term.clear_selection();
             let _ = self.writer.write_all(&bytes);
         }
     }
@@ -198,6 +199,11 @@ pub struct Shell {
     buttons_down: u32,
     /// Fraction of a row left over from smooth wheel scrolling.
     wheel_rest: f32,
+    /// A selection drag is in progress.
+    selecting: bool,
+    last_autoscroll: std::time::Instant,
+    /// Start of the monotonic clock used to time double clicks.
+    epoch: std::time::Instant,
     pub shader_on: bool,
     /// Opacity of the window and terminal background, 0.0 to 1.0.
     pub opacity: f32,
@@ -216,11 +222,14 @@ pub struct Shell {
 
 impl Shell {
     pub fn new(config: &Config, scale: f32, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
+        let theme = config.theme();
+        let mut painter = Painter::new(config.font.size * scale, config.fonts());
+        painter.selection = beacon_vt::Rgb { r: (theme.selection >> 16) as u8, g: (theme.selection >> 8) as u8, b: theme.selection as u8 };
         Shell {
             tabs: Vec::new(),
             active: 0,
-            painter: Painter::new(config.font.size * scale, config.fonts()),
-            theme: config.theme(),
+            painter,
+            theme,
             palette: None,
             pane: None,
             chrome: Vec::new(),
@@ -231,6 +240,9 @@ impl Shell {
             pane_rect: ui::Rect::default(),
             buttons_down: 0,
             wheel_rest: 0.0,
+            selecting: false,
+            last_autoscroll: std::time::Instant::now(),
+            epoch: std::time::Instant::now(),
             shader_on: config.window.shader,
             opacity: config.window.opacity,
             tab_opacity: config.window.tab_opacity,
@@ -315,20 +327,97 @@ impl Shell {
 
     /// A button press, release or pointer motion. Returns true if the
     /// running program asked for mouse events and received this one.
-    /// Holding Shift keeps the mouse for Beacon itself.
+    /// Otherwise the left button selects text. Holding Shift keeps the
+    /// mouse for Beacon even when a program tracks it; holding Alt while
+    /// dragging selects a rectangle.
     pub fn mouse(&mut self, action: MouseAction, button: Option<MouseButton>, mod_bits: u16) -> bool {
         match action {
             MouseAction::Press => self.buttons_down += 1,
             MouseAction::Release => self.buttons_down = self.buttons_down.saturating_sub(1),
             MouseAction::Motion => {}
         }
-        let Some((x, y)) = self.pane_pointer() else { return false };
-        if mod_bits & mods::SHIFT != 0 {
+        let left = button == Some(MouseButton::Left);
+
+        // A selection drag in progress owns the pointer, even outside the pane.
+        if self.selecting {
+            let (Some(at), geometry) = (self.select_point(), self.select_geometry()) else { return false };
+            let Some(s) = self.active_session() else { return false };
+            match action {
+                MouseAction::Motion => s.term.select_drag(at, geometry, mod_bits & mods::ALT != 0),
+                MouseAction::Release if left => {
+                    s.term.select_release(at);
+                    self.selecting = false;
+                }
+                _ => {}
+            }
             return false;
         }
-        let (geometry, any_pressed) = (self.mouse_geometry(), self.buttons_down > 0);
+
+        let Some((x, y)) = self.pane_pointer() else { return false };
+        let (geometry, any_pressed, at) = (self.mouse_geometry(), self.buttons_down > 0, self.select_point());
+        let now = self.epoch.elapsed().as_nanos() as u64;
         let Some(s) = self.active_session() else { return false };
-        s.term.mouse_tracking() && s.mouse(geometry, &MouseInput { action, button, mods: mod_bits, x, y, any_pressed })
+        if mod_bits & mods::SHIFT == 0 && s.term.mouse_tracking() && s.mouse(geometry, &MouseInput { action, button, mods: mod_bits, x, y, any_pressed }) {
+            return true;
+        }
+        if action == MouseAction::Press
+            && left
+            && let Some(at) = at
+        {
+            s.term.select_press(at, now);
+            self.selecting = true;
+        }
+        false
+    }
+
+    /// The pointer as a terminal cell (clamped to the grid) plus its
+    /// position in pane pixels.
+    fn select_point(&self) -> Option<SelectPoint> {
+        let (px, py) = self.pointer?;
+        let (x, y) = (px - self.pane_rect.x, py - self.pane_rect.y);
+        let (m, pad) = (self.painter.glyphs.metrics, (self.padding * self.scale).round());
+        let grid = self.tabs.get(self.active)?.session.grid;
+        let cell = |v: f32, size: f32, count: u16| (((v - pad) / size).floor().max(0.0) as u16).min(count.saturating_sub(1));
+        Some(SelectPoint { col: cell(x, m.w, grid.0), row: cell(y, m.h, grid.1), x, y })
+    }
+
+    fn select_geometry(&self) -> SelectGeometry {
+        let grid = self.tabs.get(self.active).map_or((1, 1), |t| t.session.grid);
+        SelectGeometry { columns: grid.0 as u32, cell_width: self.painter.glyphs.metrics.w as u32, padding_left: (self.padding * self.scale).round() as u32, height: self.pane_rect.h.max(1.0) as u32 }
+    }
+
+    pub fn pointer_in_pane(&self) -> bool {
+        self.pane_pointer().is_some()
+    }
+
+    pub fn selection_text(&self) -> Option<String> {
+        self.tabs.get(self.active)?.session.term.selection_text().filter(|t| !t.is_empty())
+    }
+
+    pub fn clear_selection(&mut self) {
+        if let Some(s) = self.active_session() {
+            s.term.clear_selection();
+        }
+    }
+
+    /// Advance time-based behaviour. While a selection drag holds the
+    /// pointer above or below the pane, scroll and extend the selection.
+    /// Returns true if another frame is wanted soon.
+    pub fn tick(&mut self) -> bool {
+        if !self.selecting {
+            return false;
+        }
+        let (Some(at), geometry) = (self.select_point(), self.select_geometry()) else { return false };
+        let due = self.last_autoscroll.elapsed() >= std::time::Duration::from_millis(30);
+        let Some(s) = self.active_session() else { return false };
+        if s.term.select_autoscroll() == 0 {
+            return false;
+        }
+        if due {
+            s.term.select_autoscroll_tick(at, geometry);
+            self.last_autoscroll = std::time::Instant::now();
+        }
+        true
     }
 
     /// The wheel turned by `rows` (positive is up, towards older output).

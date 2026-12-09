@@ -54,14 +54,17 @@ struct PaintCell {
 /// Builds the instance list for one terminal frame.
 pub struct Painter {
     pub glyphs: Glyphs,
+    /// Background colour of selected cells.
+    pub selection: beacon_vt::Rgb,
     pub instances: Vec<Instance>,
     cells: Vec<PaintCell>,
     text: String,
 }
 
 impl Painter {
+    /// `selection` is the background of selected cells; set it from the theme.
     pub fn new(font_px: f32, fonts: Fonts) -> Self {
-        Painter { glyphs: Glyphs::new(font_px, fonts), instances: Vec::new(), cells: Vec::new(), text: String::new() }
+        Painter { glyphs: Glyphs::new(font_px, fonts), selection: beacon_vt::Rgb { r: 0x2c, g: 0x44, b: 0x7a }, instances: Vec::new(), cells: Vec::new(), text: String::new() }
     }
 
     /// Rebuild `instances` from `frame`, with the grid's top-left at
@@ -73,14 +76,16 @@ impl Painter {
         let (default_bg, default_fg) = frame.default_colors()?;
         let m = self.glyphs.metrics;
 
-        let (cells, text) = (&mut self.cells, &mut self.text);
+        let (cells, text, selection) = (&mut self.cells, &mut self.text, self.selection);
         frame.for_each_cell(|c| {
-            if c.text.is_empty() && c.bg.is_none() && c.style == CellStyle::default() {
+            if c.text.is_empty() && c.bg.is_none() && c.style == CellStyle::default() && !c.selected {
                 return;
             }
+            // Selected cells get the selection colour behind their own text colour.
+            let (style, bg) = if c.selected { (CellStyle { inverse: false, ..c.style }, Some(selection)) } else { (c.style, c.bg) };
             let start = text.len();
             text.push_str(c.text);
-            cells.push(PaintCell { x: c.x, y: c.y, style: c.style, fg: c.fg, bg: c.bg, text: start..text.len() });
+            cells.push(PaintCell { x: c.x, y: c.y, style, fg: c.fg, bg, text: start..text.len() });
         })?;
 
         let pos = |c: &PaintCell| (origin[0] + c.x as f32 * m.w, origin[1] + c.y as f32 * m.h);

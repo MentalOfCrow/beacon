@@ -38,3 +38,4 @@ padding = 10.0
 # text-dim = "#7a86a8"
 # panel = "#111829"
 # danger = "#e5484d"
+# selection = "#2c447a"     # background of selected text

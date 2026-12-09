@@ -66,6 +66,7 @@ pub struct ThemeConfig {
     pub text_dim: Option<Hex>,
     pub panel: Option<Hex>,
     pub danger: Option<Hex>,
+    pub selection: Option<Hex>,
 }
 
 fn default_shell() -> String {
@@ -161,6 +162,9 @@ impl Config {
         }
         if let Some(Hex(v)) = c.foreground {
             t.term_fg = v;
+        }
+        if let Some(Hex(v)) = c.selection {
+            t.selection = v;
         }
         for (value, slot) in [(c.chrome, &mut t.chrome), (c.tab, &mut t.tab_active), (c.accent, &mut t.accent), (c.text, &mut t.text), (c.text_dim, &mut t.text_dim), (c.panel, &mut t.panel), (c.danger, &mut t.danger)] {
             if let Some(Hex(v)) = value {
