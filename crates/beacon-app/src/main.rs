@@ -3,7 +3,7 @@
 //!   beacon                       interactive window
 //!   beacon --snapshot out.png    headless: render one frame of the whole window and save it
 //!     [--cmd "<command line>"] [--wait-ms N] [--size WxH] [--tabs N] [--active N]
-//!     [--hover X,Y] [--shader on|off] [--feed file] [--palette "query"] [--scroll rows] [--select c1,r1,c2,r2]
+//!     [--hover X,Y] [--shader on|off] [--feed file] [--palette "query"] [--scroll rows] [--select c1,r1,c2,r2] [--split rdhjkl]
 //!
 //! Settings come from the config file (see config.example.toml);
 //! `--config <file>` picks another one and `--config-path` prints the
@@ -15,7 +15,9 @@
 //!   --pos X,Y                    initial window position (interactive only)
 //!
 //! Shortcuts (temporary, until keybindings are configurable):
-//!   Ctrl+Shift+P command palette, Ctrl+Shift+T new tab, Ctrl+Shift+W close tab, Ctrl+Tab / Ctrl+Shift+Tab switch,
+//!   Ctrl+Shift+P command palette, Ctrl+Shift+T new tab,
+//!   Ctrl+Shift+E split right, Ctrl+Shift+O split down, Alt+arrows move between
+//!   panes, Ctrl+Shift+W close the pane (and the tab with its last pane), Ctrl+Tab / Ctrl+Shift+Tab switch,
 //!   F12 toggle the post-process shader, Ctrl+Shift+C copy the selection,
 //!   Ctrl+Shift+V or Shift+Insert paste, right-click copy (or paste if nothing is selected),
 //!   Shift+PageUp / Shift+PageDown scroll. Hold Shift to keep the mouse from
@@ -23,11 +25,13 @@
 
 mod config;
 mod keymap;
+mod panes;
 mod shell;
 mod theme;
 
 use beacon_render::Renderer;
 use beacon_vt::{KeyAction, KeyInput, mods};
+use panes::{Dir, Move};
 use shell::{Action, EditKey, Shell};
 use config::Config;
 use theme::Backdrop;
@@ -70,6 +74,9 @@ struct SnapshotArgs {
     scroll: isize,
     /// Select from one viewport cell to another: col, row, col, row.
     select: Option<[u16; 4]>,
+    /// Splits to make in the active tab: 'r' right, 'd' down, and
+    /// 'h' 'j' 'k' 'l' to move focus left, down, up, right.
+    split: String,
     config: Config,
 }
 
@@ -103,6 +110,19 @@ fn snapshot(a: SnapshotArgs) {
 
     // First frame sizes the terminals to the pane; then let the shells run.
     shell.render(&device, &queue, &mut renderer, &view, a.size, 0.0);
+    for step in a.split.chars() {
+        // Lay out between steps so directional focus sees real rectangles.
+        shell.render(&device, &queue, &mut renderer, &view, a.size, 0.0);
+        match step {
+            'r' => shell.split(Dir::Right),
+            'd' => shell.split(Dir::Down),
+            'h' => shell.focus_move(Move::Left),
+            'j' => shell.focus_move(Move::Down),
+            'k' => shell.focus_move(Move::Up),
+            'l' => shell.focus_move(Move::Right),
+            other => panic!("unknown --split step {other}"),
+        }
+    }
     if let Some(bytes) = &a.feed {
         if let Some(s) = shell.active_session() {
             s.term.write(bytes);
@@ -304,6 +324,10 @@ impl App {
             Action::PrevTab => g.shell.next_tab(-1),
             Action::ToggleShader => g.shell.shader_on = !g.shell.shader_on,
             Action::NewTab => g.shell.new_tab(None),
+            Action::SplitRight => g.shell.split(Dir::Right),
+            Action::SplitDown => g.shell.split(Dir::Down),
+            Action::ClosePane => g.shell.close_pane(),
+            Action::FocusPane(towards) => g.shell.focus_move(towards),
             Action::SelectTab(i) => g.shell.select(i),
             Action::CloseTab(i) => g.shell.close_tab(i),
             Action::DragWindow => {
@@ -430,7 +454,8 @@ impl ApplicationHandler<()> for App {
                 g.shell.pointer = Some(pos);
                 let border = 6.0 * g.window.scale_factor() as f32;
                 let dir = if g.window.is_maximized() { None } else { resize_direction(pos, (g.config.width, g.config.height), border) };
-                g.window.set_cursor(dir.map(resize_cursor).unwrap_or(CursorIcon::Default));
+                let over_divider = g.shell.divider_hover().map(|d| if d == Dir::Right { CursorIcon::EwResize } else { CursorIcon::NsResize });
+                g.window.set_cursor(dir.map(resize_cursor).or(over_divider).unwrap_or(CursorIcon::Default));
                 g.shell.mouse(beacon_vt::MouseAction::Motion, None, mod_bits(self.modifiers));
                 g.window.request_redraw();
             }
@@ -529,7 +554,15 @@ impl ApplicationHandler<()> for App {
                 if event.state == ElementState::Pressed {
                     let shortcut = match event.physical_key {
                         PhysicalKey::Code(KeyCode::KeyT) if ctrl && shift => Some(Action::NewTab),
-                        PhysicalKey::Code(KeyCode::KeyW) if ctrl && shift => Some(Action::CloseTab(g.shell.active)),
+                        PhysicalKey::Code(KeyCode::KeyW) if ctrl && shift => Some(Action::ClosePane),
+                        PhysicalKey::Code(KeyCode::KeyE) if ctrl && shift => Some(Action::SplitRight),
+                        PhysicalKey::Code(KeyCode::KeyO) if ctrl && shift => Some(Action::SplitDown),
+                        PhysicalKey::Code(code @ (KeyCode::ArrowLeft | KeyCode::ArrowRight | KeyCode::ArrowUp | KeyCode::ArrowDown)) if self.modifiers.alt_key() && !ctrl && !shift => Some(Action::FocusPane(match code {
+                            KeyCode::ArrowLeft => Move::Left,
+                            KeyCode::ArrowRight => Move::Right,
+                            KeyCode::ArrowUp => Move::Up,
+                            _ => Move::Down,
+                        })),
                         PhysicalKey::Code(KeyCode::KeyC) if ctrl && shift => {
                             if let Some(text) = g.shell.selection_text() {
                                 copy_text(&text);
@@ -646,6 +679,7 @@ fn main() {
             feed: get("--feed").map(|p| std::fs::read(p).expect("read --feed file")),
             palette: get("--palette"),
             scroll: get("--scroll").and_then(|s| s.parse().ok()).unwrap_or(0),
+            split: get("--split").unwrap_or_default(),
             select: get("--select").and_then(|s| {
                 let v: Vec<u16> = s.split(',').filter_map(|n| n.parse().ok()).collect();
                 <[u16; 4]>::try_from(v).ok()

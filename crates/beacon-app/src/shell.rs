@@ -2,7 +2,11 @@
 //! command palette, and frame composition. Independent of the windowing
 //! library so the same code renders on screen and headlessly.
 
-use crate::{config::Config, theme::Theme};
+use crate::{
+    config::Config,
+    panes::{Dir, Move, PaneId, Tree},
+    theme::Theme,
+};
 use beacon_pty::{Pty, SpawnOptions};
 use beacon_render::{Font, Instance, PaneDraw, PaneSurface, Painter, Renderer};
 use beacon_ui::{self as ui, El, Frame, Id, TextInput};
@@ -35,6 +39,11 @@ pub enum Action {
     NewTab,
     SelectTab(usize),
     CloseTab(usize),
+    SplitRight,
+    SplitDown,
+    /// Close the focused pane, and its tab if it was the last one.
+    ClosePane,
+    FocusPane(Move),
     NextTab,
     PrevTab,
     ToggleShader,
@@ -150,14 +159,40 @@ impl Session {
     }
 }
 
+/// One terminal pane: its shell plus what is needed to draw it.
+struct PaneState {
+    session: Session,
+    surface: Option<PaneSurface>,
+    instances: Vec<Instance>,
+    clear: [f32; 3],
+    /// Whether `instances` holds a frame to show.
+    drawn: bool,
+}
+
+impl PaneState {
+    fn new(session: Session) -> Self {
+        PaneState { session, surface: None, instances: Vec::new(), clear: [0.0; 3], drawn: false }
+    }
+}
+
 pub struct Tab {
-    pub session: Session,
+    tree: Tree<PaneState>,
+    /// The pane that receives keyboard input.
+    focus: PaneId,
     number: usize,
 }
 
 impl Tab {
+    fn session(&self) -> Option<&Session> {
+        self.tree.get(self.focus).map(|p| &p.session)
+    }
+
+    fn session_mut(&mut self) -> Option<&mut Session> {
+        self.tree.get_mut(self.focus).map(|p| &mut p.session)
+    }
+
     fn title(&self) -> String {
-        let raw = self.session.term.title().unwrap_or_else(|| format!("Terminal {}", self.number));
+        let raw = self.session().and_then(|s| s.term.title()).unwrap_or_else(|| format!("Terminal {}", self.number));
         // Show the last path component of titles such as C:\WINDOWS\system32\cmd.exe.
         raw.rsplit(['\\', '/']).next().filter(|s| !s.is_empty()).unwrap_or(&raw).to_string()
     }
@@ -187,14 +222,16 @@ pub struct Shell {
     pub painter: Painter,
     pub theme: Theme,
     pub palette: Option<Palette>,
-    pane: Option<PaneSurface>,
     chrome: Vec<Instance>,
     overlay: Vec<Instance>,
     frame: Frame,
     overlay_frame: Frame,
     pub pointer: Option<(f32, f32)>,
-    /// Where the terminal pane was drawn in the last frame.
+    /// Where the focused pane was drawn in the last frame.
     pane_rect: ui::Rect,
+    /// The divider being dragged, if any.
+    divider_drag: Option<u64>,
+    next_pane: PaneId,
     /// Mouse buttons currently held down over the pane.
     buttons_down: u32,
     /// Fraction of a row left over from smooth wheel scrolling.
@@ -231,13 +268,14 @@ impl Shell {
             painter,
             theme,
             palette: None,
-            pane: None,
             chrome: Vec::new(),
             overlay: Vec::new(),
             frame: Frame::default(),
             overlay_frame: Frame::default(),
             pointer: None,
             pane_rect: ui::Rect::default(),
+            divider_drag: None,
+            next_pane: 1,
             buttons_down: 0,
             wheel_rest: 0.0,
             selecting: false,
@@ -256,16 +294,26 @@ impl Shell {
         }
     }
 
-    pub fn new_tab(&mut self, cmd: Option<&str>) {
-        let grid = self.tabs.get(self.active).map(|t| t.session.grid).unwrap_or((80, 24));
+    fn spawn_pane(&mut self, cmd: Option<&str>) -> Option<(PaneId, PaneState)> {
+        let grid = self.tabs.get(self.active).and_then(|t| t.session()).map_or((80, 24), |s| s.grid);
         match Session::spawn(cmd.unwrap_or(&self.default_cmd), grid, &self.theme, self.wake.clone()) {
             Ok(session) => {
-                self.tabs.push(Tab { session, number: self.next_number });
-                self.next_number += 1;
-                self.active = self.tabs.len() - 1;
+                let id = self.next_pane;
+                self.next_pane += 1;
+                Some((id, PaneState::new(session)))
             }
-            Err(e) => eprintln!("beacon: could not start shell: {e}"),
+            Err(e) => {
+                eprintln!("beacon: could not start shell: {e}");
+                None
+            }
         }
+    }
+
+    pub fn new_tab(&mut self, cmd: Option<&str>) {
+        let Some((id, pane)) = self.spawn_pane(cmd) else { return };
+        self.tabs.push(Tab { tree: Tree::new(id, pane), focus: id, number: self.next_number });
+        self.next_number += 1;
+        self.active = self.tabs.len() - 1;
     }
 
     pub fn close_tab(&mut self, index: usize) {
@@ -273,10 +321,85 @@ impl Shell {
             return;
         }
         let tab = self.tabs.remove(index);
-        let _ = tab.session.pty.kill();
+        for (_, _, pane) in tab.tree.leaves() {
+            let _ = pane.session.pty.kill();
+        }
         if self.active > index || self.active >= self.tabs.len() {
             self.active = self.active.saturating_sub(1);
         }
+    }
+
+    /// Split the focused pane and focus the new one.
+    pub fn split(&mut self, dir: Dir) {
+        let Some((id, pane)) = self.spawn_pane(None) else { return };
+        let Some(tab) = self.tabs.get_mut(self.active) else { return };
+        match tab.tree.split(tab.focus, dir, id, pane) {
+            Ok(()) => tab.focus = id,
+            Err(pane) => {
+                let _ = pane.session.pty.kill();
+            }
+        }
+    }
+
+    /// Close the focused pane; the tab goes with its last pane.
+    pub fn close_pane(&mut self) {
+        if let Some(tab) = self.tabs.get(self.active) {
+            self.remove_pane(self.active, tab.focus);
+        }
+    }
+
+    fn remove_pane(&mut self, tab_index: usize, id: PaneId) {
+        let Some(tab) = self.tabs.get_mut(tab_index) else { return };
+        if tab.focus == id
+            && let Some(next) = [Move::Left, Move::Up, Move::Right, Move::Down].into_iter().find_map(|m| tab.tree.neighbor(id, m))
+        {
+            tab.focus = next; // focus goes to a neighbour
+        }
+        if let Some(pane) = tab.tree.remove(id) {
+            let _ = pane.session.pty.kill();
+        }
+        if tab.tree.is_empty() {
+            self.close_tab(tab_index);
+        } else if tab.tree.get(tab.focus).is_none() {
+            tab.focus = tab.tree.first().unwrap_or(id);
+        }
+    }
+
+    pub fn focus_move(&mut self, towards: Move) {
+        if let Some(tab) = self.tabs.get_mut(self.active)
+            && let Some(next) = tab.tree.neighbor(tab.focus, towards)
+        {
+            tab.focus = next;
+            self.pane_rect = tab.tree.rect_of(next).unwrap_or_default();
+        }
+    }
+
+    fn set_focus(&mut self, id: PaneId) {
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.focus = id;
+            self.pane_rect = tab.tree.rect_of(id).unwrap_or_default();
+        }
+    }
+
+    /// Focus the pane under the pointer; returns the previously focused
+    /// pane if focus changed.
+    fn focus_under_pointer(&mut self) -> Option<PaneId> {
+        let (px, py) = self.pointer?;
+        let tab = self.tabs.get(self.active)?;
+        let (id, previous) = (tab.tree.pane_at(px, py)?, tab.focus);
+        (id != previous).then(|| {
+            self.set_focus(id);
+            previous
+        })
+    }
+
+    /// The split direction of the divider under the pointer, for the cursor shape.
+    pub fn divider_hover(&self) -> Option<Dir> {
+        let (px, py) = self.pointer?;
+        if self.palette.is_some() {
+            return None;
+        }
+        self.tabs.get(self.active)?.tree.divider_at(px, py, 3.0 * self.scale).map(|d| d.dir)
     }
 
     pub fn select(&mut self, index: usize) {
@@ -292,20 +415,26 @@ impl Shell {
         }
     }
 
+    /// The session of the focused pane in the active tab.
     pub fn active_session(&mut self) -> Option<&mut Session> {
-        self.tabs.get_mut(self.active).map(|t| &mut t.session)
+        self.tabs.get_mut(self.active).and_then(|t| t.session_mut())
     }
 
-    /// Read output from every tab and drop tabs whose shell exited.
+    /// Read output from every pane and drop panes whose shell exited.
     /// Returns true if anything changed on screen.
     pub fn pump(&mut self) -> bool {
         let mut changed = false;
-        for tab in &mut self.tabs {
-            changed |= tab.session.pump();
+        let mut exited = Vec::new();
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
+            for (id, _, pane) in tab.tree.leaves_mut() {
+                changed |= pane.session.pump();
+                if pane.session.pty.try_wait().ok().flatten().is_some() {
+                    exited.push((index, id));
+                }
+            }
         }
-        let exited: Vec<usize> = self.tabs.iter().enumerate().filter(|(_, t)| t.session.pty.try_wait().ok().flatten().is_some()).map(|(i, _)| i).collect();
-        for i in exited.into_iter().rev() {
-            self.close_tab(i);
+        for (index, id) in exited.into_iter().rev() {
+            self.remove_pane(index, id);
             changed = true;
         }
         changed
@@ -337,6 +466,28 @@ impl Shell {
             MouseAction::Motion => {}
         }
         let left = button == Some(MouseButton::Left);
+
+        // Dragging a divider between panes resizes them.
+        if let Some(split) = self.divider_drag {
+            if let (Some((px, py)), Some(tab)) = (self.pointer, self.tabs.get_mut(self.active)) {
+                tab.tree.drag_divider(split, px, py);
+            }
+            if action == MouseAction::Release && left {
+                self.divider_drag = None;
+            }
+            return false;
+        }
+        if action == MouseAction::Press && self.palette.is_none() && !self.selecting {
+            if left
+                && let Some((px, py)) = self.pointer
+                && let Some(tab) = self.tabs.get(self.active)
+                && let Some(divider) = tab.tree.divider_at(px, py, 3.0 * self.scale)
+            {
+                self.divider_drag = Some(divider.id);
+                return false;
+            }
+            self.focus_under_pointer(); // clicking a pane focuses it
+        }
 
         // A selection drag in progress owns the pointer, even outside the pane.
         if self.selecting {
@@ -376,13 +527,13 @@ impl Shell {
         let (px, py) = self.pointer?;
         let (x, y) = (px - self.pane_rect.x, py - self.pane_rect.y);
         let (m, pad) = (self.painter.glyphs.metrics, (self.padding * self.scale).round());
-        let grid = self.tabs.get(self.active)?.session.grid;
+        let grid = self.tabs.get(self.active)?.session()?.grid;
         let cell = |v: f32, size: f32, count: u16| (((v - pad) / size).floor().max(0.0) as u16).min(count.saturating_sub(1));
         Some(SelectPoint { col: cell(x, m.w, grid.0), row: cell(y, m.h, grid.1), x, y })
     }
 
     fn select_geometry(&self) -> SelectGeometry {
-        let grid = self.tabs.get(self.active).map_or((1, 1), |t| t.session.grid);
+        let grid = self.tabs.get(self.active).and_then(|t| t.session()).map_or((1, 1), |s| s.grid);
         SelectGeometry { columns: grid.0 as u32, cell_width: self.painter.glyphs.metrics.w as u32, padding_left: (self.padding * self.scale).round() as u32, height: self.pane_rect.h.max(1.0) as u32 }
     }
 
@@ -391,7 +542,7 @@ impl Shell {
     }
 
     pub fn selection_text(&self) -> Option<String> {
-        self.tabs.get(self.active)?.session.term.selection_text().filter(|t| !t.is_empty())
+        self.tabs.get(self.active)?.session()?.term.selection_text().filter(|t| !t.is_empty())
     }
 
     pub fn clear_selection(&mut self) {
@@ -425,6 +576,15 @@ impl Shell {
     /// full-screen programs that ask for that, and otherwise scrolls the
     /// scrollback.
     pub fn wheel(&mut self, rows: f32, mod_bits: u16) {
+        // The wheel acts on the pane under the pointer without moving focus.
+        let previous = self.focus_under_pointer();
+        self.wheel_focused(rows, mod_bits);
+        if let Some(id) = previous {
+            self.set_focus(id);
+        }
+    }
+
+    fn wheel_focused(&mut self, rows: f32, mod_bits: u16) {
         let Some((x, y)) = self.pane_pointer() else { return };
         let total = rows + self.wheel_rest;
         let steps = total.trunc();
@@ -478,7 +638,10 @@ impl Shell {
     fn entries(&self, query: &str) -> Vec<Entry> {
         let fixed = [
             ("New tab", "Ctrl+Shift+T", Action::NewTab),
-            ("Close tab", "Ctrl+Shift+W", Action::CloseTab(self.active)),
+            ("Close tab", "", Action::CloseTab(self.active)),
+            ("Split pane right", "Ctrl+Shift+E", Action::SplitRight),
+            ("Split pane down", "Ctrl+Shift+O", Action::SplitDown),
+            ("Close pane", "Ctrl+Shift+W", Action::ClosePane),
             ("Next tab", "Ctrl+Tab", Action::NextTab),
             ("Previous tab", "Ctrl+Shift+Tab", Action::PrevTab),
             (if self.shader_on { "Turn shader effect off" } else { "Turn shader effect on" }, "F12", Action::ToggleShader),
@@ -680,55 +843,88 @@ impl Shell {
         self.chrome.clear();
         let chrome_pointer = if self.palette.is_some() { None } else { self.pointer };
         self.frame = ui::render(&tree, window, chrome_pointer, &mut self.painter.glyphs, &mut self.chrome);
-        let pane_rect = self.frame.slot(ID_PANE).unwrap_or_default();
-        self.pane_rect = pane_rect;
+        let area = self.frame.slot(ID_PANE).unwrap_or_default();
         self.overlay.clear();
 
-        // Scrollbar thumb, shown while there is scrollback to move through.
-        if let Some(sb) = self.tabs.get(self.active).and_then(|t| t.session.term.scrollbar())
-            && sb.total > sb.len
-        {
-            let s = self.scale;
-            let track = pane_rect.h - 8.0 * s;
-            let thumb = (track * sb.len as f32 / sb.total as f32).max(24.0 * s).min(track);
-            let y = pane_rect.y + 4.0 * s + (track - thumb) * sb.offset as f32 / (sb.total - sb.len) as f32;
-            let alpha = if sb.at_bottom() { 0.25 } else { 0.6 };
-            let c = self.theme.text_dim;
-            self.overlay.push(Instance { pos: [pane_rect.x + pane_rect.w - 9.0 * s, y.round()], size: [5.0 * s, thumb.round()], uv_pos: [2.5 * s, 0.0], uv_size: [0.0; 2], color: [c[0], c[1], c[2], alpha], kind: beacon_render::KIND_ROUNDED });
+        // 2. Panes of the active tab: lay them out, fit each grid to its
+        //    rectangle and paint its cells.
+        let s = self.scale;
+        let pad = (self.padding * s).round();
+        let m = self.painter.glyphs.metrics;
+        let chrome = [self.theme.chrome[0], self.theme.chrome[1], self.theme.chrome[2]];
+        let (thumb_color, line_color) = (self.theme.text_dim, self.theme.panel_border);
+        let solid = |r: ui::Rect, color: ui::Color| Instance { pos: [r.x, r.y], size: [r.w, r.h], uv_pos: [0.0; 2], uv_size: [0.0; 2], color, kind: beacon_render::KIND_SOLID };
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.tree.layout(area, s.round().max(1.0));
+            self.pane_rect = tab.tree.rect_of(tab.focus).unwrap_or_default();
+            for divider in tab.tree.dividers() {
+                self.chrome.push(solid(divider.rect, line_color));
+            }
+            let (focus, several) = (tab.focus, tab.tree.len() > 1);
+            for (id, rect, pane) in tab.tree.leaves_mut() {
+                let cols = ((rect.w - 2.0 * pad) / m.w).floor().max(2.0) as u16;
+                let rows = ((rect.h - 2.0 * pad) / m.h).floor().max(1.0) as u16;
+                pane.session.resize((cols, rows), (m.w as u32, m.h as u32));
+                pane.drawn = false;
+                if rect.w >= 1.0
+                    && rect.h >= 1.0
+                    && pane.session.frame.update(&pane.session.term).is_ok()
+                    && let Ok(bg) = self.painter.paint(&mut pane.session.frame, [pad, pad])
+                {
+                    std::mem::swap(&mut pane.instances, &mut self.painter.instances);
+                    pane.clear = bg;
+                    pane.drawn = true;
+                }
+                // Scrollbar thumb, shown while there is scrollback to move through.
+                if let Some(sb) = pane.session.term.scrollbar()
+                    && sb.total > sb.len
+                {
+                    let track = rect.h - 8.0 * s;
+                    let thumb = (track * sb.len as f32 / sb.total as f32).max(24.0 * s).min(track);
+                    let y = rect.y + 4.0 * s + (track - thumb) * sb.offset as f32 / (sb.total - sb.len) as f32;
+                    let alpha = if sb.at_bottom() { 0.25 } else { 0.6 };
+                    self.overlay.push(Instance {
+                        pos: [rect.x + rect.w - 9.0 * s, y.round()],
+                        size: [5.0 * s, thumb.round()],
+                        uv_pos: [2.5 * s, 0.0],
+                        uv_size: [0.0; 2],
+                        color: [thumb_color[0], thumb_color[1], thumb_color[2], alpha],
+                        kind: beacon_render::KIND_ROUNDED,
+                    });
+                }
+                // Panes without keyboard focus are dimmed.
+                if several && id != focus {
+                    self.overlay.push(solid(rect, [chrome[0], chrome[1], chrome[2], 0.35]));
+                }
+            }
         }
         self.overlay_frame = Frame::default();
         if let Some(p) = &self.palette {
             let tree = self.palette_tree(p);
             self.overlay_frame = ui::render(&tree, window, self.pointer, &mut self.painter.glyphs, &mut self.overlay);
         }
-        let pane_size = (pane_rect.w.max(1.0) as u32, pane_rect.h.max(1.0) as u32);
 
-        // 2. Active terminal: fit the grid to the pane and paint its cells.
-        let pad = (self.padding * self.scale).round();
-        let m = self.painter.glyphs.metrics;
-        let chrome = [self.theme.chrome[0], self.theme.chrome[1], self.theme.chrome[2]];
-        let mut clear = chrome;
-        let mut have_pane = false;
+        // 3. GPU: glyphs, one texture per pane, then the window.
+        renderer.upload_atlas(queue, &mut self.painter.glyphs);
+        let mut draws = Vec::new();
         if let Some(tab) = self.tabs.get_mut(self.active) {
-            let cols = ((pane_rect.w - 2.0 * pad) / m.w).floor().max(2.0) as u16;
-            let rows = ((pane_rect.h - 2.0 * pad) / m.h).floor().max(1.0) as u16;
-            tab.session.resize((cols, rows), (m.w as u32, m.h as u32));
-            if tab.session.frame.update(&tab.session.term).is_ok()
-                && let Ok(bg) = self.painter.paint(&mut tab.session.frame, [pad, pad])
-            {
-                clear = bg;
-                have_pane = true;
+            for (_, rect, pane) in tab.tree.leaves_mut() {
+                if !pane.drawn {
+                    continue;
+                }
+                let size = (rect.w.max(1.0) as u32, rect.h.max(1.0) as u32);
+                let surface = pane.surface.get_or_insert_with(|| renderer.create_pane(device, size));
+                renderer.render_pane(device, queue, surface, size, &pane.instances, pane.clear, self.opacity);
+            }
+            for (_, rect, pane) in tab.tree.leaves() {
+                if pane.drawn
+                    && let Some(surface) = &pane.surface
+                {
+                    draws.push(PaneDraw { surface, rect: [rect.x, rect.y, rect.w, rect.h], shader: self.shader_on });
+                }
             }
         }
-
-        // 3. GPU: glyphs, pane texture, then the window.
-        renderer.upload_atlas(queue, &mut self.painter.glyphs);
-        let pane = self.pane.get_or_insert_with(|| renderer.create_pane(device, pane_size));
-        if have_pane {
-            renderer.render_pane(device, queue, pane, pane_size, &self.painter.instances, clear, self.opacity);
-        }
-        let panes = if have_pane { vec![PaneDraw { surface: pane, rect: [pane_rect.x, pane_rect.y, pane_rect.w, pane_rect.h], shader: self.shader_on }] } else { Vec::new() };
-        renderer.compose(device, queue, target, size, &self.chrome, &panes, &self.overlay, time);
+        renderer.compose(device, queue, target, size, &self.chrome, &draws, &self.overlay, time);
     }
 }
 

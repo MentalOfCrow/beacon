@@ -1,0 +1,371 @@
+//! The split-pane tree of one tab: a binary tree whose leaves are panes
+//! and whose inner nodes divide their area in two. Generic over what a
+//! pane holds so the tree logic can be tested without real terminals.
+
+use beacon_ui::Rect;
+
+pub type PaneId = u64;
+
+/// How a split arranges its two halves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dir {
+    /// Side by side: the new pane goes to the right.
+    Right,
+    /// Stacked: the new pane goes below.
+    Down,
+}
+
+/// A direction to move focus in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Move {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+/// Smallest and largest share of a split that one side may take.
+const MIN_RATIO: f32 = 0.1;
+
+enum Node<T> {
+    Leaf { id: PaneId, rect: Rect, item: T },
+    Split { id: u64, dir: Dir, ratio: f32, area: Rect, divider: Rect, a: Box<Node<T>>, b: Box<Node<T>> },
+}
+
+/// A divider between two panes, as laid out in the last [`Tree::layout`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Divider {
+    pub id: u64,
+    pub dir: Dir,
+    pub rect: Rect,
+}
+
+pub struct Tree<T> {
+    root: Option<Node<T>>,
+    next_split: u64,
+}
+
+impl<T> Node<T> {
+    fn layout(&mut self, rect: Rect, gap: f32) {
+        match self {
+            Node::Leaf { rect: r, .. } => *r = rect,
+            Node::Split { dir, ratio, area, divider, a, b, .. } => {
+                *area = rect;
+                match dir {
+                    Dir::Right => {
+                        let first = ((rect.w - gap) * *ratio).round().max(0.0);
+                        *divider = Rect { x: rect.x + first, y: rect.y, w: gap, h: rect.h };
+                        a.layout(Rect { w: first, ..rect }, gap);
+                        b.layout(Rect { x: rect.x + first + gap, w: (rect.w - first - gap).max(0.0), ..rect }, gap);
+                    }
+                    Dir::Down => {
+                        let first = ((rect.h - gap) * *ratio).round().max(0.0);
+                        *divider = Rect { x: rect.x, y: rect.y + first, w: rect.w, h: gap };
+                        a.layout(Rect { h: first, ..rect }, gap);
+                        b.layout(Rect { y: rect.y + first + gap, h: (rect.h - first - gap).max(0.0), ..rect }, gap);
+                    }
+                }
+            }
+        }
+    }
+
+    fn leaves<'a>(&'a self, out: &mut Vec<(PaneId, Rect, &'a T)>) {
+        match self {
+            Node::Leaf { id, rect, item } => out.push((*id, *rect, item)),
+            Node::Split { a, b, .. } => {
+                a.leaves(out);
+                b.leaves(out);
+            }
+        }
+    }
+
+    fn leaves_mut<'a>(&'a mut self, out: &mut Vec<(PaneId, Rect, &'a mut T)>) {
+        match self {
+            Node::Leaf { id, rect, item } => out.push((*id, *rect, item)),
+            Node::Split { a, b, .. } => {
+                a.leaves_mut(out);
+                b.leaves_mut(out);
+            }
+        }
+    }
+
+    fn dividers(&self, out: &mut Vec<Divider>) {
+        if let Node::Split { id, dir, divider, a, b, .. } = self {
+            out.push(Divider { id: *id, dir: *dir, rect: *divider });
+            a.dividers(out);
+            b.dividers(out);
+        }
+    }
+
+    /// Replace leaf `target` with a split holding it and a new leaf.
+    /// Gives `item` back if the target does not exist.
+    fn split(self, target: PaneId, dir: Dir, split_id: u64, new_id: PaneId, item: T) -> (Self, Option<T>) {
+        match self {
+            Node::Leaf { id, rect, item: old } if id == target => {
+                let a = Box::new(Node::Leaf { id, rect, item: old });
+                let b = Box::new(Node::Leaf { id: new_id, rect: Rect::default(), item });
+                (Node::Split { id: split_id, dir, ratio: 0.5, area: rect, divider: Rect::default(), a, b }, None)
+            }
+            leaf @ Node::Leaf { .. } => (leaf, Some(item)),
+            Node::Split { id, dir: d, ratio, area, divider, a, b } => {
+                let (a, item) = a.split(target, dir, split_id, new_id, item);
+                let (b, item) = match item {
+                    Some(item) => b.split(target, dir, split_id, new_id, item),
+                    None => (*b, None),
+                };
+                (Node::Split { id, dir: d, ratio, area, divider, a: Box::new(a), b: Box::new(b) }, item)
+            }
+        }
+    }
+
+    /// Remove leaf `target`; its sibling takes over the parent's area.
+    fn remove(self, target: PaneId) -> (Option<Self>, Option<T>) {
+        match self {
+            Node::Leaf { id, item, .. } if id == target => (None, Some(item)),
+            leaf @ Node::Leaf { .. } => (Some(leaf), None),
+            Node::Split { id, dir, ratio, area, divider, a, b } => {
+                let (a, removed) = a.remove(target);
+                let Some(a) = a else { return (Some(*b), removed) };
+                if removed.is_some() {
+                    return (Some(Node::Split { id, dir, ratio, area, divider, a: Box::new(a), b }), removed);
+                }
+                let (b, removed) = b.remove(target);
+                match b {
+                    Some(b) => (Some(Node::Split { id, dir, ratio, area, divider, a: Box::new(a), b: Box::new(b) }), removed),
+                    None => (Some(a), removed),
+                }
+            }
+        }
+    }
+
+    fn set_ratio(&mut self, split: u64, x: f32, y: f32) -> bool {
+        match self {
+            Node::Leaf { .. } => false,
+            Node::Split { id, dir, ratio, area, a, b, .. } => {
+                if *id == split {
+                    let share = match dir {
+                        Dir::Right => (x - area.x) / area.w.max(1.0),
+                        Dir::Down => (y - area.y) / area.h.max(1.0),
+                    };
+                    *ratio = share.clamp(MIN_RATIO, 1.0 - MIN_RATIO);
+                    true
+                } else {
+                    a.set_ratio(split, x, y) || b.set_ratio(split, x, y)
+                }
+            }
+        }
+    }
+}
+
+impl<T> Tree<T> {
+    pub fn new(id: PaneId, item: T) -> Self {
+        Tree { root: Some(Node::Leaf { id, rect: Rect::default(), item }), next_split: 1 }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.root.is_none()
+    }
+
+    /// Assign every pane its rectangle inside `rect`, with `gap` pixels
+    /// between neighbours.
+    pub fn layout(&mut self, rect: Rect, gap: f32) {
+        if let Some(root) = &mut self.root {
+            root.layout(rect, gap);
+        }
+    }
+
+    /// Panes in reading order with their rectangles from the last layout.
+    pub fn leaves(&self) -> Vec<(PaneId, Rect, &T)> {
+        let mut out = Vec::new();
+        if let Some(root) = &self.root {
+            root.leaves(&mut out);
+        }
+        out
+    }
+
+    pub fn leaves_mut(&mut self) -> Vec<(PaneId, Rect, &mut T)> {
+        let mut out = Vec::new();
+        if let Some(root) = &mut self.root {
+            root.leaves_mut(&mut out);
+        }
+        out
+    }
+
+    pub fn len(&self) -> usize {
+        self.leaves().len()
+    }
+
+    pub fn get(&self, id: PaneId) -> Option<&T> {
+        self.leaves().into_iter().find(|(i, ..)| *i == id).map(|(.., item)| item)
+    }
+
+    pub fn get_mut(&mut self, id: PaneId) -> Option<&mut T> {
+        self.leaves_mut().into_iter().find(|(i, ..)| *i == id).map(|(.., item)| item)
+    }
+
+    pub fn rect_of(&self, id: PaneId) -> Option<Rect> {
+        self.leaves().into_iter().find(|(i, ..)| *i == id).map(|(_, rect, _)| rect)
+    }
+
+    pub fn first(&self) -> Option<PaneId> {
+        self.leaves().first().map(|(id, ..)| *id)
+    }
+
+    pub fn dividers(&self) -> Vec<Divider> {
+        let mut out = Vec::new();
+        if let Some(root) = &self.root {
+            root.dividers(&mut out);
+        }
+        out
+    }
+
+    /// Split pane `target`, putting a new pane `new_id` beside or below
+    /// it. Gives `item` back if `target` does not exist.
+    pub fn split(&mut self, target: PaneId, dir: Dir, new_id: PaneId, item: T) -> Result<(), T> {
+        let Some(root) = self.root.take() else { return Err(item) };
+        let (root, rejected) = root.split(target, dir, self.next_split, new_id, item);
+        self.root = Some(root);
+        self.next_split += 1;
+        rejected.map_or(Ok(()), Err)
+    }
+
+    /// Remove a pane and return what it held.
+    pub fn remove(&mut self, id: PaneId) -> Option<T> {
+        let (root, removed) = self.root.take()?.remove(id);
+        self.root = root;
+        removed
+    }
+
+    /// The pane containing a point.
+    pub fn pane_at(&self, x: f32, y: f32) -> Option<PaneId> {
+        self.leaves().into_iter().find(|(_, r, _)| r.contains(x, y)).map(|(id, ..)| id)
+    }
+
+    /// The divider within `slop` pixels of a point.
+    pub fn divider_at(&self, x: f32, y: f32, slop: f32) -> Option<Divider> {
+        self.dividers().into_iter().find(|d| Rect { x: d.rect.x - slop, y: d.rect.y - slop, w: d.rect.w + 2.0 * slop, h: d.rect.h + 2.0 * slop }.contains(x, y))
+    }
+
+    /// Move a divider so it passes through the point.
+    pub fn drag_divider(&mut self, split: u64, x: f32, y: f32) {
+        if let Some(root) = &mut self.root {
+            root.set_ratio(split, x, y);
+        }
+    }
+
+    /// The nearest pane in a direction from pane `from`, preferring one
+    /// that lines up with it.
+    pub fn neighbor(&self, from: PaneId, towards: Move) -> Option<PaneId> {
+        let cur = self.rect_of(from)?;
+        let (cx, cy) = (cur.x + cur.w / 2.0, cur.y + cur.h / 2.0);
+        self.leaves()
+            .into_iter()
+            .filter(|(id, ..)| *id != from)
+            .filter_map(|(id, r, _)| {
+                // Distance along the direction, and how far off-axis the candidate is.
+                let (ahead, off) = match towards {
+                    Move::Left => (cur.x - (r.x + r.w), axis_gap(cy, r.y, r.h)),
+                    Move::Right => (r.x - (cur.x + cur.w), axis_gap(cy, r.y, r.h)),
+                    Move::Up => (cur.y - (r.y + r.h), axis_gap(cx, r.x, r.w)),
+                    Move::Down => (r.y - (cur.y + cur.h), axis_gap(cx, r.x, r.w)),
+                };
+                (ahead >= -0.5).then_some((id, ahead + off * 4.0))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(id, _)| id)
+    }
+}
+
+/// How far `at` lies outside the span starting at `start` with length `len`.
+fn axis_gap(at: f32, start: f32, len: f32) -> f32 {
+    if at < start {
+        start - at
+    } else if at > start + len {
+        at - (start + len)
+    } else {
+        0.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const AREA: Rect = Rect { x: 0.0, y: 0.0, w: 801.0, h: 601.0 };
+
+    /// 1 | 2
+    ///   | -
+    ///   | 3
+    fn three() -> Tree<&'static str> {
+        let mut t = Tree::new(1, "one");
+        t.split(1, Dir::Right, 2, "two").unwrap();
+        t.split(2, Dir::Down, 3, "three").unwrap();
+        t.layout(AREA, 1.0);
+        t
+    }
+
+    #[test]
+    fn splitting_divides_the_area_with_a_gap() {
+        let t = three();
+        assert_eq!(t.rect_of(1), Some(Rect { x: 0.0, y: 0.0, w: 400.0, h: 601.0 }));
+        assert_eq!(t.rect_of(2), Some(Rect { x: 401.0, y: 0.0, w: 400.0, h: 300.0 }));
+        assert_eq!(t.rect_of(3), Some(Rect { x: 401.0, y: 301.0, w: 400.0, h: 300.0 }));
+        assert_eq!(t.leaves().iter().map(|l| l.0).collect::<Vec<_>>(), [1, 2, 3]);
+        assert_eq!(t.dividers().len(), 2);
+    }
+
+    #[test]
+    fn splitting_a_missing_pane_returns_the_item() {
+        let mut t = three();
+        assert_eq!(t.split(99, Dir::Right, 4, "four"), Err("four"));
+        assert_eq!(t.len(), 3);
+    }
+
+    #[test]
+    fn removing_a_pane_gives_its_space_to_the_sibling() {
+        let mut t = three();
+        assert_eq!(t.remove(2), Some("two"));
+        t.layout(AREA, 1.0);
+        assert_eq!(t.rect_of(3), Some(Rect { x: 401.0, y: 0.0, w: 400.0, h: 601.0 }));
+        assert_eq!(t.remove(1), Some("one"));
+        t.layout(AREA, 1.0);
+        assert_eq!(t.rect_of(3), Some(AREA));
+        assert_eq!(t.remove(3), Some("three"));
+        assert!(t.is_empty());
+        assert_eq!(t.remove(3), None);
+    }
+
+    #[test]
+    fn points_map_to_panes_and_dividers() {
+        let t = three();
+        assert_eq!(t.pane_at(10.0, 10.0), Some(1));
+        assert_eq!(t.pane_at(700.0, 500.0), Some(3));
+        assert_eq!(t.pane_at(400.5, 10.0), None, "the gap belongs to no pane");
+        assert_eq!(t.divider_at(402.0, 100.0, 4.0).map(|d| d.dir), Some(Dir::Right));
+        assert_eq!(t.divider_at(600.0, 298.0, 4.0).map(|d| d.dir), Some(Dir::Down));
+        assert_eq!(t.divider_at(200.0, 300.0, 4.0), None);
+    }
+
+    #[test]
+    fn focus_moves_to_the_pane_in_that_direction() {
+        let t = three();
+        assert_eq!(t.neighbor(1, Move::Right), Some(2), "prefers the pane level with the top half");
+        assert_eq!(t.neighbor(2, Move::Down), Some(3));
+        assert_eq!(t.neighbor(3, Move::Up), Some(2));
+        assert_eq!(t.neighbor(3, Move::Left), Some(1));
+        assert_eq!(t.neighbor(1, Move::Left), None);
+        assert_eq!(t.neighbor(2, Move::Up), None);
+    }
+
+    #[test]
+    fn dragging_a_divider_changes_the_ratio_within_limits() {
+        let mut t = three();
+        let d = t.divider_at(400.5, 100.0, 2.0).unwrap();
+        t.drag_divider(d.id, 200.0, 0.0);
+        t.layout(AREA, 1.0);
+        assert_eq!(t.rect_of(1).unwrap().w, 200.0);
+        t.drag_divider(d.id, 5.0, 0.0);
+        t.layout(AREA, 1.0);
+        assert_eq!(t.rect_of(1).unwrap().w, 80.0, "a pane keeps at least a tenth");
+    }
+}
