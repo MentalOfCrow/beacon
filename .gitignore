@@ -1,0 +1,4 @@
+/target
+# libghostty-vt: keep the release tarballs, ignore unpacked trees and build output
+/vendor/libghostty-vt/libghostty-vt-*/
+/vendor/libghostty-vt/install/

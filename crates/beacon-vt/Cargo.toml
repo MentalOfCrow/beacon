@@ -1,0 +1,11 @@
+[package]
+name = "beacon-vt"
+description = "Safe wrapper over libghostty-vt"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+beacon-vt-sys.workspace = true

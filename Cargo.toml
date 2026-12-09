@@ -1,0 +1,20 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.96"
+license = "LicenseRef-Proprietary"
+publish = false
+
+[workspace.dependencies]
+beacon-vt-sys = { path = "crates/beacon-vt-sys" }
+beacon-vt = { path = "crates/beacon-vt" }
+beacon-pty = { path = "crates/beacon-pty" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+debug = "line-tables-only"

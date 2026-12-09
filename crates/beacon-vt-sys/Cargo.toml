@@ -1,0 +1,18 @@
+[package]
+name = "beacon-vt-sys"
+description = "Raw FFI bindings to libghostty-vt (statically linked)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+links = "ghostty-vt"
+build = "build.rs"
+
+[features]
+# Regenerate src/bindings.rs from the C headers. Needs libclang
+# (set LIBCLANG_PATH). Normal builds use the checked-in file.
+regen = ["dep:bindgen"]
+
+[build-dependencies]
+bindgen = { version = "0.72", optional = true }

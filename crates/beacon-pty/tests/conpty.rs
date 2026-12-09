@@ -1,0 +1,64 @@
+//! End-to-end: real shell → ConPTY → libghostty-vt.
+#![cfg(windows)]
+
+use beacon_pty::{Pty, SpawnOptions};
+use beacon_vt::Terminal;
+use std::{io::{Read, Write}, sync::mpsc, thread, time::{Duration, Instant}};
+
+fn opts(cmd: &str) -> SpawnOptions {
+    SpawnOptions { command_line: cmd.into(), cwd: None, env: vec![("BEACON_TEST".into(), "marker-42".into())], cols: 80, rows: 24 }
+}
+
+fn pump(mut reader: Box<dyn Read + Send>) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut buf = [0u8; 65536];
+        while let Ok(n) = reader.read(&mut buf) {
+            if n == 0 || tx.send(buf[..n].to_vec()).is_err() { break; }
+        }
+    });
+    rx
+}
+
+/// Feed output into the terminal until `pred` holds or we time out.
+fn feed_until(rx: &mpsc::Receiver<Vec<u8>>, term: &mut Terminal, pred: impl Fn(&str) -> bool) -> String {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let text = term.plain_text().unwrap();
+        if pred(&text) || Instant::now() > deadline { return text; }
+        if let Ok(chunk) = rx.recv_timeout(Duration::from_millis(100)) { term.write(&chunk); }
+    }
+}
+
+#[test]
+fn runs_command_and_captures_output() {
+    let mut pty = Pty::spawn(&opts("cmd.exe /d /c echo hello-from-conpty & echo %BEACON_TEST%")).unwrap();
+    let rx = pump(pty.take_reader().unwrap());
+    let mut term = Terminal::new(80, 24).unwrap();
+    let text = feed_until(&rx, &mut term, |t| t.contains("marker-42"));
+    assert!(text.contains("hello-from-conpty"), "screen was: {text:?}");
+    assert!(text.contains("marker-42"), "screen was: {text:?}");
+    assert_eq!(pty.wait().unwrap(), 0);
+}
+
+#[test]
+fn interactive_input_and_resize() {
+    let mut pty = Pty::spawn(&opts("cmd.exe /d /q /k prompt $G")).unwrap();
+    let rx = pump(pty.take_reader().unwrap());
+    let mut w = pty.take_writer().unwrap();
+    let mut term = Terminal::new(80, 24).unwrap();
+    feed_until(&rx, &mut term, |t| t.contains('>'));
+
+    w.write_all(b"echo typed-%BEACON_TEST%\r").unwrap();
+    let text = feed_until(&rx, &mut term, |t| t.contains("typed-marker-42"));
+    assert!(text.contains("typed-marker-42"), "screen was: {text:?}");
+
+    pty.resize(100, 30).unwrap();
+    term.resize(100, 30, 0, 0).unwrap();
+    w.write_all(b"mode con\r").unwrap();
+    let text = feed_until(&rx, &mut term, |t| t.contains("100"));
+    assert!(text.contains("100"), "screen was: {text:?}");
+
+    w.write_all(b"exit 7\r").unwrap();
+    assert_eq!(pty.wait().unwrap(), 7);
+}
