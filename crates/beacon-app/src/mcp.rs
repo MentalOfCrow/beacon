@@ -275,7 +275,7 @@ mod tests {
 
     #[test]
     fn the_protocol_is_answered_without_a_daemon() {
-        let mut s = Server::new(format!(r"\\.\pipe\beacon-mcp-none-{}", std::process::id()), None, "cmd.exe".into(), "cmd.exe".into());
+        let mut s = Server::new(crate::testing::pipe("mcp-none"), None, "cmd.exe".into(), "cmd.exe".into());
         let hello = s.handle(&json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-03-26", "capabilities": {} } })).unwrap();
         assert_eq!(hello["result"]["protocolVersion"], "2025-03-26", "the caller's revision when known");
         assert_eq!(hello["result"]["serverInfo"]["name"], "beacon");
@@ -300,7 +300,7 @@ mod tests {
 
     #[test]
     fn messages_are_served_a_line_at_a_time() {
-        let mut s = Server::new(format!(r"\\.\pipe\beacon-mcp-lines-{}", std::process::id()), None, "cmd.exe".into(), "cmd.exe".into());
+        let mut s = Server::new(crate::testing::pipe("mcp-lines"), None, "cmd.exe".into(), "cmd.exe".into());
         let input = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\nnot json\n";
         let mut out = Vec::new();
         s.serve(input.as_bytes(), &mut out).unwrap();
@@ -312,12 +312,12 @@ mod tests {
 
     #[test]
     fn tools_work_a_real_daemon() {
-        let pipe = format!(r"\\.\pipe\beacon-mcp-test-{}", std::process::id());
+        let pipe = crate::testing::pipe("mcp-test");
         let daemon = {
             let pipe = pipe.clone();
             std::thread::spawn(move || beacon_mux::daemon::run(&pipe))
         };
-        let mut s = Server::new(pipe, None, "cmd.exe /d /q /k prompt $G".into(), "cmd.exe".into());
+        let mut s = Server::new(pipe, None, crate::testing::SHELL.into(), "cmd.exe".into());
         let mut call = |name: &str, arguments: Value| {
             let answer = s.handle(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": arguments } })).unwrap();
             let (text, failed) = text_of(&answer);
@@ -341,13 +341,13 @@ mod tests {
         assert_eq!((listed[0]["id"].as_u64(), listed.as_array().unwrap().len()), (Some(pane), 1));
         assert!(listed[0]["status"].is_string());
 
-        assert!(!call("send_input", json!({ "pane": pane, "text": "echo mcp-%OS%-marker", "enter": true })).1);
-        let (shown, failed) = call("wait_for", json!({ "pane": pane, "text": "mcp-Windows_NT-marker", "timeout_seconds": 10 }));
+        assert!(!call("send_input", json!({ "pane": pane, "text": crate::testing::SAY, "enter": true })).1);
+        let (shown, failed) = call("wait_for", json!({ "pane": pane, "text": crate::testing::SAID, "timeout_seconds": 10 }));
         assert!(!failed && shown.starts_with("status: "), "{shown}");
         let (idle, failed) = call("wait_for", json!({ "pane": pane, "timeout_seconds": 10 }));
         assert!(!failed && idle.starts_with("status: idle"), "{idle}");
         let (text, failed) = call("read_pane", json!({ "pane": pane, "lines": 3 }));
-        assert!(!failed && text.contains("mcp-Windows_NT-marker") && text.lines().count() <= 3, "{text}");
+        assert!(!failed && text.contains(crate::testing::SAID) && text.lines().count() <= 3, "{text}");
 
         // Mistakes come back as failed results the caller can read.
         let (text, failed) = call("wait_for", json!({ "pane": pane, "text": "never-shown", "timeout_seconds": 0.2 }));

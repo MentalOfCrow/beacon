@@ -1,7 +1,7 @@
 # Beacon roadmap
 
 Beacon is a terminal built on libghostty, with its own interface drawn on
-winit and wgpu. Windows comes first; macOS and Linux follow. It is a closed
+winit and wgpu. Windows comes first; Linux runs, and macOS follows. It is a closed
 commercial product, so every dependency is permissively licensed and every
 theme and shader is written for Beacon.
 
@@ -10,7 +10,8 @@ Version 0.4.0, December 2026.
 ## Done
 
 ### Terminal
-- libghostty-vt 1.0 for the terminal itself, ConPTY for the shells.
+- libghostty-vt 1.0 for the terminal itself; ConPTY for the shells on
+  Windows, a pseudo-terminal from `openpty` on Linux.
 - Tabs and split panes, resized by dragging, with inactive panes dimmed.
 - Scrollback search with a find bar, and links opened with Ctrl+click
   (OSC 8 links and plain web and mail addresses).
@@ -64,8 +65,11 @@ Version 0.4.0, December 2026.
 ## Later
 
 - Packaging and an installer for Windows, with updates. Put off for now.
-- macOS and Linux: windowing, native text (Core Text, and FreeType with
-  HarfBuzz), translucency and blur on each.
+- macOS: windowing, native text (Core Text), translucency and blur.
+- Linux, which runs with the session daemon on a Unix socket and icons
+  from a font built in: native text (FreeType with HarfBuzz) and
+  sub-pixel text, blur behind a translucent window, and the
+  attention sound.
 - Shell integration for bash, zsh, fish and nushell, and prompt marks to
   jump between commands.
 - Images in the terminal (Kitty graphics), once libghostty offers them to

@@ -1,5 +1,4 @@
-//! End-to-end: real shell → ConPTY → libghostty-vt.
-#![cfg(windows)]
+//! End-to-end: real shell → pseudo-terminal → libghostty-vt.
 
 use beacon_pty::{Pty, SpawnOptions};
 use beacon_vt::Terminal;
@@ -7,6 +6,24 @@ use std::{io::{Read, Write}, sync::mpsc, thread, time::{Duration, Instant}};
 
 fn opts(cmd: &str) -> SpawnOptions {
     SpawnOptions { command_line: cmd.into(), cwd: None, env: vec![("BEACON_TEST".into(), "marker-42".into())], cols: 80, rows: 24 }
+}
+
+/// The command lines and input of each test, in the platform's own shell.
+#[cfg(windows)]
+mod sh {
+    pub const ECHO: &str = "cmd.exe /d /c echo hello-from-pty & echo %BEACON_TEST%";
+    pub const INTERACTIVE: &str = "cmd.exe /d /q /k prompt $G";
+    pub const PROMPT: char = '>';
+    pub const TYPED: &[u8] = b"echo typed-%BEACON_TEST%\r";
+    pub const SIZE: &[u8] = b"mode con\r";
+}
+#[cfg(unix)]
+mod sh {
+    pub const ECHO: &str = "sh -c 'echo hello-from-pty; echo $BEACON_TEST'";
+    pub const INTERACTIVE: &str = "env PS1=$ sh";
+    pub const PROMPT: char = '$';
+    pub const TYPED: &[u8] = b"echo typed-$BEACON_TEST\r";
+    pub const SIZE: &[u8] = b"stty size\r";
 }
 
 fn pump(mut reader: Box<dyn Read + Send>) -> mpsc::Receiver<Vec<u8>> {
@@ -32,30 +49,30 @@ fn feed_until(rx: &mpsc::Receiver<Vec<u8>>, term: &mut Terminal, pred: impl Fn(&
 
 #[test]
 fn runs_command_and_captures_output() {
-    let mut pty = Pty::spawn(&opts("cmd.exe /d /c echo hello-from-conpty & echo %BEACON_TEST%")).unwrap();
+    let mut pty = Pty::spawn(&opts(sh::ECHO)).unwrap();
     let rx = pump(pty.take_reader().unwrap());
     let mut term = Terminal::new(80, 24).unwrap();
     let text = feed_until(&rx, &mut term, |t| t.contains("marker-42"));
-    assert!(text.contains("hello-from-conpty"), "screen was: {text:?}");
+    assert!(text.contains("hello-from-pty"), "screen was: {text:?}");
     assert!(text.contains("marker-42"), "screen was: {text:?}");
     assert_eq!(pty.wait().unwrap(), 0);
 }
 
 #[test]
 fn interactive_input_and_resize() {
-    let mut pty = Pty::spawn(&opts("cmd.exe /d /q /k prompt $G")).unwrap();
+    let mut pty = Pty::spawn(&opts(sh::INTERACTIVE)).unwrap();
     let rx = pump(pty.take_reader().unwrap());
     let mut w = pty.take_writer().unwrap();
     let mut term = Terminal::new(80, 24).unwrap();
-    feed_until(&rx, &mut term, |t| t.contains('>'));
+    feed_until(&rx, &mut term, |t| t.contains(sh::PROMPT));
 
-    w.write_all(b"echo typed-%BEACON_TEST%\r").unwrap();
+    w.write_all(sh::TYPED).unwrap();
     let text = feed_until(&rx, &mut term, |t| t.contains("typed-marker-42"));
     assert!(text.contains("typed-marker-42"), "screen was: {text:?}");
 
     pty.resize(100, 30).unwrap();
     term.resize(100, 30, 0, 0).unwrap();
-    w.write_all(b"mode con\r").unwrap();
+    w.write_all(sh::SIZE).unwrap();
     let text = feed_until(&rx, &mut term, |t| t.contains("100"));
     assert!(text.contains("100"), "screen was: {text:?}");
 

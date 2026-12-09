@@ -37,12 +37,13 @@ mod effects;
 mod integration;
 mod keymap;
 mod keys;
-#[cfg(windows)]
 mod mcp;
 mod panes;
 mod profiles;
 mod settings;
 mod shell;
+#[cfg(test)]
+mod testing;
 mod theme;
 
 use beacon_render::Renderer;
@@ -769,6 +770,14 @@ impl ApplicationHandler<()> for App {
             }
             desc.backend_options.dx12.presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual;
         }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            // The name the desktop knows the program by: that of the entry
+            // `cargo xtask install` writes, whose icon the window then gets.
+            // It is the application id on Wayland and the class on X11.
+            use winit::platform::wayland::WindowAttributesExtWayland;
+            attrs = attrs.with_name("beacon", "beacon");
+        }
         let window = Arc::new(el.create_window(attrs).unwrap());
         window.set_ime_allowed(true);
         let instance = wgpu::Instance::new(desc);
@@ -1161,19 +1170,16 @@ fn main() {
         std::process::exit(ctl::run(&args[1..], &shell));
     }
     // Start an agent in its own worktree, in a pane of the session daemon.
-    #[cfg(windows)]
     if args.first().is_some_and(|a| a == "agent") {
         let config = Config::read(None).unwrap_or_default();
         std::process::exit(agent::run(&args[1..], &config));
     }
     // For agents: the same operations as tools, over standard input and output.
-    #[cfg(windows)]
     if args.first().is_some_and(|a| a == "mcp") {
         let config = Config::read(None).unwrap_or_default();
         std::process::exit(mcp::run(&args[1..], &config.shell, &config.agent.command));
     }
     // End every shell the session daemon holds; the daemon then ends too.
-    #[cfg(windows)]
     if args.iter().any(|a| a == "--end-sessions") {
         let pipe = flag(&args, "--pipe").unwrap_or_else(beacon_mux::default_pipe);
         match beacon_mux::Client::connect(&pipe, None, Arc::new(|| {})) {
@@ -1192,7 +1198,6 @@ fn main() {
         }
         return;
     }
-    #[cfg(windows)]
     if args.iter().any(|a| a == "--daemon") {
         let pipe = flag(&args, "--pipe").unwrap_or_else(beacon_mux::default_pipe);
         if let Err(e) = beacon_mux::daemon::run(&pipe) {

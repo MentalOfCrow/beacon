@@ -11,13 +11,15 @@ mod windows;
 #[cfg(windows)]
 use windows as imp;
 
-#[cfg(not(windows))]
-compile_error!("beacon-pty: Unix backend not implemented yet (planned: openpty)");
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+use unix as imp;
 
 /// What to run and how big the terminal is.
 #[derive(Debug, Clone)]
 pub struct SpawnOptions {
-    /// Full command line, e.g. `pwsh.exe -NoLogo`.
+    /// Full command line, e.g. `pwsh.exe -NoLogo` or `bash -l`.
     pub command_line: String,
     /// Working directory; `None` inherits ours.
     pub cwd: Option<std::path::PathBuf>,

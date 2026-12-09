@@ -4,7 +4,9 @@
 //! Two kinds of text share the atlas: terminal cells (one grapheme, fixed
 //! cell metrics) and UI text runs (a whole string in a proportional font).
 
-use crate::{Instance, KIND_COLOR, KIND_LCD, KIND_MASK, sprites};
+#[cfg(windows)]
+use crate::KIND_LCD;
+use crate::{Instance, KIND_COLOR, KIND_MASK, sprites};
 use cosmic_text::{Attrs, Buffer, CacheKey, Family, FontSystem, Metrics, Shaping, Style, SwashCache, SwashContent, Weight};
 use std::collections::HashMap;
 
@@ -59,10 +61,33 @@ impl Fonts {
         } else if cfg!(target_os = "macos") {
             Fonts { mono: "Menlo".into(), ui: "Helvetica Neue".into(), icons: "Apple Symbols".into(), line_height: 1.3 }
         } else {
-            Fonts { mono: "DejaVu Sans Mono".into(), ui: "DejaVu Sans".into(), icons: "DejaVu Sans".into(), line_height: 1.3 }
+            Fonts { mono: "DejaVu Sans Mono".into(), ui: "DejaVu Sans".into(), icons: BUILT_IN_ICONS.into(), line_height: 1.3 }
         }
     }
+
+    /// These families where they are installed. In place of one that is
+    /// not: the system's own choice of its kind, or the first installed
+    /// of the families commonly there; for icons, the font built in.
+    fn installed(mut self, db: &cosmic_text::fontdb::Database) -> Self {
+        let has = |name: &str| db.faces().any(|face| face.families.iter().any(|(family, _)| family.eq_ignore_ascii_case(name)));
+        let pick = |wanted: &mut String, generic: Family, common: &[&str]| {
+            if !has(wanted)
+                && let Some(found) = std::iter::once(db.family_name(&generic)).chain(common.iter().copied()).find(|name| has(name))
+            {
+                *wanted = found.to_string();
+            }
+        };
+        pick(&mut self.mono, Family::Monospace, &["Cascadia Mono", "Consolas", "Menlo", "Noto Sans Mono", "DejaVu Sans Mono", "Liberation Mono"]);
+        pick(&mut self.ui, Family::SansSerif, &["Segoe UI", "Helvetica Neue", "Noto Sans", "Cantarell", "DejaVu Sans", "Liberation Sans"]);
+        pick(&mut self.icons, Family::Name(BUILT_IN_ICONS), &[]);
+        self
+    }
 }
+
+/// The icons the program draws, for where the system has no font with
+/// them: see `assets/icons`.
+const BUILT_IN_ICONS: &str = "Beacon Icons";
+const BUILT_IN_ICONS_FONT: &[u8] = include_bytes!("../../../assets/icons/beacon-icons.ttf");
 
 /// The locale name the font fallback list understands for `locale`.
 fn han_locale(locale: &str) -> String {
@@ -144,6 +169,8 @@ impl Glyphs {
             let (_, db) = fonts.into_locale_and_db();
             fonts = FontSystem::new_with_locale_and_db(wanted, db);
         }
+        fonts.db_mut().load_font_data(BUILT_IN_ICONS_FONT.to_vec());
+        let families = families.installed(fonts.db());
         let cell_h = (font_px * families.line_height.clamp(1.0, 2.0)).round();
         let mut buf = Buffer::new(&mut fonts, Metrics::new(font_px, cell_h));
         buf.set_text("M", &Attrs::new().family(Family::Name(&families.mono)), Shaping::Advanced, None);

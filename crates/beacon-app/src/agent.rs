@@ -126,7 +126,6 @@ pub fn prepare(dir: &Path, name: &str, base: Option<&str>) -> Result<(Place, boo
 /// Start the agent `name` for the repository `dir` is in, as a pane of
 /// the session daemon at `pipe` (started if it is not running).
 /// Returns the pane, the place, and whether the worktree was made now.
-#[cfg(windows)]
 pub fn start(pipe: &str, dir: &Path, name: &str, base: Option<&str>, command: &str) -> Result<(u64, Place, bool), String> {
     let (at, made) = prepare(dir, name, base)?;
     let launch = std::env::current_exe().ok().map(|program| beacon_mux::Launch { program, args: vec!["--daemon".into(), "--pipe".into(), pipe.to_string()] });
@@ -136,7 +135,6 @@ pub fn start(pipe: &str, dir: &Path, name: &str, base: Option<&str>, command: &s
 }
 
 /// Run `beacon agent`; `args` are the words after `agent`. Returns the exit code.
-#[cfg(windows)]
 pub fn run(args: &[String], config: &crate::config::Config) -> i32 {
     const USAGE: &str = "usage: beacon agent <name> [--repo directory] [--base branch-or-commit] [--command \"command line\"] [--pipe name]";
     let flag = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();

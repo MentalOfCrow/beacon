@@ -1,10 +1,30 @@
 //! End to end: a real daemon, real shells, clients that come and go.
-#![cfg(windows)]
 
 use beacon_mux::{Client, Event};
 use beacon_vt::{Status, Terminal};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// A pipe of the test's own, a shell that prompts, and what to type into
+/// it to learn its directory and to ring the bell.
+#[cfg(windows)]
+mod os {
+    pub fn pipe() -> String {
+        format!(r"\\.\pipe\beacon-mux-test-{}", std::process::id())
+    }
+    pub const SHELL: &str = "cmd.exe /d /q /k prompt $G";
+    pub const WHERE: &[u8] = b"cd\r";
+    pub const BELL: &[u8] = b"echo \x07\r";
+}
+#[cfg(unix)]
+mod os {
+    pub fn pipe() -> String {
+        std::env::temp_dir().join(format!("beacon-mux-test-{}.sock", std::process::id())).display().to_string()
+    }
+    pub const SHELL: &str = "env PS1=$ sh";
+    pub const WHERE: &[u8] = b"pwd\r";
+    pub const BELL: &[u8] = b"printf '\\a'\r";
+}
 
 /// Connect as a script would: not a window, seeing every session.
 fn connect(pipe: &str) -> Client {
@@ -42,7 +62,7 @@ fn until(client: &Client, term: &mut Terminal, pane: u64, needle: &str) {
 
 #[test]
 fn shells_outlive_their_clients() {
-    let pipe = format!(r"\\.\pipe\beacon-mux-test-{}", std::process::id());
+    let pipe = os::pipe();
     let daemon = {
         let pipe = pipe.clone();
         std::thread::spawn(move || beacon_mux::daemon::run(&pipe))
@@ -52,7 +72,7 @@ fn shells_outlive_their_clients() {
     let mut first = window(&pipe, beacon_mux::ATTACH_AUTO);
     assert!(first.panes.is_empty() && first.layout.is_empty());
     assert_eq!(first.session, "1", "the first window gets a session of its own");
-    let req = first.spawn("cmd.exe /d /q /k prompt $G", 80, 24);
+    let req = first.spawn(os::SHELL, 80, 24);
     let pane = loop {
         match first.wait(Duration::from_secs(10)).expect("an answer to spawn") {
             Event::Spawned { req: r, pane } if r == req => break pane,
@@ -95,7 +115,7 @@ fn shells_outlive_their_clients() {
     assert!(script.read(pane).unwrap().contains("second-marker"));
     assert!(script.read(pane + 100).is_err(), "no such pane");
     let home = std::env::temp_dir().canonicalize().unwrap().display().to_string().trim_start_matches(r"\\?\").to_string();
-    let extra = script.spawn_wait_in("cmd.exe /d /q /k prompt $G", 60, 10, &home, "helper").unwrap();
+    let extra = script.spawn_wait_in(os::SHELL, 60, 10, &home, "helper").unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         match second.wait(Duration::from_millis(200)) {
@@ -108,7 +128,7 @@ fn shells_outlive_their_clients() {
     assert_eq!((listed[1].label.as_str(), listed[1].cwd.as_str()), ("helper", home.as_str()));
     assert_eq!((listed[0].label.as_str(), listed[0].cwd.as_str()), ("", ""));
     // The named pane really started in its directory.
-    script.input(extra, b"cd\r");
+    script.input(extra, os::WHERE);
     let deadline = Instant::now() + Duration::from_secs(10);
     while !script.read(extra).unwrap().to_lowercase().contains(&home.to_lowercase()) {
         assert!(Instant::now() < deadline, "the pane is not in {home}: {:?}", script.read(extra));
@@ -119,7 +139,7 @@ fn shells_outlive_their_clients() {
     // a new one, with nothing in it and nothing of the first's to see.
     let mut other = window(&pipe, beacon_mux::ATTACH_AUTO);
     assert_eq!((other.session.as_str(), other.panes.len(), other.layout.len()), ("2", 0, 0));
-    let theirs = other.spawn_wait("cmd.exe /d /q /k prompt $G", 70, 20).unwrap();
+    let theirs = other.spawn_wait(os::SHELL, 70, 20).unwrap();
     other.set_layout(b"their tab");
     assert_eq!(other.list().unwrap().iter().map(|p| p.id).collect::<Vec<_>>(), vec![theirs], "a window sees its own session");
     assert_eq!(second.list().unwrap().iter().map(|p| p.id).collect::<Vec<_>>(), vec![pane, extra]);
@@ -138,7 +158,7 @@ fn shells_outlive_their_clients() {
         }
     }
     // A script starts a pane in a session by name; only that session's window hears.
-    let sent = script.spawn_wait_to("cmd.exe /d /q /k prompt $G", 50, 12, "", "", "work").unwrap();
+    let sent = script.spawn_wait_to(os::SHELL, 50, 12, "", "", "work").unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         match other.wait(Duration::from_millis(200)) {
@@ -173,7 +193,7 @@ fn shells_outlive_their_clients() {
     // Status: a bell makes the pane wait for the user, and everyone is
     // told; input ends the wait, and the pane then goes quiet.
     let status_of = |c: &mut Client, id| c.list().unwrap().into_iter().find(|p| p.id == id).unwrap().status;
-    script.input(extra, b"echo \x07\r");
+    script.input(extra, os::BELL);
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         match second.wait(Duration::from_millis(200)) {

@@ -2,7 +2,9 @@
 //!
 //!   cargo xtask install [--dir <directory>]
 //!       Build Beacon in release mode and copy it to `~/.local/bin`
-//!       (or the directory given).
+//!       (or the directory given). On Linux, also give the desktop an
+//!       entry for it, with its icon, so that it is among the
+//!       applications.
 //!
 //!   cargo xtask icon
 //!       Draw the development icon again into `assets/icon`.
@@ -43,6 +45,62 @@ fn replace(from: &Path, to: &Path) -> std::io::Result<Option<PathBuf>> {
     Ok(Some(aside))
 }
 
+/// One argument of a desktop entry's `Exec` line, quoted by its rules.
+fn exec_quote(arg: &str) -> String {
+    let mut out = String::from("\"");
+    for c in arg.chars() {
+        // Escaped for the command line, and the backslash once more for
+        // being in a string of the file; a percent sign starts a field code.
+        match c {
+            '"' | '`' | '$' => out.extend(['\\', '\\', c]),
+            '\\' => out.push_str("\\\\\\\\"),
+            '%' => out.push_str("%%"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// The desktop entry for the program at `program`.
+fn desktop_entry(program: &Path) -> String {
+    let program = program.to_string_lossy();
+    format!(
+        "[Desktop Entry]\nType=Application\nName=Beacon\nGenericName=Terminal\nComment=A terminal with tabs, panes and sessions that outlive the window\nTryExec={program}\nExec={}\nIcon={APP_ID}\nTerminal=false\nCategories=System;TerminalEmulator;\nKeywords=shell;prompt;command;commandline;\nStartupNotify=true\nStartupWMClass={APP_ID}\n",
+        exec_quote(&program)
+    )
+}
+
+/// What the desktop knows the program by: the name of its entry and of
+/// its icon, and the application id its windows carry.
+const APP_ID: &str = "beacon";
+
+/// Sizes of the icon given to the desktop: those drawn by `cargo xtask
+/// icon` that an icon theme has a place for.
+const DESKTOP_ICONS: [u32; 2] = [32, 256];
+
+/// Put the entry and icons for `program` where the desktop looks for a
+/// user's own applications. Returns what was written.
+fn install_desktop(root: &Path, program: &Path) -> Result<Vec<PathBuf>, String> {
+    let data = env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()).map(PathBuf::from).or_else(|| home().map(|h| h.join(".local").join("share"))).ok_or("cannot find the home directory")?;
+    let write = |to: PathBuf, bytes: &[u8]| -> Result<PathBuf, String> {
+        let folder = to.parent().unwrap_or(&to);
+        fs::create_dir_all(folder).map_err(|e| format!("could not create {}: {e}", folder.display()))?;
+        fs::write(&to, bytes).map_err(|e| format!("could not write {}: {e}", to.display()))?;
+        Ok(to)
+    };
+    let mut written = Vec::new();
+    for size in DESKTOP_ICONS {
+        let from = root.join("assets").join("icon").join(format!("beacon-{size}.png"));
+        let image = fs::read(&from).map_err(|e| format!("could not read {}: {e}", from.display()))?;
+        written.push(write(data.join("icons").join("hicolor").join(format!("{size}x{size}")).join("apps").join(format!("{APP_ID}.png")), &image)?);
+    }
+    // An absolute path: the desktop may not have the directory on its PATH.
+    let program = program.canonicalize().map_err(|e| format!("could not find {}: {e}", program.display()))?;
+    written.push(write(data.join("applications").join(format!("{APP_ID}.desktop")), desktop_entry(&program).as_bytes())?);
+    Ok(written)
+}
+
 fn install(dir: Option<PathBuf>) -> Result<(), String> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().ok_or("cannot find the workspace")?.to_path_buf();
     let dir = match dir {
@@ -67,6 +125,11 @@ fn install(dir: Option<PathBuf>) -> Result<(), String> {
     let aside = replace(&built, &dest).map_err(|e| format!("could not write {}: {e}", dest.display()))?;
 
     println!("installed {}", dest.display());
+    if cfg!(all(unix, not(target_os = "macos"))) {
+        for file in install_desktop(&root, &dest)? {
+            println!("installed {}", file.display());
+        }
+    }
     if let Some(aside) = aside {
         println!("note: the previous copy was in use and was moved to {}; a running Beacon or session daemon keeps using it until restarted (`beacon --end-sessions` ends the daemon's shells)", aside.display());
     }
@@ -96,5 +159,19 @@ fn main() -> ExitCode {
             eprintln!("xtask: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_desktop_entry_runs_the_program_wherever_it_is() {
+        assert_eq!(exec_quote("/home/me/.local/bin/beacon"), "\"/home/me/.local/bin/beacon\"");
+        assert_eq!(exec_quote(r#"/opt/my $apps/100%/a"b\c"#), r#""/opt/my \\$apps/100%%/a\\"b\\\\c""#);
+        let entry = desktop_entry(Path::new("/opt/my apps/beacon"));
+        assert!(entry.contains("\nExec=\"/opt/my apps/beacon\"\n") && entry.contains("\nTryExec=/opt/my apps/beacon\n"), "{entry}");
+        assert!(entry.contains("\nIcon=beacon\n") && entry.contains("\nStartupWMClass=beacon\n"), "{entry}");
     }
 }

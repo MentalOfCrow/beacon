@@ -3,20 +3,22 @@
 //! its shells running; the next window finds them, with their screens
 //! and scrollback, where they were.
 //!
-//! Windows only for now: the transport is a named pipe. A Unix socket
-//! transport is to come with the Unix PTY.
-
-#![cfg(windows)]
+//! The transport is a named pipe on Windows and a Unix socket elsewhere;
+//! either way its name is called the pipe.
 
 pub mod client;
 pub mod daemon;
 pub mod protocol;
+#[cfg(unix)]
+mod unix;
+#[cfg(windows)]
+mod windows;
+
+#[cfg(unix)]
+use unix as os;
+#[cfg(windows)]
+use windows as os;
 
 pub use client::{Client, Event, Launch, PaneHandle};
+pub use os::default_pipe;
 pub use protocol::{ATTACH_AUTO, ATTACH_NEW, PaneId, PaneInfo, SessionInfo};
-
-/// The pipe the current user's daemon listens on.
-pub fn default_pipe() -> String {
-    let user: String = std::env::var("USERNAME").unwrap_or_default().chars().filter(|c| c.is_alphanumeric()).collect();
-    format!(r"\\.\pipe\beacon-mux-v{}-{user}", protocol::VERSION)
-}

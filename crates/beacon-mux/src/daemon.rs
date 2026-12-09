@@ -2,13 +2,13 @@
 //! they keep running when no window is open, and any number of clients
 //! can look at and type into them.
 
+use crate::os::Listener;
 use crate::protocol::{ATTACH_AUTO, ATTACH_NEW, ClientMsg, PaneId, PaneInfo, ServerMsg, SessionInfo, VERSION, read_frame, write_frame};
 use beacon_pty::{Pty, SpawnOptions};
 use beacon_vt::{Status, Terminal, status::Tracker};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::time::{Duration, Instant};
-use tokio::net::windows::named_pipe::ServerOptions;
 use tokio::sync::mpsc;
 
 /// How long a daemon nobody has connected to waits before giving up.
@@ -332,17 +332,18 @@ impl Daemon {
     }
 }
 
-/// Serve clients on the named pipe `pipe` until there is nothing left to
+/// Serve clients on the pipe `pipe` until there is nothing left to
 /// serve: no shells and no clients. Fails at once if another daemon
 /// already owns the pipe.
 pub async fn serve(pipe: &str) -> io::Result<()> {
-    let mut server = ServerOptions::new().first_pipe_instance(true).create(pipe)?;
+    let mut server = Listener::bind(pipe)?;
     let (events, mut inbox) = mpsc::unbounded_channel();
     let mut d = Daemon { panes: HashMap::new(), clients: HashMap::new(), sessions: Vec::new(), windows: HashMap::new(), next_session: 1, leaves: 0, next_pane: 1, scrollback: 10_000, events: events.clone() };
     let (mut next_client, mut served) = (1u64, false);
     let started = Instant::now();
-    // ConPTY does not close its output when the shell exits, so watch the
-    // children and close their pseudo-consoles; the readers then finish.
+    // A pseudo-terminal does not always close its output when the shell
+    // exits (ConPTY never does; elsewhere a program left running keeps it
+    // open), so watch the children and close theirs; the readers then finish.
     let mut tick = tokio::time::interval(Duration::from_millis(100));
 
     loop {
@@ -355,9 +356,8 @@ pub async fn serve(pipe: &str) -> io::Result<()> {
                 }
                 d.sync_status(); // busy panes go idle as time passes
             }
-            connected = server.connect() => {
-                connected?;
-                let stream = std::mem::replace(&mut server, ServerOptions::new().create(pipe)?);
+            connected = server.accept() => {
+                let stream = connected?;
                 let (mut r, mut w) = tokio::io::split(stream);
                 let id = next_client;
                 next_client += 1;

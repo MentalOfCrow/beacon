@@ -1,12 +1,12 @@
 //! The client side: a connection to the daemon that a window (or a test,
 //! or a script) drives with plain calls and reads events from.
 
+use crate::os;
 use crate::protocol::{ClientMsg, PaneId, PaneInfo, ServerMsg, SessionInfo, VERSION, read_frame, write_frame};
 use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
-use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
 use tokio::sync::mpsc as async_mpsc;
 
 /// How to start the daemon when none is running.
@@ -83,62 +83,11 @@ pub struct Client {
     pub started_daemon: bool,
 }
 
-/// Quote one argument the way the Windows command-line rules expect.
-fn quote(arg: &str) -> String {
-    let mut out = String::from("\"");
-    let mut backslashes = 0;
-    for c in arg.chars() {
-        match c {
-            '\\' => backslashes += 1,
-            '"' => {
-                out.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
-                backslashes = 0;
-                out.push('"');
-                continue;
-            }
-            _ => {
-                out.extend(std::iter::repeat_n('\\', backslashes));
-                backslashes = 0;
-            }
-        }
-        if c != '\\' {
-            out.push(c);
-        }
-    }
-    out.extend(std::iter::repeat_n('\\', backslashes * 2));
-    out.push('"');
-    out
-}
-
-/// Start the daemon as a process of its own: no console, and none of
-/// our handles, so it does not keep the terminal or pipes of whoever
-/// started this program open after we are gone.
-fn start_detached(launch: &Launch) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CreateProcessW, DETACHED_PROCESS, PROCESS_INFORMATION, STARTUPINFOW};
-    let program: Vec<u16> = launch.program.as_os_str().encode_wide().chain([0]).collect();
-    let line = std::iter::once(quote(&launch.program.to_string_lossy())).chain(launch.args.iter().map(|a| quote(a))).collect::<Vec<_>>().join(" ");
-    let mut line: Vec<u16> = line.encode_utf16().chain([0]).collect();
-    // SAFETY: every pointer is to a buffer that lives across the call,
-    // and the two handles we are given back are closed exactly once.
-    unsafe {
-        let startup = STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOW>() as u32, ..std::mem::zeroed() };
-        let mut info: PROCESS_INFORMATION = std::mem::zeroed();
-        if CreateProcessW(program.as_ptr(), line.as_mut_ptr(), std::ptr::null(), std::ptr::null(), 0, DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP, std::ptr::null(), std::ptr::null(), &startup, &mut info) == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        CloseHandle(info.hThread);
-        CloseHandle(info.hProcess);
-    }
-    Ok(())
-}
-
-async fn open(pipe: &str, launch: Option<&Launch>) -> io::Result<(NamedPipeClient, bool)> {
+async fn open(pipe: &str, launch: Option<&Launch>) -> io::Result<(os::ClientStream, bool)> {
     let mut started = false;
     let mut missing = 0;
     for _ in 0..200 {
-        match ClientOptions::new().open(pipe) {
+        match os::connect(pipe).await {
             Ok(c) => return Ok((c, started)),
             // A running daemon has no pipe to offer for a moment each time
             // it takes a connection, so one miss does not mean it is gone.
@@ -146,7 +95,7 @@ async fn open(pipe: &str, launch: Option<&Launch>) -> io::Result<(NamedPipeClien
                 missing += 1;
                 match launch {
                     Some(launch) if missing >= 3 => {
-                        start_detached(launch)?;
+                        os::start_detached(launch)?;
                         started = true;
                     }
                     Some(_) => {}
@@ -395,18 +344,5 @@ impl Client {
     pub fn wait(&self, timeout: Duration) -> Option<Event> {
         let waiting = self.backlog.borrow_mut().pop_front();
         waiting.or_else(|| self.events.recv_timeout(timeout).ok())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::quote;
-
-    #[test]
-    fn arguments_are_quoted_for_windows() {
-        assert_eq!(quote("--daemon"), r#""--daemon""#);
-        assert_eq!(quote(r"\\.\pipe\beacon mux"), r#""\\.\pipe\beacon mux""#);
-        assert_eq!(quote(r"C:\dir\"), r#""C:\dir\\""#, "a trailing backslash must not escape the quote");
-        assert_eq!(quote(r#"say "hi""#), r#""say \"hi\"""#);
     }
 }

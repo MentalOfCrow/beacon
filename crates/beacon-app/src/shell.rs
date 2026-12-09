@@ -403,6 +403,23 @@ struct Find {
     fresh: bool,
 }
 
+/// Hand a web address, a file or a folder to the program the system
+/// opens such things with. Not through a command line: an address can
+/// hold anything.
+fn open_with_system(what: impl AsRef<std::ffi::OsStr>) -> std::io::Result<()> {
+    let mut command = if cfg!(windows) {
+        let mut command = std::process::Command::new("rundll32.exe");
+        command.arg("url.dll,FileProtocolHandler");
+        command
+    } else {
+        std::process::Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" })
+    };
+    let mut child = command.arg(what).stdin(std::process::Stdio::null()).spawn()?;
+    // Collect it when it ends, so that it does not linger as a zombie.
+    thread::spawn(move || child.wait());
+    Ok(())
+}
+
 /// Whether Beacon will open `uri`: web and mail addresses only, and
 /// nothing that would not survive being handed to another program whole.
 fn openable(uri: &str) -> bool {
@@ -1443,8 +1460,7 @@ impl Shell {
         if !openable(uri) {
             return self.notify(&format!("Beacon opens web and mail links only, not this one:\n{uri}"), false);
         }
-        // Not through a command line: an address can hold anything.
-        if let Err(e) = std::process::Command::new("rundll32.exe").arg("url.dll,FileProtocolHandler").arg(uri).spawn() {
+        if let Err(e) = open_with_system(uri) {
             self.notify(&format!("Could not open {uri}: {e}"), true);
         }
     }
@@ -1708,7 +1724,7 @@ impl Shell {
             } else {
                 let folder = file.parent().unwrap_or(file);
                 let _ = std::fs::create_dir_all(folder);
-                std::process::Command::new(if cfg!(windows) { "explorer.exe" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" }).arg(folder).spawn().map(drop)
+                open_with_system(folder)
             };
             if let Err(e) = shown {
                 self.notify(&format!("Could not open the folder of {}: {e}", self.config_file), true);
@@ -2335,6 +2351,7 @@ mod tests {
     }
 
     /// A shell started as a tab reports where it is, and where it goes.
+    #[cfg(windows)]
     fn follows(shell_cmd: &str, cd: &str) {
         use std::time::{Duration, Instant};
         let config = crate::config::Config { shell: shell_cmd.into(), ..Default::default() };
@@ -2360,11 +2377,13 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn cmd_reports_its_directory() {
         follows("cmd.exe", "cd /d");
     }
 
     #[test]
+    #[cfg(windows)]
     fn powershell_reports_its_directory() {
         follows("powershell.exe -NoLogo -NoProfile", "cd");
     }
@@ -2384,7 +2403,7 @@ mod tests {
 
     /// A window on the daemon at `pipe`, as the program opens one.
     fn window(pipe: &str, attach: &str) -> super::Shell {
-        let config = crate::config::Config { shell: "cmd.exe /d /q /k prompt $G".into(), ..Default::default() };
+        let config = crate::config::Config { shell: crate::testing::SHELL.into(), ..Default::default() };
         let mut shell = super::Shell::new(&config, 1.0, std::sync::Arc::new(|| {}));
         shell.attach = attach.into();
         shell.connect_sessions(pipe, beacon_mux::Launch { program: "no-such-program".into(), args: Vec::new() });
@@ -2397,7 +2416,7 @@ mod tests {
     #[test]
     fn each_window_gets_a_session_and_can_go_to_another() {
         use std::time::{Duration, Instant};
-        let pipe = format!(r"\\.\pipe\beacon-shell-test-{}", std::process::id());
+        let pipe = crate::testing::pipe("shell-test");
         let daemon = {
             let pipe = pipe.clone();
             std::thread::spawn(move || beacon_mux::daemon::run(&pipe))
