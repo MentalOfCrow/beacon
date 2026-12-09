@@ -32,6 +32,49 @@ const ID_PALETTE: Id = 8;
 const ID_TAB: Id = 1_000;
 const ID_TAB_CLOSE: Id = 2_000_000;
 const ID_PALETTE_ITEM: Id = 3_000_000;
+const ID_NOTICE: Id = 4_000_000;
+
+/// A message shown in a corner of the window for a while.
+struct Notice {
+    lines: Vec<String>,
+    error: bool,
+    born: std::time::Instant,
+}
+
+impl Notice {
+    fn expired(&self) -> bool {
+        self.born.elapsed() >= std::time::Duration::from_secs(if self.error { 12 } else { 3 })
+    }
+}
+
+/// Break `text` into lines no wider than `max` pixels, at spaces where
+/// possible. Line breaks and indentation in the text are kept.
+fn wrap(glyphs: &mut beacon_render::Glyphs, text: &str, font: Font, px: f32, max: f32) -> Vec<String> {
+    let mut out = Vec::new();
+    for paragraph in text.lines() {
+        let mut line = String::new();
+        for word in paragraph.split_inclusive(' ') {
+            if !line.trim().is_empty() && glyphs.measure(format!("{line}{}", word.trim_end()).as_str(), font, px, false).0 > max {
+                out.push(std::mem::take(&mut line).trim_end().to_string());
+            }
+            line.push_str(word);
+            // A single word wider than the line is cut where it must be.
+            while glyphs.measure(line.trim_end(), font, px, false).0 > max {
+                let mut cut = line.trim_end().len();
+                while cut > 0 && glyphs.measure(&line[..cut], font, px, false).0 > max {
+                    cut = line[..cut].char_indices().next_back().map_or(0, |(i, _)| i);
+                }
+                if cut == 0 {
+                    break;
+                }
+                let rest = line.split_off(cut);
+                out.push(std::mem::replace(&mut line, rest));
+            }
+        }
+        out.push(line.trim_end().to_string());
+    }
+    out
+}
 
 /// Something the user asked for, by click, shortcut or palette.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -39,6 +82,7 @@ pub enum Action {
     NewTab,
     SelectTab(usize),
     CloseTab(usize),
+    DismissNotice(usize),
     /// Close the tab that is showing.
     CloseCurrentTab,
     Copy,
@@ -231,6 +275,8 @@ pub struct Shell {
     pub painter: Painter,
     pub theme: Theme,
     pub palette: Option<Palette>,
+    notices: Vec<Notice>,
+    notice_frame: Frame,
     /// Shortcut text shown beside palette commands, by action.
     pub hints: std::collections::HashMap<Action, String>,
     chrome: Vec<Instance>,
@@ -279,6 +325,8 @@ impl Shell {
             painter,
             theme,
             palette: None,
+            notices: Vec::new(),
+            notice_frame: Frame::default(),
             hints: Default::default(),
             chrome: Vec::new(),
             overlay: Vec::new(),
@@ -329,6 +377,46 @@ impl Shell {
         }
     }
 
+    /// Show a message in the corner of the window: errors for a while,
+    /// other messages briefly. Clicking one dismisses it.
+    pub fn notify(&mut self, text: &str, error: bool) {
+        let s = self.scale;
+        let room = (self.notice_width() - 46.0 * s).max(40.0 * s);
+        let font = if error { Font::Mono } else { Font::Ui };
+        let mut lines = wrap(&mut self.painter.glyphs, text, font, 12.0 * s, room);
+        if lines.len() > 12 {
+            lines.truncate(12);
+            lines.push("\u{2026}".into());
+        }
+        self.notices.push(Notice { lines, error, born: std::time::Instant::now() });
+        if self.notices.len() > 4 {
+            self.notices.remove(0);
+        }
+    }
+
+    pub fn dismiss_notice(&mut self, index: usize) {
+        if index < self.notices.len() {
+            self.notices.remove(index);
+        }
+    }
+
+    fn notice_width(&self) -> f32 {
+        let s = self.scale;
+        let window = if self.size.0 == 0 { 1100.0 * s } else { self.size.0 as f32 };
+        (460.0 * s).min(window - 32.0 * s).max(120.0 * s)
+    }
+
+    fn notices_tree(&self) -> El {
+        let (s, t) = (self.scale, &self.theme);
+        let cards = self.notices.iter().enumerate().map(|(i, n)| {
+            let font = if n.error { Font::Mono } else { Font::Ui };
+            let lines = ui::col().gap(3.0 * s).children(n.lines.iter().map(|l| ui::text(if l.is_empty() { " " } else { l.as_str() }, 12.0 * s, t.text).font(font)));
+            let dot = El::default().w(8.0 * s).h(8.0 * s).radius(4.0 * s).bg(if n.error { t.danger } else { t.accent });
+            ui::row().id(ID_NOTICE + i as Id).w(self.notice_width()).pad(14.0 * s, 12.0 * s).gap(12.0 * s).bg(t.panel).hover_bg(t.hover).radius(8.0 * s).border(1.0, t.panel_border).child(dot).child(lines)
+        });
+        ui::col().pad(16.0 * s, 16.0 * s).child(ui::spacer()).child(ui::row().child(ui::spacer()).child(ui::col().gap(8.0 * s).children(cards)))
+    }
+
     fn spawn_pane(&mut self, cmd: Option<&str>) -> Option<(PaneId, PaneState)> {
         let grid = self.tabs.get(self.active).and_then(|t| t.session()).map_or((80, 24), |s| s.grid);
         match Session::spawn(cmd.unwrap_or(&self.default_cmd), grid, &self.theme, self.wake.clone()) {
@@ -339,6 +427,7 @@ impl Shell {
             }
             Err(e) => {
                 eprintln!("beacon: could not start shell: {e}");
+                self.notify(&format!("Could not start the shell: {e}"), true);
                 None
             }
         }
@@ -590,6 +679,12 @@ impl Shell {
     /// pointer above or below the pane, scroll and extend the selection.
     /// Returns true if another frame is wanted soon.
     pub fn tick(&mut self) -> bool {
+        let showing = !self.notices.is_empty();
+        self.notices.retain(|n| !n.expired());
+        self.tick_selection() || showing
+    }
+
+    fn tick_selection(&mut self) -> bool {
         if !self.selecting {
             return false;
         }
@@ -740,6 +835,9 @@ impl Shell {
     /// The action under a point, from the last rendered frame. While the
     /// palette is open it is modal: the chrome behind it does not respond.
     pub fn action_at(&self, x: f32, y: f32) -> Option<Action> {
+        if let Some(id) = self.notice_frame.hit(x, y).filter(|id| *id >= ID_NOTICE) {
+            return Some(Action::DismissNotice((id - ID_NOTICE) as usize));
+        }
         if let Some(p) = &self.palette {
             return match self.overlay_frame.hit(x, y)? {
                 ID_SCRIM => Some(Action::TogglePalette),
@@ -945,6 +1043,11 @@ impl Shell {
         if let Some(p) = &self.palette {
             let tree = self.palette_tree(p);
             self.overlay_frame = ui::render(&tree, window, self.pointer, &mut self.painter.glyphs, &mut self.overlay);
+        }
+        self.notice_frame = Frame::default();
+        if !self.notices.is_empty() {
+            let tree = self.notices_tree();
+            self.notice_frame = ui::render(&tree, window, self.pointer, &mut self.painter.glyphs, &mut self.overlay);
         }
 
         // 3. GPU: glyphs, one texture per pane, then the window.

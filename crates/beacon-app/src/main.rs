@@ -61,15 +61,13 @@ async fn device(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>) 
 
 /// Compile the configured shader file, if any. Problems are reported and
 /// the effect in use stays in place.
-fn load_shader(config: &Config, device: &wgpu::Device, renderer: &mut Renderer) {
+fn load_shader(config: &Config, device: &wgpu::Device, renderer: &mut Renderer) -> Option<String> {
     let Some(path) = config.shader_path() else {
         let _ = renderer.set_custom_shader(device, None);
-        return;
+        return None;
     };
     let result = std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|source| renderer.set_custom_shader(device, Some(&source)));
-    if let Err(e) = result {
-        eprintln!("beacon: shader {}: {e}\nbeacon: the effect is unchanged", path.display());
-    }
+    result.err().map(|e| format!("Shader {}\n{e}\nThe effect is unchanged.", path.display()))
 }
 
 // ---------------------------------------------------------------- headless
@@ -85,6 +83,10 @@ struct SnapshotArgs {
     feed: Option<Vec<u8>>,
     /// Open the command palette with this query typed in.
     palette: Option<String>,
+    /// Also show an informational notice.
+    notice: bool,
+    /// Startup problems, shown as notices.
+    problems: Vec<String>,
     /// Rows to scroll up into the scrollback before the final frame.
     scroll: isize,
     /// Select from one viewport cell to another: col, row, col, row.
@@ -100,7 +102,9 @@ fn snapshot(a: SnapshotArgs) {
     let (adapter, device, queue) = pollster::block_on(device(&instance, None));
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let mut renderer = Renderer::new(&device, format);
-    load_shader(&a.config, &device, &mut renderer);
+    if let Some(problem) = load_shader(&a.config, &device, &mut renderer) {
+        eprintln!("beacon: {problem}");
+    }
     let mut shell = Shell::new(&a.config, 1.0, Arc::new(|| {}));
     shell.hints = Keymap::new(&a.config.keys).0.hints();
     shell.new_tab(None);
@@ -166,6 +170,12 @@ fn snapshot(a: SnapshotArgs) {
         s.term.select_drag(at(c2, r2, 9.0), geometry, false);
         s.term.select_release(at(c2, r2, 9.0));
         println!("selected: {:?}", s.term.selection_text());
+    }
+    for problem in &a.problems {
+        shell.notify(problem, true);
+    }
+    if a.notice {
+        shell.notify("Settings reloaded", false);
     }
     if let Some(query) = &a.palette {
         shell.toggle_palette();
@@ -236,6 +246,8 @@ struct App {
     /// Files the watcher thread checks, and its signal that one changed.
     watched: Arc<Mutex<Vec<PathBuf>>>,
     reload: Arc<AtomicBool>,
+    /// Problems found before there was a window to show them in.
+    problems: Vec<String>,
     proxy: EventLoopProxy<()>,
     config: Config,
     keymap: Keymap,
@@ -340,32 +352,42 @@ impl App {
     fn reload_config(&mut self) {
         let mut config = match Config::read(flag(&self.args, "--config").as_deref().map(Path::new)) {
             Ok(config) => config,
-            Err(e) => {
-                eprintln!("beacon: {e}\nbeacon: keeping the current settings");
-                return;
-            }
+            Err(e) => return self.report(&format!("{e}\nKeeping the current settings."), true),
         };
         apply_flags(&mut config, &self.args);
-        let (keymap, problems) = Keymap::new(&config.keys);
-        for problem in problems {
-            eprintln!("beacon: {problem}");
-        }
+        let (keymap, mut problems) = Keymap::new(&config.keys);
         self.keymap = keymap;
         let (old, new) = (&self.config.window, &config.window);
         if old.translucent() != new.translucent() || std::mem::discriminant(&old.backdrop) != std::mem::discriminant(&new.backdrop) {
-            eprintln!("beacon: changing window.backdrop, or between an opaque and a translucent window, takes effect after a restart");
+            problems.push("Changing window.backdrop, or between an opaque and a translucent window, takes effect after a restart.".into());
         }
         if let Some(g) = &mut self.gfx {
-            load_shader(&config, &g.device, &mut g.renderer);
+            problems.extend(load_shader(&config, &g.device, &mut g.renderer));
             g.shell.apply_config(&config, config.font != self.config.font);
             if g.config.alpha_mode != wgpu::CompositeAlphaMode::PreMultiplied {
                 g.shell.opacity = 1.0; // this window was created opaque
             }
             g.shell.hints = self.keymap.hints();
-            g.window.request_redraw();
         }
         *self.watched.lock().unwrap() = watched_files(&config, &self.args);
         self.config = config;
+        if problems.is_empty() {
+            self.report("Settings reloaded", false);
+        }
+        for problem in problems {
+            self.report(&problem, true);
+        }
+    }
+
+    /// Tell the user something: in the window, and errors on the console too.
+    fn report(&mut self, text: &str, error: bool) {
+        if error {
+            eprintln!("beacon: {text}");
+        }
+        if let Some(g) = &mut self.gfx {
+            g.shell.notify(text, error);
+            g.window.request_redraw();
+        }
     }
 
     fn perform(&mut self, el: &ActiveEventLoop, action: Action) {
@@ -385,6 +407,7 @@ impl App {
             Action::FocusPane(towards) => g.shell.focus_move(towards),
             Action::SelectTab(i) => g.shell.select(i),
             Action::CloseTab(i) => g.shell.close_tab(i),
+            Action::DismissNotice(i) => g.shell.dismiss_notice(i),
             Action::CloseCurrentTab => g.shell.close_tab(g.shell.active),
             Action::Copy => {
                 if let Some(text) = g.shell.selection_text() {
@@ -479,7 +502,7 @@ impl ApplicationHandler<()> for App {
         surface.configure(&device, &config);
 
         let mut renderer = Renderer::new(&device, format);
-        load_shader(&self.config, &device, &mut renderer);
+        let shader_problem = load_shader(&self.config, &device, &mut renderer);
         let proxy = self.proxy.clone();
         let mut shell = Shell::new(
             &self.config,
@@ -491,6 +514,10 @@ impl ApplicationHandler<()> for App {
         shell.opacity = opacity;
         shell.hints = self.keymap.hints();
         shell.new_tab(None);
+        for problem in std::mem::take(&mut self.problems).into_iter().chain(shader_problem) {
+            eprintln!("beacon: {problem}");
+            shell.notify(&problem, true);
+        }
         self.gfx = Some(Gfx { window, surface, config, device, queue, renderer, shell });
     }
 
@@ -716,12 +743,14 @@ fn main() {
         return;
     }
     // The file first, then command-line flags on top of it.
-    let mut config = Config::load(flag(&args, "--config").as_deref().map(Path::new));
+    let mut problems = Vec::new();
+    let mut config = Config::read(flag(&args, "--config").as_deref().map(Path::new)).unwrap_or_else(|e| {
+        problems.push(format!("{e}\nUsing the default settings."));
+        Config::default()
+    });
     apply_flags(&mut config, &args);
-    let (keymap, problems) = Keymap::new(&config.keys);
-    for problem in problems {
-        eprintln!("beacon: {problem}");
-    }
+    let (keymap, key_problems) = Keymap::new(&config.keys);
+    problems.extend(key_problems);
     let backend = get("--backend").map(|s| match s.as_str() {
         "vulkan" => wgpu::Backends::VULKAN,
         "dx12" => wgpu::Backends::DX12,
@@ -729,6 +758,9 @@ fn main() {
     });
 
     if let Some(path) = get("--snapshot") {
+        for problem in &problems {
+            eprintln!("beacon: {problem}");
+        }
         snapshot(SnapshotArgs {
             path,
             wait: Duration::from_millis(get("--wait-ms").and_then(|s| s.parse().ok()).unwrap_or(1500)),
@@ -738,6 +770,8 @@ fn main() {
             hover: get("--hover").and_then(|s| pair(s, ',')),
             feed: get("--feed").map(|p| std::fs::read(p).expect("read --feed file")),
             palette: get("--palette"),
+            notice: args.iter().any(|a| a == "--notice"),
+            problems: problems.clone(),
             scroll: get("--scroll").and_then(|s| s.parse().ok()).unwrap_or(0),
             split: get("--split").unwrap_or_default(),
             select: get("--select").and_then(|s| {
@@ -769,7 +803,7 @@ fn main() {
             }
         });
     }
-    let mut app = App { args: args.clone(), watched, reload, proxy: event_loop.create_proxy(), config, keymap, backend, position: get("--pos").and_then(|s| s.split_once(',').map(|(x, y)| (x.parse().unwrap(), y.parse().unwrap()))), gfx: None, modifiers: ModifiersState::empty(), last_title_click: None, started: Instant::now() };
+    let mut app = App { args: args.clone(), watched, reload, problems, proxy: event_loop.create_proxy(), config, keymap, backend, position: get("--pos").and_then(|s| s.split_once(',').map(|(x, y)| (x.parse().unwrap(), y.parse().unwrap()))), gfx: None, modifiers: ModifiersState::empty(), last_title_click: None, started: Instant::now() };
     event_loop.run_app(&mut app).unwrap();
 }
 

@@ -152,14 +152,6 @@ impl Config {
         Ok(config)
     }
 
-    /// Read the settings file, falling back to defaults on any problem.
-    pub fn load(explicit: Option<&Path>) -> Config {
-        Self::read(explicit).unwrap_or_else(|e| {
-            eprintln!("beacon: {e}\nbeacon: using defaults");
-            Config::default()
-        })
-    }
-
     /// The custom shader file, with `~` expanded and relative paths taken
     /// from the config file's directory.
     pub fn shader_path(&self) -> Option<PathBuf> {
