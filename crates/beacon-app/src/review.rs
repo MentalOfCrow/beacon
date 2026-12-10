@@ -42,6 +42,12 @@ pub struct Line {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Report {
     pub branch: String,
+    /// The branch the main checkout is on, which a merge would go into.
+    pub into: String,
+    /// Whether this is the main checkout itself, not a worktree beside it.
+    pub main: bool,
+    /// Files with changes that are not committed, new ones among them.
+    pub uncommitted: usize,
     /// The commit the changes are counted from, shortened.
     pub base: String,
     pub counts: Counts,
@@ -68,6 +74,10 @@ fn gather(dir: &Path) -> Result<Report, String> {
     let repo = repository(dir)?;
     let branch = git(dir, &["rev-parse", "--abbrev-ref", "HEAD"])?;
     let main = git(&repo, &["rev-parse", "HEAD"])?;
+    let into = git(&repo, &["rev-parse", "--abbrev-ref", "HEAD"])?;
+    let top = git(dir, &["rev-parse", "--show-toplevel"])?;
+    let home = Path::new(&top).canonicalize().is_ok_and(|top| repo.canonicalize().is_ok_and(|repo| repo == top));
+    let uncommitted = git(dir, &["status", "--porcelain"])?.lines().count();
     let base = git(dir, &["merge-base", "HEAD", &main])?;
     let commits = git(dir, &["rev-list", "--count", &format!("{base}..HEAD")])?.parse().unwrap_or(0);
     let mut counts = Counts { commits, ..Counts::default() };
@@ -98,7 +108,7 @@ fn gather(dir: &Path) -> Result<Report, String> {
         lines.truncate(MOST_LINES);
         lines.push(line(Kind::Note, format!("{more} more lines are not shown.")));
     }
-    Ok(Report { branch, base: base.chars().take(8).collect(), counts, lines, problem: None })
+    Ok(Report { branch, into, main: home, uncommitted, base: base.chars().take(8).collect(), counts, lines, problem: None })
 }
 
 /// The lines of `git diff`'s output worth showing, each with its kind.
@@ -191,6 +201,8 @@ mod tests {
         let got = report(&at.path);
         assert_eq!(got.problem, None);
         assert_eq!(got.counts, Counts { files: 2, added: 4, removed: 1, commits: 1 });
+        assert_eq!((got.uncommitted, got.main, report(&repo).main), (2, false, true));
+        assert_eq!(got.into, git(&repo, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap());
         let texts: Vec<&str> = got.lines.iter().map(|l| l.text.as_str()).collect();
         assert!(texts.contains(&"-two") && texts.contains(&"+2") && texts.contains(&"+four") && texts.contains(&"+file"), "{texts:?}");
         assert!(!texts.iter().any(|t| t.contains("theirs")));

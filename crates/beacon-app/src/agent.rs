@@ -5,8 +5,12 @@
 //! Starting the agent `fix-login` in the repository `C:\work\app` makes
 //! the branch `agent/fix-login` (from HEAD, or a given base), checks it
 //! out as a worktree at `C:\work\app.worktrees\fix-login`, and runs the
-//! agent command there, in a pane named `fix-login`. Starting it again reuses the worktree. Nothing here ever deletes a
-//! worktree or a branch: that is the user's work.
+//! agent command there, in a pane named `fix-login`. Starting it again reuses the worktree.
+//!
+//! When the agent is done its branch can be merged into the branch the
+//! main checkout is on, and its worktree and branch removed. Both are
+//! only done when the user says so, and a merge that does not go through
+//! cleanly is undone, leaving the main checkout as it was.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -134,6 +138,112 @@ pub fn start(pipe: &str, dir: &Path, name: &str, base: Option<&str>, command: &s
     Ok((pane, at, made))
 }
 
+/// An agent's worktree and the main checkout, each with its branch.
+struct Pair {
+    repo: PathBuf,
+    tree: PathBuf,
+    branch: String,
+    into: String,
+}
+
+fn pair(dir: &Path) -> Result<Pair, String> {
+    let repo = repository(dir)?;
+    let top = git(dir, &["rev-parse", "--show-toplevel"])?;
+    let tree = plain_path(&Path::new(&top).canonicalize().map_err(|e| format!("{top}: {e}"))?);
+    if tree == repo {
+        return Err(format!("{} is the repository's main checkout, not an agent's worktree", tree.display()));
+    }
+    let on = |dir: &Path, what: &str| git(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"]).map_err(|_| format!("{what} {} is not on a branch", dir.display()));
+    Ok(Pair { branch: on(&tree, "the worktree")?, into: on(&repo, "the main checkout")?, repo, tree })
+}
+
+pub(crate) fn count(n: usize, one: &str, many: &str) -> String {
+    if n == 1 { format!("1 {one}") } else { format!("{n} {many}") }
+}
+
+/// Merge the branch of the agent's worktree at `dir` into the branch
+/// the main checkout is on. Refuses when the main checkout has changes
+/// that are not committed; a merge with conflicts is undone. Returns
+/// what was done.
+pub fn merge(dir: &Path) -> Result<String, String> {
+    let Pair { repo, branch, into, .. } = pair(dir)?;
+    let merging = |repo: &Path| git(repo, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]).is_ok();
+    if merging(&repo) {
+        return Err(format!("A merge is already under way in {}. Finish or abort it first.", repo.display()));
+    }
+    let dirty = git(&repo, &["status", "--porcelain", "--untracked-files=no"])?.lines().count();
+    if dirty > 0 {
+        return Err(format!("{} has {} not committed. Commit or stash them, then merge {branch} again. Nothing was changed.", repo.display(), count(dirty, "change", "changes")));
+    }
+    let ahead: usize = git(&repo, &["rev-list", "--count", &format!("HEAD..{branch}")])?.parse().unwrap_or(0);
+    if ahead == 0 {
+        return Ok(format!("{into} already has everything on {branch}."));
+    }
+    match git(&repo, &["merge", "--no-edit", &branch]) {
+        Ok(_) => Ok(format!("Merged {} of {branch} into {into}.", count(ahead, "commit", "commits"))),
+        Err(_) if merging(&repo) => {
+            let files = git(&repo, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default();
+            let files: Vec<&str> = files.lines().filter(|f| !f.is_empty()).collect();
+            let shown = files.iter().take(4).copied().collect::<Vec<_>>().join(", ");
+            let more = if files.len() > 4 { format!(" and {} more", files.len() - 4) } else { String::new() };
+            match git(&repo, &["merge", "--abort"]) {
+                Ok(_) => Err(format!("{branch} does not merge into {into} as it is: {shown}{more} changed on both.\nNothing was changed. Have the agent merge {into} into its branch and settle them there, then merge again.")),
+                Err(e) => Err(format!("{branch} does not merge into {into} ({shown}{more}), and the merge could not be undone: {e}\nSee git status in {}.", repo.display())),
+            }
+        }
+        Err(e) => Err(format!("Could not merge {branch} into {into}: {e}")),
+    }
+}
+
+/// Whether the agent's worktree at `dir` can be removed. With `lose`
+/// anything can; without, only one with nothing uncommitted and no
+/// commits the main checkout's branch lacks.
+pub fn removable(dir: &Path, lose: bool) -> Result<(), String> {
+    let Pair { repo, tree, branch, into } = pair(dir)?;
+    if lose {
+        return Ok(());
+    }
+    let left = git(&tree, &["status", "--porcelain"])?.lines().count();
+    if left > 0 {
+        return Err(format!("{branch} has {} not committed, which removing it would lose. Nothing was removed.", count(left, "change", "changes")));
+    }
+    let ahead: usize = git(&repo, &["rev-list", "--count", &format!("HEAD..{branch}")])?.parse().unwrap_or(0);
+    if ahead > 0 {
+        return Err(format!("{branch} has {} that {into} does not, which removing it would lose. Nothing was removed.", count(ahead, "commit", "commits")));
+    }
+    Ok(())
+}
+
+/// Remove the agent's worktree at `dir`, and its branch when that is an
+/// agent's (`agent/...`). Nothing may be running in the worktree; it is
+/// tried for a few seconds, since programs take a moment to leave.
+/// Returns what was done.
+pub fn remove(dir: &Path, lose: bool) -> Result<String, String> {
+    removable(dir, lose)?;
+    let Pair { repo, tree, branch, .. } = pair(dir)?;
+    let path = tree.to_string_lossy();
+    let mut args = vec!["worktree", "remove"];
+    if lose {
+        args.push("--force");
+    }
+    args.push(&path);
+    let mut tries = 0;
+    while let Err(e) = git(&repo, &args) {
+        tries += 1;
+        if tries > 12 {
+            return Err(format!("Could not remove the worktree {path}: {e}\nIs something still running there?"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    if !branch.starts_with("agent/") {
+        return Ok(format!("Removed the worktree {path}. The branch {branch} is kept: it is not an agent's."));
+    }
+    match git(&repo, &["branch", if lose { "-D" } else { "-d" }, &branch]) {
+        Ok(_) => Ok(format!("Removed the worktree {path} and the branch {branch}.")),
+        Err(e) => Err(format!("Removed the worktree {path}, but not the branch {branch}: {e}")),
+    }
+}
+
 /// Run `beacon agent`; `args` are the words after `agent`. Returns the exit code.
 pub fn run(args: &[String], config: &crate::config::Config) -> i32 {
     const USAGE: &str = "usage: beacon agent <name> [--repo directory] [--base branch-or-commit] [--command \"command line\"] [--pipe name]";
@@ -186,6 +296,92 @@ mod tests {
         assert_eq!(at.path, Path::new(r"C:\work\app.worktrees").join("fix-login"));
         assert_eq!(at.branch, "agent/fix-login");
         assert_eq!(at.repo, Path::new(r"C:\work\app"));
+    }
+
+    /// A repository with one commit, and a way to commit all of a checkout.
+    fn scratch(name: &str) -> Option<(PathBuf, PathBuf, impl Fn(&Path, &str))> {
+        let home = std::env::temp_dir().join(format!("beacon-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let repo = home.join("app");
+        std::fs::create_dir_all(&repo).unwrap();
+        let commit = |dir: &Path, message: &str| {
+            git(dir, &["add", "-A"]).unwrap();
+            git(dir, &["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-q", "-m", message]).unwrap();
+        };
+        git(&repo, &["init", "-q"]).ok()?; // no git on this machine
+        for (key, value) in [("core.autocrlf", "false"), ("user.name", "Test"), ("user.email", "test@example.invalid"), ("commit.gpgsign", "false")] {
+            git(&repo, &["config", key, value]).unwrap();
+        }
+        std::fs::write(repo.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        commit(&repo, "first");
+        Some((home, repo, commit))
+    }
+
+    #[test]
+    fn an_agents_branch_is_merged_and_its_worktree_removed() {
+        let Some((home, repo, commit)) = scratch("merge") else { return };
+        let (at, _) = prepare(&repo, "fix", None).unwrap();
+        let into = git(&repo, &["symbolic-ref", "--short", "HEAD"]).unwrap();
+
+        // The main checkout is not an agent's worktree.
+        assert!(merge(&repo).unwrap_err().contains("main checkout"));
+        assert!(remove(&repo, true).unwrap_err().contains("main checkout"));
+        // Nothing to merge yet.
+        assert_eq!(merge(&at.path).unwrap(), format!("{into} already has everything on agent/fix."));
+
+        std::fs::write(at.path.join("a.txt"), "one\n2\nthree\n").unwrap();
+        commit(&at.path, "two becomes 2");
+        std::fs::write(at.path.join("note.txt"), "not committed\n").unwrap();
+
+        // Not while the main checkout has work that is not committed.
+        std::fs::write(repo.join("a.txt"), "one\ntwo\nthree\nmine\n").unwrap();
+        assert!(merge(&at.path).unwrap_err().contains("not committed"));
+        assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "one\ntwo\nthree\nmine\n");
+        git(&repo, &["checkout", "--", "a.txt"]).unwrap();
+
+        // Unmerged commits and uncommitted files are only lost when that is asked for.
+        assert!(removable(&at.path, false).unwrap_err().contains("1 change not committed"));
+        std::fs::remove_file(at.path.join("note.txt")).unwrap();
+        assert!(remove(&at.path, false).unwrap_err().contains("1 commit that"));
+        assert!(at.path.exists());
+
+        assert_eq!(merge(&at.path).unwrap(), format!("Merged 1 commit of agent/fix into {into}."));
+        assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "one\n2\nthree\n");
+
+        // Merged and clean, it goes, with its branch.
+        assert!(remove(&at.path, false).unwrap().contains("and the branch agent/fix"));
+        assert!(!at.path.exists());
+        assert!(git(&repo, &["rev-parse", "--verify", "--quiet", "refs/heads/agent/fix"]).is_err());
+
+        // One whose work is thrown away.
+        let (lost, _) = prepare(&repo, "lost", None).unwrap();
+        std::fs::write(lost.path.join("b.txt"), "x\n").unwrap();
+        commit(&lost.path, "never merged");
+        std::fs::write(lost.path.join("c.txt"), "y\n").unwrap();
+        assert!(removable(&lost.path, false).is_err() && removable(&lost.path, true).is_ok());
+        remove(&lost.path, true).unwrap();
+        assert!(!lost.path.exists());
+        assert!(git(&repo, &["rev-parse", "--verify", "--quiet", "refs/heads/agent/lost"]).is_err());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_merge_with_conflicts_leaves_the_main_checkout_as_it_was() {
+        let Some((home, repo, commit)) = scratch("conflict") else { return };
+        let (at, _) = prepare(&repo, "fix", None).unwrap();
+        std::fs::write(at.path.join("a.txt"), "one\n2\nthree\n").unwrap();
+        commit(&at.path, "two becomes 2");
+        std::fs::write(repo.join("a.txt"), "one\nTWO\nthree\n").unwrap();
+        commit(&repo, "two becomes TWO");
+        let before = git(&repo, &["rev-parse", "HEAD"]).unwrap();
+
+        let said = merge(&at.path).unwrap_err();
+        assert!(said.contains("a.txt changed on both") && said.contains("Nothing was changed"), "{said}");
+        assert_eq!(git(&repo, &["rev-parse", "HEAD"]).unwrap(), before);
+        assert_eq!(git(&repo, &["status", "--porcelain"]).unwrap(), "");
+        assert!(git(&repo, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]).is_err());
+        assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "one\nTWO\nthree\n");
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

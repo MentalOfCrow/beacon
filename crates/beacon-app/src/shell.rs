@@ -43,6 +43,8 @@ const ID_REVIEW_OPEN: Id = 16;
 const ID_REVIEW_GO: Id = 17;
 const ID_REVIEW_REFRESH: Id = 18;
 const ID_REVIEW_CLOSE: Id = 19;
+const ID_REVIEW_MERGE: Id = 20;
+const ID_REVIEW_REMOVE: Id = 21;
 const ID_REVIEW_ITEM: Id = 7_000_000;
 /// The height of a line of a difference, before scaling.
 const REVIEW_LINE: f32 = 18.0;
@@ -165,6 +167,23 @@ pub enum Action {
     ReviewRefresh,
     /// Show the changes of the agent at this place in the list.
     ReviewPick(usize),
+    /// Ask whether to merge the branch of the agent at this place.
+    MergeAgent(usize),
+    ConfirmMergeAgent(usize),
+    /// Ask whether to remove the agent at this place: its pane,
+    /// worktree and branch.
+    RemoveAgent(usize),
+    /// Remove it; true when work that is not merged goes with it.
+    ConfirmRemoveAgent(usize, bool),
+}
+
+/// What a thread working on an agent's repository says when it is done.
+enum Job {
+    /// What was done, or why it was not, which is true then.
+    Done(String, bool),
+    /// The agent working in this directory may be removed: its panes
+    /// are to close first. True when unmerged work goes with it.
+    Leave(String, bool),
 }
 
 /// The view of what the agents have changed.
@@ -173,6 +192,9 @@ pub struct Review {
     selected: usize,
     /// The first line of the difference in view.
     scroll: usize,
+    /// The directory of the agent a merge or removal was last asked
+    /// about, so that the answer is never applied to another.
+    asked: String,
     /// What is known of each agent's directory, and which are being read.
     reports: std::collections::HashMap<String, crate::review::Report>,
     pending: std::collections::HashSet<String>,
@@ -526,6 +548,10 @@ enum Mode {
     Rename,
     /// Whether to end the session at this place in the list.
     End(usize),
+    /// Whether to merge the branch of the agent at this place.
+    Merge(usize),
+    /// Whether to remove the agent at this place.
+    Remove(usize),
 }
 
 struct Entry {
@@ -589,6 +615,8 @@ pub struct Shell {
     pub sidebar: bool,
     /// The view of the agents' changes, while it is open.
     review: Option<Review>,
+    /// Where threads merging or removing an agent report.
+    jobs: (std::sync::mpsc::Sender<Job>, std::sync::mpsc::Receiver<Job>),
     /// Set while a thread is waiting to wake the window for a status change.
     status_timer: Arc<std::sync::atomic::AtomicBool>,
     notices: Vec<Notice>,
@@ -683,6 +711,7 @@ impl Shell {
             status_timer: Default::default(),
             sidebar: false,
             review: None,
+            jobs: std::sync::mpsc::channel(),
             notices: Vec::new(),
             font_size: config.font.size,
             fonts: config.fonts(),
@@ -1314,6 +1343,7 @@ impl Shell {
     pub fn pump(&mut self) -> bool {
         let mut changed = self.pump_daemon();
         changed |= self.review_pump();
+        changed |= self.jobs_pump();
         let mut exited = Vec::new();
         for (index, tab) in self.tabs.iter_mut().enumerate() {
             for (id, _, pane) in tab.tree.leaves_mut() {
@@ -1993,7 +2023,7 @@ impl Shell {
         let shown = self.tabs.get(self.active).map(|tab| (self.active, tab.focus));
         let selected = self.agents().iter().position(|a| Some((a.0, a.1)) == shown).unwrap_or(0);
         let (tx, rx) = std::sync::mpsc::channel();
-        self.review = Some(Review { selected, scroll: 0, reports: Default::default(), pending: Default::default(), tx, rx });
+        self.review = Some(Review { selected, scroll: 0, asked: String::new(), reports: Default::default(), pending: Default::default(), tx, rx });
         self.review_load();
     }
 
@@ -2086,6 +2116,7 @@ impl Shell {
         match key {
             EditKey::Escape => return Some(Action::Review),
             EditKey::Enter if count > 0 => return Some(Action::SelectAgent(selected)),
+            EditKey::Delete if count > 0 => return Some(Action::RemoveAgent(selected)),
             EditKey::Up if count > 0 => self.review_pick((selected + count - 1) % count),
             EditKey::Down if count > 0 => self.review_pick((selected + 1) % count),
             EditKey::Home => self.review_scroll(isize::MIN / 2),
@@ -2103,6 +2134,151 @@ impl Shell {
         None
     }
 
+    /// A letter typed while the view is open.
+    pub fn review_letter(&mut self, text: &str) -> Option<Action> {
+        let selected = self.review.as_ref()?.selected;
+        match text.to_ascii_lowercase().as_str() {
+            "r" => self.review_load(),
+            "m" => return Some(Action::MergeAgent(selected)),
+            _ => {}
+        }
+        None
+    }
+
+    // ------------------------------------------------------ merge, remove
+
+    /// Ask whether to merge the agent being shown, or remove it.
+    pub fn review_ask(&mut self, remove: bool) {
+        if let Some(n) = self.review.as_ref().map(|r| r.selected) {
+            self.prompt_agent_job(n, remove);
+        }
+    }
+
+    /// Ask whether to merge the branch of the agent at `n` of the view
+    /// into the main checkout, or with `remove` whether to remove it.
+    /// What cannot be done is said instead of asked.
+    pub fn prompt_agent_job(&mut self, n: usize, remove: bool) {
+        let Some(name) = self.agents().get(n).map(|a| a.2.to_string()) else { return };
+        let Some(dir) = self.agent_dirs().get(n).cloned() else { return };
+        let Some(r) = self.review.as_mut() else { return };
+        let problem = match r.reports.get(&dir) {
+            None => Some("Still reading what the agent has changed. Try again in a moment.".to_string()),
+            Some(p) if p.problem.is_some() => Some(format!("{name} is not in a git repository.")),
+            Some(p) if p.main => Some(format!("{name} works in the repository's main checkout, not in a worktree of its own, so there is nothing to {}.", if remove { "remove" } else { "merge" })),
+            Some(p) if !remove && p.counts.commits == 0 && p.uncommitted > 0 => Some(format!("{} has no commits to merge: its {} not committed. Have the agent commit first.", p.branch, if p.uncommitted == 1 { "one change is".to_string() } else { format!("{} changes are", p.uncommitted) })),
+            Some(p) if !remove && p.counts.commits == 0 => Some(format!("{} has no commits to merge.", p.branch)),
+            Some(_) => None,
+        };
+        match problem {
+            Some(problem) => self.notify(&problem, true),
+            None => {
+                r.asked = dir;
+                self.palette = Some(Palette { mode: if remove { Mode::Remove(n) } else { Mode::Merge(n) }, ..Palette::default() });
+            }
+        }
+    }
+
+    /// The directory of the agent at `n`, if it is the one asked about.
+    fn asked_dir(&self, n: usize) -> Option<String> {
+        let dir = self.agent_dirs().get(n).cloned()?;
+        self.review.as_ref().filter(|r| r.asked == dir).map(|_| dir)
+    }
+
+    /// The two answers to whether the agent at `n` should be merged, or
+    /// removed; leaving things as they are comes first.
+    fn job_entries(&self, n: usize, remove: bool) -> Vec<Entry> {
+        let Some(name) = self.agents().get(n).map(|a| a.2) else { return Vec::new() };
+        let Some(dir) = self.asked_dir(n) else { return Vec::new() };
+        let Some(p) = self.review.as_ref().and_then(|r| r.reports.get(&dir)) else { return Vec::new() };
+        let commits = agent::count(p.counts.commits, "commit", "commits");
+        let files = agent::count(p.uncommitted, "uncommitted change", "uncommitted changes");
+        let entry = |label: String, action| Entry { dot: None, label, hint: String::new(), action };
+        if remove {
+            let label = match (p.counts.commits > 0, p.uncommitted > 0) {
+                (false, false) => format!("Remove {name}: its pane, its worktree and its branch"),
+                (true, false) => format!("Remove {name} and lose {commits} never merged"),
+                (false, true) => format!("Remove {name} and lose {files}"),
+                (true, true) => format!("Remove {name} and lose {commits} never merged, {files}"),
+            };
+            vec![entry(format!("Keep agent {name}"), Action::TogglePalette), entry(label, Action::ConfirmRemoveAgent(n, p.counts.commits > 0 || p.uncommitted > 0))]
+        } else {
+            let left = if p.uncommitted > 0 { format!("; {files} left behind") } else { String::new() };
+            vec![entry(format!("Leave {} as it is", p.branch), Action::TogglePalette), entry(format!("Merge {commits} of {} into {}{left}", p.branch, p.into), Action::ConfirmMergeAgent(n))]
+        }
+    }
+
+    /// Do `work` on a thread of its own, and hear of it in `jobs_pump`.
+    fn job(&self, work: impl FnOnce() -> Job + Send + 'static) {
+        let (tx, wake) = (self.jobs.0.clone(), self.wake.clone());
+        std::thread::spawn(move || {
+            if tx.send(work()).is_ok() {
+                wake();
+            }
+        });
+    }
+
+    /// Merge the branch of the agent at `n`, as was asked about.
+    pub fn merge_agent(&mut self, n: usize) {
+        self.palette = None;
+        let Some(dir) = self.asked_dir(n) else { return };
+        self.job(move || match agent::merge(std::path::Path::new(&dir)) {
+            Ok(done) => Job::Done(done, false),
+            Err(e) => Job::Done(e, true),
+        });
+    }
+
+    /// Remove the agent at `n`, as was asked about: first see that it
+    /// may be, then close its panes, then remove its worktree and branch.
+    pub fn remove_agent(&mut self, n: usize, lose: bool) {
+        self.palette = None;
+        let Some(dir) = self.asked_dir(n) else { return };
+        self.job(move || match agent::removable(std::path::Path::new(&dir), lose) {
+            Ok(()) => Job::Leave(dir, lose),
+            Err(e) => Job::Done(e, true),
+        });
+    }
+
+    /// Take in what the threads have done. Returns whether anything came.
+    fn jobs_pump(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(job) = self.jobs.1.try_recv() {
+            changed = true;
+            match job {
+                Job::Done(text, error) => {
+                    self.notify(&text, error);
+                    self.review_load();
+                }
+                Job::Leave(dir, lose) => {
+                    self.leave(&dir);
+                    self.job(move || match agent::remove(std::path::Path::new(&dir), lose) {
+                        Ok(done) => Job::Done(done, false),
+                        Err(e) => Job::Done(e, true),
+                    });
+                }
+            }
+        }
+        changed
+    }
+
+    /// Close the panes of the agent working in `dir`, so that nothing
+    /// holds its worktree. The window keeps a tab: it would close with
+    /// its last one, and the removal with it.
+    fn leave(&mut self, dir: &str) {
+        loop {
+            let found = self.tabs.iter().enumerate().find_map(|(index, tab)| tab.tree.leaves().into_iter().find(|(_, _, pane)| !pane.session.label.is_empty() && pane.session.cwd == dir).map(|(id, _, _)| (index, id)));
+            let Some((tab, id)) = found else { break };
+            if self.tabs.len() == 1 && self.tabs[0].tree.len() == 1 {
+                self.new_tab(None);
+            }
+            self.remove_pane(tab, id);
+        }
+        let count = self.agents().len();
+        if let Some(r) = self.review.as_mut() {
+            r.reports.remove(dir);
+            (r.selected, r.scroll) = (r.selected.min(count.saturating_sub(1)), 0);
+        }
+    }
+
     fn review_tree(&self, r: &Review) -> El {
         use crate::review::Kind;
         let (s, t) = (self.scale, &self.theme);
@@ -2117,6 +2293,8 @@ impl Shell {
             .gap(8.0 * s)
             .child(ui::text("Agents\u{2019} changes", 14.0 * s, t.text).bold())
             .child(ui::spacer())
+            .child(button(ID_REVIEW_MERGE, "Merge   M"))
+            .child(button(ID_REVIEW_REMOVE, "Remove   Del"))
             .child(button(ID_REVIEW_REFRESH, "Refresh   R"))
             .child(button(ID_REVIEW_GO, "Go to pane   Enter"))
             .child(button(ID_REVIEW_CLOSE, "Close   Esc"));
@@ -2177,8 +2355,11 @@ impl Shell {
                     .child(ui::text(format!("since {}", p.base), 11.5 * s, t.text_dim))
                     .child(ui::text(commits, 11.5 * s, t.text_dim))
                     .child(ui::text(format!("+{}", p.counts.added), 11.5 * s, green))
-                    .child(ui::text(format!("\u{2212}{}", p.counts.removed), 11.5 * s, red))
-                    .child(ui::spacer());
+                    .child(ui::text(format!("\u{2212}{}", p.counts.removed), 11.5 * s, red));
+                if p.uncommitted > 0 {
+                    top = top.child(ui::text(format!("{} not committed", p.uncommitted), 11.5 * s, t.waiting));
+                }
+                top = top.child(ui::spacer());
                 if p.lines.is_empty() {
                     lines = lines.child(says("Nothing has changed since the branch began."));
                 } else {
@@ -2238,6 +2419,8 @@ impl Shell {
             Mode::Rename => return one(format!("Rename session {} to \u{201c}{name}\u{201d}", self.session_name), Action::ApplyRename),
             Mode::Sessions => return self.session_entries(query),
             Mode::End(index) => return self.end_entries(index),
+            Mode::Merge(n) => return self.job_entries(n, false),
+            Mode::Remove(n) => return self.job_entries(n, true),
             Mode::Commands => {}
         }
         let fixed = [
@@ -2351,6 +2534,8 @@ impl Shell {
             return match self.overlay_frame.hit(x, y)? {
                 ID_SCRIM | ID_REVIEW_CLOSE => Some(Action::Review),
                 ID_REVIEW_REFRESH => Some(Action::ReviewRefresh),
+                ID_REVIEW_MERGE => Some(Action::MergeAgent(r.selected)),
+                ID_REVIEW_REMOVE => Some(Action::RemoveAgent(r.selected)),
                 ID_REVIEW_GO => Some(Action::SelectAgent(r.selected)),
                 id if id >= ID_REVIEW_ITEM => Some(Action::ReviewPick((id - ID_REVIEW_ITEM) as usize)),
                 _ => None,
@@ -2516,6 +2701,8 @@ impl Shell {
                     Mode::Sessions => "Go to a session, or type a name for a new one",
                     Mode::Rename => "The session's new name",
                     Mode::End(_) => "End the session? What its shells are running is lost",
+                    Mode::Merge(_) => "Merge the agent\u{2019}s branch into the main checkout?",
+                    Mode::Remove(_) => "Remove the agent? Its pane closes; its worktree and branch are deleted",
                     Mode::Commands => "Type a command",
                 },
                 14.0 * s,
@@ -2553,7 +2740,7 @@ impl Shell {
                 match p.mode {
                     Mode::Agent => "The agent gets a branch and a worktree of that name",
                     Mode::Rename => "Shells and tabs stay as they are",
-                    Mode::Sessions | Mode::Commands | Mode::End(_) => "Nothing matches",
+                    Mode::Sessions | Mode::Commands | Mode::End(_) | Mode::Merge(_) | Mode::Remove(_) => "Nothing matches",
                 },
                 13.0 * s,
                 t.text_dim,
@@ -2930,6 +3117,51 @@ mod tests {
         // Escape asks for the view to be put away.
         shell.toggle_review();
         assert_eq!(shell.review_key(EditKey::Escape), Some(Action::Review));
+    }
+
+    #[test]
+    fn merging_and_removing_an_agent_are_asked_about_first() {
+        use crate::review::{Counts, Report};
+        use super::{Action, EditKey};
+        let config = crate::config::Config { shell: crate::testing::SHELL.into(), ..Default::default() };
+        let mut shell = super::Shell::new(&config, 1.0, std::sync::Arc::new(|| {}));
+        shell.size = (1200, 600);
+        shell.new_tab(None);
+        shell.label_tab(0, "fix", beacon_vt::Status::Idle);
+        shell.tabs[0].session_mut().unwrap().cwd = "/work/app.worktrees/fix".into();
+        shell.toggle_review();
+        let know = |shell: &mut super::Shell, report: Report| shell.review.as_mut().unwrap().reports.insert("/work/app.worktrees/fix".into(), report);
+        let labels = |shell: &super::Shell| shell.entries("").iter().map(|e| (e.label.clone(), e.action)).collect::<Vec<_>>();
+        assert_eq!(shell.review_letter("M"), Some(Action::MergeAgent(0)));
+        assert_eq!(shell.review_key(EditKey::Delete), Some(Action::RemoveAgent(0)));
+
+        // Before git has been read, and where there is nothing to do, it says so and asks nothing.
+        shell.prompt_agent_job(0, false);
+        know(&mut shell, Report { branch: "master".into(), into: "master".into(), main: true, ..Report::default() });
+        shell.prompt_agent_job(0, true);
+        know(&mut shell, Report { branch: "agent/fix".into(), into: "master".into(), uncommitted: 2, ..Report::default() });
+        shell.prompt_agent_job(0, false);
+        assert!(shell.palette.is_none());
+        assert_eq!(shell.notices.len(), 3);
+        // Nothing was asked, so nothing can be answered.
+        shell.merge_agent(0);
+        shell.remove_agent(0, true);
+        assert!(!shell.pump() || shell.notices.len() == 3);
+
+        // Removing what was never merged says what is lost.
+        shell.prompt_agent_job(0, true);
+        assert_eq!(labels(&shell), [("Keep agent fix".to_string(), Action::TogglePalette), ("Remove fix and lose 2 uncommitted changes".to_string(), Action::ConfirmRemoveAgent(0, true))]);
+        know(&mut shell, Report { branch: "agent/fix".into(), into: "master".into(), counts: Counts { commits: 3, ..Counts::default() }, uncommitted: 1, ..Report::default() });
+        assert_eq!(labels(&shell)[1].0, "Remove fix and lose 3 commits never merged, 1 uncommitted change");
+        shell.prompt_agent_job(0, false);
+        assert_eq!(labels(&shell), [("Leave agent/fix as it is".to_string(), Action::TogglePalette), ("Merge 3 commits of agent/fix into master; 1 uncommitted change left behind".to_string(), Action::ConfirmMergeAgent(0))]);
+        know(&mut shell, Report { branch: "agent/fix".into(), into: "master".into(), ..Report::default() });
+        shell.prompt_agent_job(0, true);
+        assert_eq!(labels(&shell)[1], ("Remove fix: its pane, its worktree and its branch".to_string(), Action::ConfirmRemoveAgent(0, false)));
+
+        // Its pane closes before its worktree goes; the window keeps a tab.
+        shell.leave("/work/app.worktrees/fix");
+        assert_eq!((shell.tabs.len(), shell.agents().len()), (1, 0));
     }
 
     #[test]

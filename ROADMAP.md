@@ -66,7 +66,12 @@ Version 0.4.0, December 2026.
 - An MCP server over the daemon: list sessions and panes, spawn panes.
 - A view of what each agent has changed since its branch began: files,
   lines added and removed, commits, and the difference itself to read
-  (Ctrl+Shift+R). It only reads; nothing in it changes a repository.
+  (Ctrl+Shift+R).
+- From that view, merging an agent's branch into the branch the main
+  checkout is on (M), and removing an agent with its pane, worktree and
+  branch (Delete). Each asks first and says what would be lost. A merge
+  is refused while the main checkout has uncommitted changes, and one
+  with conflicts is undone, leaving the main checkout as it was.
 
 ## Next
 
@@ -92,9 +97,9 @@ Version 0.4.0, December 2026.
   offers them: it matches letters in either case and has no other way.
 - Images in the terminal (Kitty graphics), once libghostty offers them to
   embedders.
-- More of the agent workspace: merging an agent's branch back and
-  removing its worktree, with a question first and a way through
-  conflicts.
+- More of the agent workspace: settling a merge's conflicts in Beacon
+  (today the agent is asked to merge the main branch into its own), and
+  the view reading again by itself as agents work.
 - Importing themes and settings from other terminals.
 - Licensing and the commercial release.
 

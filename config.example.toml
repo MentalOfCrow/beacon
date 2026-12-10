@@ -109,6 +109,9 @@ persist = false
 # Ctrl+Shift+A in the window, or `beacon agent <name>` in a repository.
 # The agent "fix-login" of the repository C:\work\app gets the branch
 # agent/fix-login, checked out at C:\work\app.worktrees\fix-login.
+# Ctrl+Shift+R shows what each agent has changed; from there M merges its
+# branch into the one the repository has checked out, and Delete removes
+# the agent with its worktree and branch. Both ask first.
 [agent]
 # The command line the agent's pane runs there.
 command = "cmd.exe /k claude"

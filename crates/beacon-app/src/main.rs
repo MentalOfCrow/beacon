@@ -152,6 +152,8 @@ struct SnapshotArgs {
     agents: Option<String>,
     /// Show what the agents have changed.
     review: bool,
+    /// Over that, ask whether to "merge" or "remove" the agent shown.
+    ask: Option<String>,
     /// Display scale factor to draw at.
     scale: f32,
     /// Also show an informational notice.
@@ -289,6 +291,9 @@ fn snapshot(a: SnapshotArgs) {
         // One frame to learn the window size, then the view over it.
         shell.render(&device, &queue, &mut renderer, &view, a.size, 0.0);
         shell.show_review();
+        if let Some(what) = &a.ask {
+            shell.review_ask(what == "remove");
+        }
     }
     if let Some(page) = &a.settings {
         // One frame to learn the window size, then the dialog over it.
@@ -764,6 +769,10 @@ impl App {
             Action::Review => g.shell.toggle_review(),
             Action::ReviewRefresh => g.shell.review_load(),
             Action::ReviewPick(n) => g.shell.review_pick(n),
+            Action::MergeAgent(n) => g.shell.prompt_agent_job(n, false),
+            Action::ConfirmMergeAgent(n) => g.shell.merge_agent(n),
+            Action::RemoveAgent(n) => g.shell.prompt_agent_job(n, true),
+            Action::ConfirmRemoveAgent(n, lose) => g.shell.remove_agent(n, lose),
         }
         if g.shell.tabs.is_empty() {
             el.exit();
@@ -1123,8 +1132,7 @@ impl App {
                         Key::Named(NamedKey::PageDown | NamedKey::Space) => g.shell.review_page(1),
                         key => match edit_key(key) {
                             Some(key) => action = g.shell.review_key(key),
-                            None if event.text.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("r")) => g.shell.review_load(),
-                            None => {}
+                            None => action = event.text.as_deref().and_then(|t| g.shell.review_letter(t)),
                         },
                     }
                     g.window.request_redraw();
@@ -1516,6 +1524,7 @@ fn main() {
             settings: get("--settings"),
             agents: get("--agents"),
             review: args.iter().any(|a| a == "--review"),
+            ask: get("--ask"),
             scale: get("--scale").and_then(|s| s.parse().ok()).unwrap_or(1.0),
             notice: args.iter().any(|a| a == "--notice"),
             problems: problems.clone(),
