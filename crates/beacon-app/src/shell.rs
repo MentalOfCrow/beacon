@@ -179,6 +179,13 @@ pub enum Action {
     RemoveAgent(usize),
     /// Remove it; true when work that is not merged goes with it.
     ConfirmRemoveAgent(usize, bool),
+    /// A merge with conflicts: have the agent at this place settle them
+    /// in its branch, or start the merge for the user to settle.
+    SettleByAgent(usize),
+    SettleByHand(usize),
+    /// A merge under way in the main checkout: finish it, or undo it.
+    FinishMerge(usize),
+    AbortMerge(usize),
     /// Ask for a new name for the session at this place in the list.
     RenameListed(usize),
     /// Ask whether to end the shells a daemon of an earlier version holds.
@@ -210,6 +217,9 @@ enum Job {
     /// The agent working in this directory may be removed: its panes
     /// are to close first. True when unmerged work goes with it.
     Leave(String, bool),
+    /// The merge of the agent working in this directory did not go
+    /// through. True when it was started for the user to settle.
+    Stuck(String, agent::Stuck, bool),
 }
 
 /// The view of what the agents have changed.
@@ -581,6 +591,9 @@ enum Mode {
     Merge(usize),
     /// Whether to remove the agent at this place.
     Remove(usize),
+    /// What to do about the merge of the agent at this place, which
+    /// did not go through.
+    Stuck(usize),
     /// Whether to end the shells of an earlier version's daemon.
     Older,
     /// The session the tab in view should move to.
@@ -680,6 +693,9 @@ pub struct Shell {
     review: Option<Review>,
     /// Where threads merging or removing an agent report.
     jobs: (std::sync::mpsc::Sender<Job>, std::sync::mpsc::Receiver<Job>),
+    /// The merge that did not go through and is being asked about, with
+    /// the directory of the agent it is of.
+    stuck: Option<(String, agent::Stuck)>,
     /// Set while a thread is waiting to wake the window for a status change.
     status_timer: Arc<std::sync::atomic::AtomicBool>,
     notices: Vec<Notice>,
@@ -787,6 +803,7 @@ impl Shell {
             sidebar: false,
             review: None,
             jobs: std::sync::mpsc::channel(),
+            stuck: None,
             notices: Vec::new(),
             font_size: config.font.size,
             fonts: config.fonts(),
@@ -2452,6 +2469,15 @@ impl Shell {
         }
     }
 
+    /// For a picture of it: ask what to do about a merge of the agent
+    /// being shown that did not go through, as if these files conflicted.
+    pub fn review_ask_conflict(&mut self, files: &[&str]) {
+        let Some(n) = self.review.as_ref().map(|r| r.selected) else { return };
+        let Some(dir) = self.agent_dirs().get(n).cloned() else { return };
+        let (branch, into) = self.review.as_ref().and_then(|r| r.reports.get(&dir)).map_or(("agent/fix".to_string(), "master".to_string()), |p| (p.branch.clone(), p.into.clone()));
+        self.stuck(dir, agent::Stuck::Conflict { branch, into, files: files.iter().map(|f| f.to_string()).collect() }, false);
+    }
+
     /// Ask whether to merge the branch of the agent at `n` of the view
     /// into the main checkout, or with `remove` whether to remove it.
     /// What cannot be done is said instead of asked.
@@ -2521,8 +2547,100 @@ impl Shell {
         let Some(dir) = self.asked_dir(n) else { return };
         self.job(move || match agent::merge(std::path::Path::new(&dir)) {
             Ok(done) => Job::Done(done, false),
-            Err(e) => Job::Done(e, true),
+            Err(stuck) => Job::Stuck(dir, stuck, false),
         });
+    }
+
+    /// The directory of the agent at `n`, if its merge is the one that
+    /// did not go through and is being asked about.
+    fn stuck_dir(&self, n: usize) -> Option<String> {
+        let dir = self.agent_dirs().get(n).cloned()?;
+        self.stuck.as_ref().filter(|(of, _)| *of == dir).map(|_| dir)
+    }
+
+    /// What can be done about the merge of the agent at `n`: leaving
+    /// things as they are comes first.
+    fn stuck_entries(&self, n: usize) -> Vec<Entry> {
+        let Some(name) = self.agents().get(n).map(|a| a.2) else { return Vec::new() };
+        let Some((_, stuck)) = self.stuck.as_ref().filter(|_| self.stuck_dir(n).is_some()) else { return Vec::new() };
+        let entry = |label: String, action| Entry { detail: String::new(), session: None, dot: None, label, hint: String::new(), action };
+        match stuck {
+            agent::Stuck::Conflict { branch, into, .. } => vec![
+                entry("Leave it: nothing was changed".into(), Action::TogglePalette),
+                entry(format!("Ask {name} to merge {into} into {branch} and settle them there"), Action::SettleByAgent(n)),
+                entry(format!("Settle them yourself: start the merge, in a new tab on {into}"), Action::SettleByHand(n)),
+            ],
+            agent::Stuck::Underway { into, files, .. } => {
+                let finish = if files.is_empty() { "Finish it: everything is settled".to_string() } else { format!("Finish it, once {} settled and added", if files.len() == 1 { format!("{} is", files[0]) } else { format!("{} files are", files.len()) }) };
+                vec![entry("Leave it under way".into(), Action::TogglePalette), entry(finish, Action::FinishMerge(n)), entry(format!("Undo it: put {into} back as it was"), Action::AbortMerge(n))]
+            }
+            agent::Stuck::Other(_) => Vec::new(),
+        }
+    }
+
+    /// Have the agent at `n` merge the main branch into its own and
+    /// settle the conflicts there: the request is typed into its pane.
+    pub fn settle_by_agent(&mut self, n: usize) {
+        self.palette = None;
+        if self.stuck_dir(n).is_none() {
+            return;
+        }
+        let Some((_, agent::Stuck::Conflict { branch, into, files })) = self.stuck.take() else { return };
+        let Some((tab, pane, name)) = self.agents().get(n).map(|a| (a.0, a.1, a.2.to_string())) else { return };
+        let Some(pane) = self.tabs.get_mut(tab).and_then(|t| t.tree.get_mut(pane)) else { return };
+        pane.session.paste(&agent::settle_request(&branch, &into, &files));
+        pane.session.text("\r");
+        self.notify(&format!("Asked {name} to merge {into} into {branch} and settle the conflicts. When it has, merge again."), false);
+    }
+
+    /// Start the merge of the agent at `n` and leave it under way, for
+    /// the user to settle in a tab on the main checkout.
+    pub fn settle_by_hand(&mut self, n: usize) {
+        self.palette = None;
+        let Some(dir) = self.stuck_dir(n) else { return };
+        self.stuck = None;
+        self.job(move || match agent::merge_by_hand(std::path::Path::new(&dir)) {
+            Ok(done) => Job::Done(done, false),
+            Err(stuck) => Job::Stuck(dir, stuck, true),
+        });
+    }
+
+    /// Finish the merge under way of the agent at `n`, or with `undo` undo it.
+    pub fn end_merge(&mut self, n: usize, undo: bool) {
+        self.palette = None;
+        let Some(dir) = self.stuck_dir(n) else { return };
+        self.stuck = None;
+        self.job(move || {
+            let dir = std::path::Path::new(&dir);
+            match if undo { agent::merge_abort(dir) } else { agent::merge_finish(dir) } {
+                Ok(done) => Job::Done(done, false),
+                Err(e) => Job::Done(e, true),
+            }
+        });
+    }
+
+    /// A merge did not go through: ask what to do about it, when there
+    /// is something to do; one started for the user gets its tab.
+    fn stuck(&mut self, dir: String, stuck: agent::Stuck, started: bool) {
+        let n = self.agent_dirs().iter().position(|d| *d == dir);
+        match (&stuck, n) {
+            (agent::Stuck::Underway { repo, .. }, _) if started => {
+                self.notify(&stuck.text(), false);
+                let repo = repo.clone();
+                self.review = None;
+                if let Some((id, pane)) = self.spawn_pane_in(None, Some(&repo), "") {
+                    self.tabs.push(Tab { tree: Tree::new(id, pane), focus: id, zoomed: false, number: self.next_number });
+                    self.next_number += 1;
+                    self.active = self.tabs.len() - 1;
+                }
+            }
+            (agent::Stuck::Conflict { .. } | agent::Stuck::Underway { .. }, Some(n)) if self.review.is_some() => {
+                self.stuck = Some((dir, stuck));
+                self.palette = Some(Palette { mode: Mode::Stuck(n), ..Palette::default() });
+            }
+            _ => self.notify(&stuck.text(), true),
+        }
+        self.review_load();
     }
 
     /// Remove the agent at `n`, as was asked about: first see that it
@@ -2546,6 +2664,7 @@ impl Shell {
                     self.notify(&text, error);
                     self.review_load();
                 }
+                Job::Stuck(dir, stuck, started) => self.stuck(dir, stuck, started),
                 Job::Leave(dir, lose) => {
                     self.leave(&dir);
                     self.job(move || match agent::remove(std::path::Path::new(&dir), lose) {
@@ -2724,6 +2843,7 @@ impl Shell {
             Mode::End(index) => return self.end_entries(index),
             Mode::Merge(n) => return self.job_entries(n, false),
             Mode::Remove(n) => return self.job_entries(n, true),
+            Mode::Stuck(n) => return self.stuck_entries(n),
             Mode::Commands => {}
         }
         let fixed = [
@@ -3023,6 +3143,7 @@ impl Shell {
             field = field.child(ui::text(p.input.preedit.as_str(), 14.0 * s, t.accent));
         }
         field = field.child(El::default().w((1.5 * s).round().max(1.0)).h(18.0 * s).bg(t.accent));
+        let stuck_said = self.stuck.as_ref().map(|(_, stuck)| stuck.text().lines().next().unwrap_or_default().to_string()).unwrap_or_default();
         if empty {
             field = field.child(El::default().w(2.0 * s)).child(ui::text(
                 match p.mode {
@@ -3032,6 +3153,12 @@ impl Shell {
                     Mode::End(_) => "End the session? What its shells are running is lost",
                     Mode::Merge(_) => "Merge the agent\u{2019}s branch into the main checkout?",
                     Mode::Remove(_) => "Remove the agent? Its pane closes; its worktree and branch are deleted",
+                    Mode::Stuck(_) => match self.stuck.as_ref().map(|(_, stuck)| stuck) {
+                        Some(agent::Stuck::Underway { .. }) => "A merge of the agent\u{2019}s branch is under way in the main checkout",
+                        // Which files, in the first line of what happened.
+                        Some(_) => stuck_said.as_str(),
+                        None => "The agent\u{2019}s branch does not merge as it is",
+                    },
                     Mode::Older => "End the shells an earlier version of Beacon left running?",
                     Mode::MoveTab => "Move this tab to a session, or type a name for a new one",
                     Mode::Commands => "Type a command",
@@ -3094,7 +3221,7 @@ impl Shell {
                 match p.mode {
                     Mode::Agent => "The agent gets a branch and a worktree of that name",
                     Mode::Rename => "Shells and tabs stay as they are",
-                    Mode::Sessions | Mode::Commands | Mode::End(_) | Mode::Merge(_) | Mode::Remove(_) | Mode::Older => "Nothing matches",
+                    Mode::Sessions | Mode::Commands | Mode::End(_) | Mode::Merge(_) | Mode::Remove(_) | Mode::Stuck(_) | Mode::Older => "Nothing matches",
                     Mode::MoveTab => "Type a name to move the tab to a new session",
                 },
                 13.0 * s,
@@ -3553,6 +3680,60 @@ mod tests {
             assert_eq!(reading(&shell), stopped != beacon_vt::Status::Busy, "{stopped:?}");
             shell.show_review();
         }
+    }
+
+    #[test]
+    fn a_merge_that_does_not_go_through_offers_ways_on() {
+        use super::Action;
+        use crate::agent::Stuck;
+        let config = crate::config::Config { shell: crate::testing::SHELL.into(), ..Default::default() };
+        let mut shell = super::Shell::new(&config, 1.0, std::sync::Arc::new(|| {}));
+        shell.size = (1200, 600);
+        shell.new_tab(None);
+        shell.label_tab(0, "fix", beacon_vt::Status::Idle);
+        let dir = "/work/app.worktrees/fix".to_string();
+        shell.tabs[0].session_mut().unwrap().cwd = dir.clone();
+        let labels = |shell: &super::Shell| shell.entries("").iter().map(|e| (e.label.clone(), e.action)).collect::<Vec<_>>();
+        let conflict = Stuck::Conflict { branch: "agent/fix".into(), into: "master".into(), files: vec!["a.rs".into(), "b.rs".into()] };
+
+        // With the view shut it is only said.
+        shell.stuck(dir.clone(), conflict.clone(), false);
+        assert!(shell.palette.is_none() && shell.notices.len() == 1);
+
+        // In the view it is asked about, and leaving it alone comes first.
+        shell.toggle_review();
+        shell.stuck(dir.clone(), conflict.clone(), false);
+        assert_eq!(
+            labels(&shell),
+            [
+                ("Leave it: nothing was changed".to_string(), Action::TogglePalette),
+                ("Ask fix to merge master into agent/fix and settle them there".to_string(), Action::SettleByAgent(0)),
+                ("Settle them yourself: start the merge, in a new tab on master".to_string(), Action::SettleByHand(0)),
+            ]
+        );
+        // The agent is asked in its own pane, in words of one line, entered.
+        shell.settle_by_agent(0);
+        assert!(shell.palette.is_none() && shell.stuck.is_none());
+        assert!(shell.notices.last().unwrap().lines.join(" ").contains("Asked fix to merge master into agent/fix"));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !shell.tabs[0].session().unwrap().term.plain_text().is_ok_and(|text| text.replace(['\r', '\n'], "").contains("settle the conflicts (a.rs, b.rs)")) {
+            assert!(std::time::Instant::now() < deadline, "the request never reached the agent's pane");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            shell.pump();
+        }
+        // Asked once: the answer is not taken twice.
+        shell.settle_by_agent(0);
+        shell.settle_by_hand(0);
+        assert_eq!(shell.notices.len(), 2);
+
+        // One under way is finished or undone.
+        let underway = Stuck::Underway { branch: "agent/fix".into(), into: "master".into(), repo: "/work/app".into(), files: vec!["a.rs".into()] };
+        shell.stuck(dir.clone(), underway, false);
+        assert_eq!(labels(&shell), [("Leave it under way".to_string(), Action::TogglePalette), ("Finish it, once a.rs is settled and added".to_string(), Action::FinishMerge(0)), ("Undo it: put master back as it was".to_string(), Action::AbortMerge(0))]);
+        // Anything else is only said.
+        shell.palette = None;
+        shell.stuck(dir, Stuck::Other("no".into()), false);
+        assert!(shell.palette.is_none() && shell.notices.last().unwrap().lines == ["no"]);
     }
 
     #[test]

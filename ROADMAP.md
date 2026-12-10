@@ -106,6 +106,10 @@ Version 0.4.0, December 2026.
   branch (Delete). Each asks first and says what would be lost. A merge
   is refused while the main checkout has uncommitted changes, and one
   with conflicts is undone, leaving the main checkout as it was.
+- A merge with conflicts then offers two ways on: the agent is asked, in
+  its own pane, to merge the main branch into its own and settle them
+  there; or the merge is started and left under way, with a tab on the
+  main checkout to settle it in, after which Merge finishes or undoes it.
 - That view reads again by itself when an agent stops working, and when
   agents come and go.
 
@@ -130,8 +134,8 @@ Version 0.4.0, December 2026.
   offers them: it matches letters in either case and has no other way.
 - Images in the terminal (Kitty graphics), once libghostty offers them to
   embedders.
-- More of the agent workspace: settling a merge's conflicts in Beacon
-  (today the agent is asked to merge the main branch into its own).
+- More of the agent workspace: a view of a merge's conflicts in Beacon,
+  with both sides of each to choose between.
 - Importing more from other terminals: the themes Ghostty keeps outside
   its settings file.
 - Packaged releases, with the licence texts of everything linked in.

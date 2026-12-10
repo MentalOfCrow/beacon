@@ -161,38 +161,125 @@ pub(crate) fn count(n: usize, one: &str, many: &str) -> String {
     if n == 1 { format!("1 {one}") } else { format!("{n} {many}") }
 }
 
+/// Why a merge did not go through.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Stuck {
+    /// Both branches changed these files. Nothing was changed.
+    Conflict { branch: String, into: String, files: Vec<String> },
+    /// The merge of the agent's branch is under way in the main
+    /// checkout at `repo`, with these files still to settle.
+    Underway { branch: String, into: String, repo: PathBuf, files: Vec<String> },
+    Other(String),
+}
+
+/// The first few of `files`, and how many more there are.
+fn listed(files: &[String]) -> String {
+    let shown = files.iter().take(4).map(String::as_str).collect::<Vec<_>>().join(", ");
+    if files.len() > 4 { format!("{shown} and {} more", files.len() - 4) } else { shown }
+}
+
+impl Stuck {
+    /// What happened, for the user.
+    pub fn text(&self) -> String {
+        match self {
+            Stuck::Conflict { branch, into, files } => format!("{branch} does not merge into {into} as it is: {} changed on both.\nNothing was changed.", listed(files)),
+            Stuck::Underway { branch, into, repo, files } if files.is_empty() => format!("The merge of {branch} into {into} is under way in {}, with everything settled. Merge (M) finishes it.", repo.display()),
+            Stuck::Underway { branch, into, repo, files } => format!("The merge of {branch} into {into} is under way in {}. Settle {} there and git add each; then Merge (M) finishes it, or undoes it.", repo.display(), listed(files)),
+            Stuck::Other(text) => text.clone(),
+        }
+    }
+}
+
+/// What to ask an agent on `branch`, so that its branch merges into `into`.
+pub fn settle_request(branch: &str, into: &str, files: &[String]) -> String {
+    format!("Merge the branch {into} into your branch {branch} and settle the conflicts ({}), keeping what both sides meant. Run the tests if there are any, then commit the merge.", listed(files))
+}
+
+/// The files of a merge under way in `repo` that are still to settle.
+fn unsettled(repo: &Path) -> Vec<String> {
+    git(repo, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default().lines().filter(|f| !f.is_empty()).map(str::to_string).collect()
+}
+
+fn merging(repo: &Path) -> bool {
+    git(repo, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]).is_ok()
+}
+
+/// The merge under way in the main checkout, if it is of this agent's branch.
+fn underway(pair: &Pair) -> Result<Stuck, String> {
+    let Pair { repo, branch, into, .. } = pair;
+    let theirs = git(repo, &["rev-parse", "MERGE_HEAD"]).ok();
+    if !merging(repo) {
+        Err(format!("No merge is under way in {}.", repo.display()))
+    } else if theirs.is_none() || theirs != git(repo, &["rev-parse", branch]).ok() {
+        Err(format!("A merge of something other than {branch} is under way in {}. Finish or abort it first.", repo.display()))
+    } else {
+        Ok(Stuck::Underway { branch: branch.clone(), into: into.clone(), repo: repo.clone(), files: unsettled(repo) })
+    }
+}
+
 /// Merge the branch of the agent's worktree at `dir` into the branch
 /// the main checkout is on. Refuses when the main checkout has changes
 /// that are not committed; a merge with conflicts is undone. Returns
 /// what was done.
-pub fn merge(dir: &Path) -> Result<String, String> {
-    let Pair { repo, branch, into, .. } = pair(dir)?;
-    let merging = |repo: &Path| git(repo, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]).is_ok();
-    if merging(&repo) {
-        return Err(format!("A merge is already under way in {}. Finish or abort it first.", repo.display()));
+pub fn merge(dir: &Path) -> Result<String, Stuck> {
+    merge_with(dir, false)
+}
+
+/// As [`merge`], but a merge with conflicts is left under way in the
+/// main checkout, for the user to settle there.
+pub fn merge_by_hand(dir: &Path) -> Result<String, Stuck> {
+    merge_with(dir, true)
+}
+
+fn merge_with(dir: &Path, keep: bool) -> Result<String, Stuck> {
+    let pair = pair(dir).map_err(Stuck::Other)?;
+    let Pair { repo, branch, into, .. } = &pair;
+    let other = |e: String| Stuck::Other(e);
+    if merging(repo) {
+        return Err(underway(&pair).unwrap_or_else(Stuck::Other));
     }
-    let dirty = git(&repo, &["status", "--porcelain", "--untracked-files=no"])?.lines().count();
+    let dirty = git(repo, &["status", "--porcelain", "--untracked-files=no"]).map_err(other)?.lines().count();
     if dirty > 0 {
-        return Err(format!("{} has {} not committed. Commit or stash them, then merge {branch} again. Nothing was changed.", repo.display(), count(dirty, "change", "changes")));
+        return Err(Stuck::Other(format!("{} has {} not committed. Commit or stash them, then merge {branch} again. Nothing was changed.", repo.display(), count(dirty, "change", "changes"))));
     }
-    let ahead: usize = git(&repo, &["rev-list", "--count", &format!("HEAD..{branch}")])?.parse().unwrap_or(0);
+    let ahead: usize = git(repo, &["rev-list", "--count", &format!("HEAD..{branch}")]).map_err(other)?.parse().unwrap_or(0);
     if ahead == 0 {
         return Ok(format!("{into} already has everything on {branch}."));
     }
-    match git(&repo, &["merge", "--no-edit", &branch]) {
+    match git(repo, &["merge", "--no-edit", branch]) {
         Ok(_) => Ok(format!("Merged {} of {branch} into {into}.", count(ahead, "commit", "commits"))),
-        Err(_) if merging(&repo) => {
-            let files = git(&repo, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default();
-            let files: Vec<&str> = files.lines().filter(|f| !f.is_empty()).collect();
-            let shown = files.iter().take(4).copied().collect::<Vec<_>>().join(", ");
-            let more = if files.len() > 4 { format!(" and {} more", files.len() - 4) } else { String::new() };
-            match git(&repo, &["merge", "--abort"]) {
-                Ok(_) => Err(format!("{branch} does not merge into {into} as it is: {shown}{more} changed on both.\nNothing was changed. Have the agent merge {into} into its branch and settle them there, then merge again.")),
-                Err(e) => Err(format!("{branch} does not merge into {into} ({shown}{more}), and the merge could not be undone: {e}\nSee git status in {}.", repo.display())),
+        Err(_) if merging(repo) && keep => Err(underway(&pair).unwrap_or_else(Stuck::Other)),
+        Err(_) if merging(repo) => {
+            let files = unsettled(repo);
+            match git(repo, &["merge", "--abort"]) {
+                Ok(_) => Err(Stuck::Conflict { branch: branch.clone(), into: into.clone(), files }),
+                Err(e) => Err(Stuck::Other(format!("{branch} does not merge into {into} ({}), and the merge could not be undone: {e}\nSee git status in {}.", listed(&files), repo.display()))),
             }
         }
-        Err(e) => Err(format!("Could not merge {branch} into {into}: {e}")),
+        Err(e) => Err(Stuck::Other(format!("Could not merge {branch} into {into}: {e}"))),
     }
+}
+
+/// Finish the merge of the agent's branch that is under way in the main
+/// checkout, once every file is settled. Returns what was done.
+pub fn merge_finish(dir: &Path) -> Result<String, String> {
+    let pair = pair(dir)?;
+    match underway(&pair)? {
+        Stuck::Underway { files, repo, .. } if !files.is_empty() => Err(format!("Still to settle in {}: {}. Settle each and git add it, then finish again.", repo.display(), listed(&files))),
+        _ => {
+            git(&pair.repo, &["commit", "--no-edit"]).map_err(|e| format!("Could not finish the merge: {e}"))?;
+            Ok(format!("Finished the merge of {} into {}.", pair.branch, pair.into))
+        }
+    }
+}
+
+/// Undo the merge of the agent's branch that is under way in the main
+/// checkout. Returns what was done.
+pub fn merge_abort(dir: &Path) -> Result<String, String> {
+    let pair = pair(dir)?;
+    underway(&pair)?;
+    git(&pair.repo, &["merge", "--abort"]).map_err(|e| format!("Could not undo the merge: {e}"))?;
+    Ok(format!("{} is as it was; {} is not merged.", pair.into, pair.branch))
 }
 
 /// Whether the agent's worktree at `dir` can be removed. With `lose`
@@ -324,7 +411,7 @@ mod tests {
         let into = git(&repo, &["symbolic-ref", "--short", "HEAD"]).unwrap();
 
         // The main checkout is not an agent's worktree.
-        assert!(merge(&repo).unwrap_err().contains("main checkout"));
+        assert!(merge(&repo).unwrap_err().text().contains("main checkout"));
         assert!(remove(&repo, true).unwrap_err().contains("main checkout"));
         // Nothing to merge yet.
         assert_eq!(merge(&at.path).unwrap(), format!("{into} already has everything on agent/fix."));
@@ -335,7 +422,7 @@ mod tests {
 
         // Not while the main checkout has work that is not committed.
         std::fs::write(repo.join("a.txt"), "one\ntwo\nthree\nmine\n").unwrap();
-        assert!(merge(&at.path).unwrap_err().contains("not committed"));
+        assert!(merge(&at.path).unwrap_err().text().contains("not committed"));
         assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "one\ntwo\nthree\nmine\n");
         git(&repo, &["checkout", "--", "a.txt"]).unwrap();
 
@@ -375,12 +462,38 @@ mod tests {
         commit(&repo, "two becomes TWO");
         let before = git(&repo, &["rev-parse", "HEAD"]).unwrap();
 
-        let said = merge(&at.path).unwrap_err();
+        let stuck = merge(&at.path).unwrap_err();
+        assert_eq!(stuck, Stuck::Conflict { branch: "agent/fix".into(), into: git(&repo, &["symbolic-ref", "--short", "HEAD"]).unwrap(), files: vec!["a.txt".into()] });
+        let said = stuck.text();
         assert!(said.contains("a.txt changed on both") && said.contains("Nothing was changed"), "{said}");
         assert_eq!(git(&repo, &["rev-parse", "HEAD"]).unwrap(), before);
         assert_eq!(git(&repo, &["status", "--porcelain"]).unwrap(), "");
         assert!(git(&repo, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]).is_err());
         assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "one\nTWO\nthree\n");
+        // Nothing is under way to finish or undo.
+        assert!(merge_finish(&at.path).unwrap_err().contains("No merge is under way"));
+        assert!(merge_abort(&at.path).is_err());
+
+        // Settled by hand: the merge is left under way, and undone on request.
+        let stuck = merge_by_hand(&at.path).unwrap_err();
+        assert!(matches!(&stuck, Stuck::Underway { files, .. } if files == &["a.txt".to_string()]), "{stuck:?}");
+        assert!(stuck.text().contains("Settle a.txt"));
+        assert!(std::fs::read_to_string(repo.join("a.txt")).unwrap().contains("<<<<<<<"));
+        // Asking to merge again says the same; finishing waits for the file.
+        assert_eq!(merge(&at.path).unwrap_err(), stuck);
+        assert!(merge_finish(&at.path).unwrap_err().contains("Still to settle"));
+        assert!(merge_abort(&at.path).unwrap().contains("is not merged"));
+        assert_eq!((git(&repo, &["rev-parse", "HEAD"]).unwrap(), git(&repo, &["status", "--porcelain"]).unwrap()), (before.clone(), String::new()));
+
+        // And finished, once the file is settled and added.
+        merge_by_hand(&at.path).unwrap_err();
+        std::fs::write(repo.join("a.txt"), "one\nTWO and 2\nthree\n").unwrap();
+        git(&repo, &["add", "a.txt"]).unwrap();
+        assert!(matches!(merge(&at.path).unwrap_err(), Stuck::Underway { files, .. } if files.is_empty()));
+        assert!(merge_finish(&at.path).unwrap().starts_with("Finished the merge of agent/fix into"));
+        assert_ne!(git(&repo, &["rev-parse", "HEAD"]).unwrap(), before);
+        assert_eq!(git(&repo, &["rev-list", "--count", "HEAD..agent/fix"]).unwrap(), "0");
+        assert!(settle_request("agent/fix", "master", &["a.txt".into()]).contains("Merge the branch master into your branch agent/fix"));
         let _ = std::fs::remove_dir_all(&home);
     }
 

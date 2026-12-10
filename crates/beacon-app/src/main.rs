@@ -153,7 +153,8 @@ struct SnapshotArgs {
     agents: Option<String>,
     /// Show what the agents have changed.
     review: bool,
-    /// Over that, ask whether to "merge" or "remove" the agent shown.
+    /// Over that, ask whether to "merge" or "remove" the agent shown, or
+    /// what to do about a "conflict".
     ask: Option<String>,
     /// Display scale factor to draw at.
     scale: f32,
@@ -293,7 +294,11 @@ fn snapshot(a: SnapshotArgs) {
         shell.render(&device, &queue, &mut renderer, &view, a.size, 0.0);
         shell.show_review();
         if let Some(what) = &a.ask {
-            shell.review_ask(what == "remove");
+            if what == "conflict" {
+                shell.review_ask_conflict(&["src/login.rs", "src/session.rs"]);
+            } else {
+                shell.review_ask(what == "remove");
+            }
         }
     }
     if let Some(page) = &a.settings {
@@ -806,6 +811,10 @@ impl App {
             Action::ConfirmMergeAgent(n) => g.shell.merge_agent(n),
             Action::RemoveAgent(n) => g.shell.prompt_agent_job(n, true),
             Action::ConfirmRemoveAgent(n, lose) => g.shell.remove_agent(n, lose),
+            Action::SettleByAgent(n) => g.shell.settle_by_agent(n),
+            Action::SettleByHand(n) => g.shell.settle_by_hand(n),
+            Action::FinishMerge(n) => g.shell.end_merge(n, false),
+            Action::AbortMerge(n) => g.shell.end_merge(n, true),
             Action::RenameListed(n) => g.shell.prompt_rename_listed(n),
             Action::EndOlder => g.shell.prompt_older(),
             Action::ConfirmEndOlder => g.shell.end_older(),
