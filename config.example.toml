@@ -101,9 +101,28 @@ bell = "flash"
 # while others are open gets a new session; one opened when none is comes
 # back to the session left last. The button with the session's name in the
 # title bar (Ctrl+Shift+S) lists the sessions, to go to one, start one,
-# rename this one or end one. `beacon --session work` opens a window on
+# rename one or end one. `beacon --session work` opens a window on
 # the session of that name.
+#
+# A session is shown by one window: asking for one that another window
+# shows brings that window forward. Ctrl+Shift+] and Ctrl+Shift+[ go to
+# the next and previous session, Ctrl+Shift+L back to the last one.
+# "Detach" in the palette closes the window and leaves its session
+# running, and "Move this tab to a session" sends a tab, with its shells
+# as they are, to another. When a shell wants you in a session no window
+# shows, the windows that are open say so.
 persist = false
+
+# A session can start with tabs of its own. A new session of this name,
+# from the list of sessions or `beacon --session api`, opens these tabs;
+# once it runs it is a session like any other.
+# [[layout]]
+# name = "api"
+# tabs = [
+#     { dir = "C:/work/api", command = "nvim" },
+#     { dir = "C:/work/api" },
+#     { dir = "~" },
+# ]
 
 # Agents: a coding agent in a git worktree of its own. Start one with
 # Ctrl+Shift+A in the window, or `beacon agent <name>` in a repository.
@@ -147,6 +166,9 @@ command = "cmd.exe /k claude"
 #   toggle-sidebar    ctrl+shift+b      sessions          ctrl+shift+s
 #   find              ctrl+shift+f      new-session       (none)
 #   rename-session    (none)            previous-prompt   ctrl+shift+pageup
+#   next-session      ctrl+shift+]      previous-session  ctrl+shift+[
+#   last-session      ctrl+shift+l      detach            (none)
+#   move-tab          (none)
 #                                       next-prompt       ctrl+shift+pagedown
 #   zoom-pane         ctrl+shift+z      increase-font-size  ctrl+equal
 #   reset-font-size   ctrl+0            decrease-font-size  ctrl+minus

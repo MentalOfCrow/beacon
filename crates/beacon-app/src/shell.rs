@@ -182,6 +182,23 @@ pub enum Action {
     /// Ask whether to end the shells a daemon of an earlier version holds.
     EndOlder,
     ConfirmEndOlder,
+    /// Go to the next session no other window shows, or the one before.
+    NextSession,
+    PrevSession,
+    /// Go back to the session this window showed before this one.
+    LastSession,
+    /// Close the window; its session keeps running.
+    Detach,
+    /// Ask which session the tab in view should move to.
+    MoveTab,
+    /// Move it to the session at this place in the list, or to a new
+    /// one under the name typed.
+    MoveTabTo(usize),
+    MoveTabNew,
+    /// Start the session the layout at this place in the config describes.
+    StartLayout(usize),
+    /// Go to a session where a shell is waiting for the user.
+    GoWaiting,
 }
 
 /// What a thread working on an agent's repository says when it is done.
@@ -561,6 +578,8 @@ enum Mode {
     Remove(usize),
     /// Whether to end the shells of an earlier version's daemon.
     Older,
+    /// The session the tab in view should move to.
+    MoveTab,
 }
 
 struct Entry {
@@ -575,6 +594,18 @@ struct Entry {
     /// The session the row is, by its place in the list: such a row
     /// has its own buttons to rename and end it.
     session: Option<usize>,
+}
+
+/// Let another window of this program come to the front when it is
+/// asked to, which Windows only allows a background window if the one
+/// in front says so.
+fn allow_foreground() {
+    #[cfg(windows)]
+    // SAFETY: a plain system call; it fails harmlessly when this
+    // process is not the one in front.
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(windows_sys::Win32::UI::WindowsAndMessaging::ASFW_ANY);
+    }
 }
 
 /// How long ago a session was left, in words.
@@ -664,6 +695,12 @@ pub struct Shell {
     renaming: String,
     /// Daemons of earlier versions that still run, by their pipes.
     older: Vec<String>,
+    /// The session this window showed before the one it shows.
+    last_session: String,
+    /// Sessions no window shows where a shell is waiting for the user.
+    calling: Vec<String>,
+    /// Set when another window asked for this one's session.
+    raise: bool,
     /// The layout last given to the daemon.
     saved_layout: Vec<u8>,
     /// Shortcut text shown beside palette commands, by action.
@@ -753,6 +790,9 @@ impl Shell {
             sessions: Vec::new(),
             renaming: String::new(),
             older: Vec::new(),
+            last_session: String::new(),
+            calling: Vec::new(),
+            raise: false,
             saved_layout: Vec::new(),
             hints: Default::default(),
             chrome: Vec::new(),
@@ -900,7 +940,15 @@ impl Shell {
     /// is not running. On failure shells stay in this process.
     pub fn connect_sessions(&mut self, pipe: &str, launch: beacon_mux::Launch) {
         self.mux_at = Some((pipe.to_string(), launch.clone()));
-        match beacon_mux::Client::connect_as(pipe, Some(launch), &self.attach, self.wake.clone()) {
+        allow_foreground();
+        match beacon_mux::Client::connect_as(pipe, Some(launch.clone()), &self.attach, self.wake.clone()) {
+            // The session asked for is on show: its window comes
+            // forward, and this one starts a session of its own.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && self.attach != beacon_mux::ATTACH_NEW => {
+                let asked = std::mem::replace(&mut self.attach, beacon_mux::ATTACH_NEW.into());
+                self.connect_sessions(pipe, launch);
+                self.notify(&format!("Session {asked} is open in another window, which was asked to come forward.\nThis window shows a new session."), false);
+            }
             Ok(client) => {
                 client.set_scrollback(self.config.terminal.scrollback);
                 self.session_name = client.session.clone();
@@ -1005,6 +1053,8 @@ impl Shell {
         let keep = self.keep_shells;
         match self.mux.as_mut().filter(|_| keep).map(|mux| mux.sessions()) {
             Some(Ok(sessions)) => {
+                // A call is over once a window shows the session or its shell stopped waiting.
+                self.calling.retain(|name| sessions.iter().any(|s| s.name == *name && s.windows == 0 && s.status == Status::Waiting));
                 self.sessions = sessions;
                 true
             }
@@ -1088,10 +1138,13 @@ impl Shell {
         }
         let Some((pipe, launch)) = self.mux_at.clone() else { return };
         self.save_layout();
+        allow_foreground();
         let client = match beacon_mux::Client::connect_as(&pipe, Some(launch), attach, self.wake.clone()) {
             Ok(client) => client,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return self.notify(&format!("Session {attach} is open in another window, which was asked to come forward."), false),
             Err(e) => return self.notify(&format!("Could not open the session: {e}"), true),
         };
+        self.last_session = std::mem::take(&mut self.session_name);
         client.set_scrollback(self.config.terminal.scrollback);
         // Tabs with shells of this window's own stay; the rest belong to
         // the session being left, and letting go of them ends nothing.
@@ -1099,11 +1152,134 @@ impl Shell {
         self.session_name = client.session.clone();
         self.mux = Some(client);
         self.saved_layout.clear();
-        self.restore_sessions();
+        self.calling.retain(|name| *name != self.session_name);
+        if !self.restore_sessions() {
+            self.open_layout();
+        }
         self.tabs.extend(own);
         if self.tabs.is_empty() {
             self.new_tab(None);
         }
+    }
+
+    /// Give a session that has no shells yet the tabs the config file
+    /// lists for its name. Returns whether it had any to give.
+    pub fn open_layout(&mut self) -> bool {
+        if !self.persistent() {
+            return false;
+        }
+        let Some(layout) = self.config.layout.iter().find(|l| l.name == self.session_name).cloned() else { return false };
+        let before = self.tabs.len();
+        for tab in &layout.tabs {
+            let place = tab.place();
+            if let Some(missing) = place.as_ref().filter(|dir| !dir.is_dir()) {
+                self.notify(&format!("Layout {}: there is no directory {}.", layout.name, missing.display()), true);
+                continue;
+            }
+            let Some((id, pane)) = self.spawn_pane_in(tab.command.as_deref(), place.as_deref(), "") else { continue };
+            self.tabs.push(Tab { tree: Tree::new(id, pane), focus: id, zoomed: false, number: self.next_number });
+            self.next_number += 1;
+        }
+        self.active = before.min(self.tabs.len().saturating_sub(1));
+        self.tabs.len() > before
+    }
+
+    /// Start the session the layout at `index` of the config describes.
+    pub fn start_layout(&mut self, index: usize) {
+        if let Some(name) = self.config.layout.get(index).map(|l| l.name.clone()) {
+            self.switch_session(&name);
+        }
+    }
+
+    /// Go `by` sessions on in the list, past those other windows show.
+    pub fn step_session(&mut self, by: isize) {
+        if !self.refresh_sessions() {
+            return;
+        }
+        let free: Vec<&str> = self.sessions.iter().filter(|s| s.windows == 0 || s.name == self.session_name).map(|s| s.name.as_str()).collect();
+        let here = free.iter().position(|name| *name == self.session_name).unwrap_or(0);
+        let to = free.get((here as isize + by).rem_euclid(free.len().max(1) as isize) as usize).copied().unwrap_or_default().to_string();
+        if to.is_empty() || to == self.session_name {
+            return self.notify("There is no other session to go to.", false);
+        }
+        self.switch_session(&to);
+    }
+
+    /// Go back to the session this window showed before this one.
+    pub fn last_session(&mut self) {
+        if !self.refresh_sessions() {
+            return;
+        }
+        let last = self.last_session.clone();
+        if last.is_empty() || !self.sessions.iter().any(|s| s.name == last) {
+            return self.notify("This window has shown no other session that is still running.", false);
+        }
+        self.switch_session(&last);
+    }
+
+    /// Go to a session where a shell is waiting for the user.
+    pub fn go_waiting(&mut self) {
+        if let Some(name) = self.calling.first().cloned() {
+            self.switch_session(&name);
+        }
+    }
+
+    /// Whether another window asked for this one to come forward.
+    pub fn take_raise(&mut self) -> bool {
+        std::mem::take(&mut self.raise)
+    }
+
+    /// Ask which session the tab in view should move to.
+    pub fn prompt_move(&mut self) {
+        if self.refresh_sessions() {
+            self.close_settings_inside();
+            self.palette = Some(Palette { mode: Mode::MoveTab, ..Palette::default() });
+        }
+    }
+
+    /// The sessions the tab in view can move to, and a new one under
+    /// the name typed.
+    fn move_entries(&self, query: &str) -> Vec<Entry> {
+        let mut all: Vec<Entry> = Vec::new();
+        for (i, s) in self.sessions.iter().enumerate().filter(|(_, s)| s.name != self.session_name) {
+            let shells = if s.panes == 1 { "1 shell".to_string() } else { format!("{} shells", s.panes) };
+            all.push(Entry { dot: Some(s.status), label: format!("Move this tab to {}", s.name), hint: shells, action: Action::MoveTabTo(i), detail: String::new(), session: None });
+        }
+        all.retain(|e| matches(query, &e.label));
+        let name = query.trim();
+        if !name.is_empty() && !name.starts_with('+') && !self.sessions.iter().any(|s| s.name == name) {
+            all.push(Entry { dot: None, label: format!("Move this tab to a new session \u{201c}{name}\u{201d}"), hint: String::new(), action: Action::MoveTabNew, detail: String::new(), session: None });
+        }
+        all
+    }
+
+    pub fn move_tab_listed(&mut self, index: usize) {
+        if let Some(name) = self.sessions.get(index).map(|s| s.name.clone()) {
+            self.move_tab(&name);
+        }
+    }
+
+    /// Move the tab in view, with its shells as they are, to the
+    /// session `name`. The window keeps a tab.
+    pub fn move_tab(&mut self, name: &str) {
+        let name = name.trim();
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        let panes: Option<Vec<u64>> = tab.tree.leaves().iter().map(|(_, _, pane)| pane.session.remote_id()).collect();
+        let (Some(panes), Some(mux)) = (panes, self.mux.as_ref().filter(|_| self.keep_shells)) else { return self.notify("Only shells kept running in the background can move to another session.", true) };
+        if name.is_empty() || name == self.session_name {
+            return;
+        }
+        for pane in panes {
+            mux.move_pane(pane, name);
+        }
+        // Letting go of the tab ends nothing: its shells are the daemon's.
+        self.tabs.remove(self.active);
+        self.active = self.active.min(self.tabs.len().saturating_sub(1));
+        if self.tabs.is_empty() {
+            self.new_tab(None);
+        }
+        self.save_layout();
+        self.notify(&format!("Moved the tab to session {name}."), false);
     }
 
     /// Show the session at `index` of the list last asked for.
@@ -1155,6 +1331,10 @@ impl Shell {
             all.push(Entry { dot: Some(s.status), label: s.name.clone(), hint, action: Action::AttachSession(i), detail, session: Some(i) });
         }
         all.push(Entry { detail: String::new(), session: None, dot: None, label: "New session".into(), hint: String::new(), action: Action::NewSession });
+        for (i, layout) in self.config.layout.iter().enumerate().filter(|(_, l)| !l.name.is_empty() && !self.sessions.iter().any(|s| s.name == l.name)) {
+            let tabs = if layout.tabs.len() == 1 { "1 tab".to_string() } else { format!("{} tabs", layout.tabs.len()) };
+            all.push(Entry { detail: String::new(), session: None, dot: None, label: format!("Start {}", layout.name), hint: format!("layout  \u{b7}  {tabs}"), action: Action::StartLayout(i) });
+        }
         all.retain(|e| matches(query, &e.label) || matches(query, &e.detail));
         // A name that no session has starts one.
         let name = query.trim();
@@ -1192,6 +1372,20 @@ impl Shell {
             }
             if let Event::Renamed { name } = &event {
                 self.session_name = name.clone();
+                continue;
+            }
+            if matches!(event, Event::Raise) {
+                self.raise = true;
+                continue;
+            }
+            // A shell wants the user in a session nobody is looking at.
+            if let Event::Calling { session, what } = &event {
+                if !self.calling.contains(session) {
+                    self.calling.push(session.clone());
+                    let what = if what.is_empty() { String::new() } else { format!(": {what}") };
+                    self.notify(&format!("Session {session} is waiting for you{what}.\nGo there from the list of sessions, or with \u{201c}Go to the waiting session\u{201d} in the command palette."), false);
+                    self.rings += 1;
+                }
                 continue;
             }
             // A pane started from outside this window gets a tab here.
@@ -2486,6 +2680,7 @@ impl Shell {
         match self.palette.as_ref().map(|p| p.mode).unwrap_or_default() {
             Mode::Agent => return one(format!("Start agent \u{201c}{name}\u{201d} in its own worktree"), Action::StartAgent),
             Mode::Rename => return one(format!("Rename session {} to \u{201c}{name}\u{201d}", self.renamed()), Action::ApplyRename),
+            Mode::MoveTab => return self.move_entries(query),
             Mode::Older => {
                 let entry = |label: &str, action| Entry { detail: String::new(), session: None, dot: None, label: label.into(), hint: String::new(), action };
                 return vec![entry("Leave them running", Action::TogglePalette), entry("End them; windows of the earlier version lose their shells", Action::ConfirmEndOlder)];
@@ -2528,6 +2723,18 @@ impl Shell {
         let mut all: Vec<Entry> = fixed.into_iter().map(|(label, action)| Entry { detail: String::new(), session: None, dot: None, label: label.into(), hint: self.hints.get(&action).cloned().unwrap_or_default(), action }).collect();
         all.extend(self.tabs.iter().enumerate().map(|(i, tab)| Entry { detail: String::new(), session: None, dot: None, label: format!("Go to tab {}: {}", i + 1, tab.title()), hint: String::new(), action: Action::SelectTab(i) }));
         all.extend(self.profiles.iter().enumerate().filter(|(_, p)| !p.in_use).map(|(i, p)| Entry { detail: String::new(), session: None, dot: None, label: format!("Load profile: {}", p.name), hint: String::new(), action: Action::LoadProfile(i) }));
+        let mut more: Vec<(String, Action)> = Vec::new();
+        if self.persistent() {
+            more.push((format!("Detach: close this window, session {} keeps running", self.session_name), Action::Detach));
+            more.push(("Next session".into(), Action::NextSession));
+            more.push(("Previous session".into(), Action::PrevSession));
+            more.push(("Last session".into(), Action::LastSession));
+            more.push(("Move this tab to a session\u{2026}".into(), Action::MoveTab));
+        }
+        if let Some(name) = self.calling.first() {
+            more.push((format!("Go to the waiting session: {name}"), Action::GoWaiting));
+        }
+        all.extend(more.into_iter().map(|(label, action)| Entry { detail: String::new(), session: None, dot: None, label, hint: self.hints.get(&action).cloned().unwrap_or_default(), action }));
         if !self.older.is_empty() {
             all.push(Entry { detail: String::new(), session: None, dot: None, label: "End the earlier version\u{2019}s shells\u{2026}".into(), hint: String::new(), action: Action::EndOlder });
         }
@@ -2723,7 +2930,7 @@ impl Shell {
             .children(more)
             .child(ui::row().id(ID_NEW_TAB).w(30.0 * s).h(30.0 * s).center().radius(7.0 * s).hover_bg(t.hover).child(self.icon("\u{E710}", 10.0, t.text_dim)))
             .child(ui::spacer().min_w(48.0 * s).fill_h().id(ID_DRAG))
-            .children(session.map(|name| ui::row().id(ID_SESSIONS).h(28.0 * s).pad(10.0 * s, 0.0).gap(8.0 * s).radius(7.0 * s).hover_bg(t.hover).child(self.icon("\u{E7C4}", 11.0, t.text_dim)).child(ui::text(name, 12.0 * s, t.text_dim))))
+            .children(session.map(|name| ui::row().id(ID_SESSIONS).h(28.0 * s).pad(10.0 * s, 0.0).gap(8.0 * s).radius(7.0 * s).hover_bg(t.hover).child(self.icon("\u{E7C4}", 11.0, t.text_dim)).child(ui::text(name, 12.0 * s, t.text_dim)).children((!self.calling.is_empty()).then(|| El::default().w(7.0 * s).h(7.0 * s).radius(3.5 * s).bg(t.waiting)))))
             .child(El::default().w(if chip_w > 0.0 { 6.0 * s } else { 0.0 }))
             .child(window_button(ID_SETTINGS, "\u{E713}", t.hover))
             .child(window_button(ID_MINIMIZE, "\u{E921}", t.hover))
@@ -2790,6 +2997,7 @@ impl Shell {
                     Mode::Merge(_) => "Merge the agent\u{2019}s branch into the main checkout?",
                     Mode::Remove(_) => "Remove the agent? Its pane closes; its worktree and branch are deleted",
                     Mode::Older => "End the shells an earlier version of Beacon left running?",
+                    Mode::MoveTab => "Move this tab to a session, or type a name for a new one",
                     Mode::Commands => "Type a command",
                 },
                 14.0 * s,
@@ -2801,7 +3009,11 @@ impl Shell {
 
         // As many rows as the window has room for; keep the selected one in view.
         let pitch = if entries.iter().any(|e| e.session.is_some()) { 54.0 } else { 36.0 };
-        let room = ((self.size.1 as f32 - 180.0 * s) / (pitch * s)).floor().max(1.0) as usize;
+        // More of the session marked: each of its shells, and the end of a screen.
+        let marked = entries.get(p.selected).and_then(|e| e.session).and_then(|n| self.sessions.get(n)).filter(|_| p.mode == Mode::Sessions);
+        let (shells, screen): (Vec<&str>, Vec<&str>) = marked.map(|m| (if m.shells.len() > 1 { m.shells.iter().map(String::as_str).take(6).collect() } else { Vec::new() }, m.screen.lines().collect())).unwrap_or_default();
+        let more_h = if shells.is_empty() && screen.is_empty() { 0.0 } else { (shells.len() as f32 * 18.0 + screen.len() as f32 * 15.0 + if screen.is_empty() { 20.0 } else { 40.0 }) * s };
+        let room = ((self.size.1 as f32 - 180.0 * s - more_h) / (pitch * s)).floor().max(1.0) as usize;
         let shown = PALETTE_ROWS.min(room);
         let first = (p.selected + 1).saturating_sub(shown);
         let rows = entries.iter().enumerate().skip(first).take(shown).map(|(i, e)| {
@@ -2847,6 +3059,7 @@ impl Shell {
                     Mode::Agent => "The agent gets a branch and a worktree of that name",
                     Mode::Rename => "Shells and tabs stay as they are",
                     Mode::Sessions | Mode::Commands | Mode::End(_) | Mode::Merge(_) | Mode::Remove(_) | Mode::Older => "Nothing matches",
+                    Mode::MoveTab => "Type a name to move the tab to a new session",
                 },
                 13.0 * s,
                 t.text_dim,
@@ -2854,6 +3067,21 @@ impl Shell {
         }
 
         let mut panel = ui::col().id(ID_PALETTE).w(width).bg(t.panel).radius(10.0 * s).border(1.0, t.panel_border).child(field).child(El::default().h(1.0).bg(t.panel_border)).child(list);
+        if more_h > 0.0 {
+            let inner = width - 36.0 * s;
+            let mut more = ui::col().w(width).pad(18.0 * s, 10.0 * s).gap(0.0);
+            for shell in &shells {
+                more = more.child(ui::row().w(inner).h(18.0 * s).gap(8.0 * s).child(El::default().w(4.0 * s).h(4.0 * s).radius(2.0 * s).bg(t.text_dim)).child(ui::text(*shell, 11.5 * s, t.text_dim).truncate()));
+            }
+            if !screen.is_empty() {
+                let mut lines = ui::col().w(inner).pad(10.0 * s, 7.0 * s).radius(6.0 * s).bg(t.sunken);
+                for line in &screen {
+                    lines = lines.child(ui::row().w(inner - 20.0 * s).h(15.0 * s).child(ui::text(*line, 10.5 * s, t.text_dim).font(Font::Mono).truncate()));
+                }
+                more = more.child(El::default().h(if shells.is_empty() { 0.0 } else { 6.0 * s })).child(lines);
+            }
+            panel = panel.child(El::default().h(1.0).bg(t.panel_border)).child(more);
+        }
         if p.mode == Mode::Sessions {
             // What the keys do to the session marked.
             let key = |keys: &str, does: &str| ui::row().gap(6.0 * s).child(ui::text(keys, 11.0 * s, t.text)).child(ui::text(does, 11.0 * s, t.text_dim));
@@ -3417,16 +3645,54 @@ mod tests {
         second.rename_session("notes");
         assert_eq!(second.notices.len(), 1, "its own name again is no change");
 
+        // From one session to the next that no window shows, and back to the last.
+        second.step_session(1);
+        assert_eq!(second.session_name(), Some("spare"), "past session 1, which the first window shows");
+        second.last_session();
+        assert_eq!(second.session_name(), Some("notes"));
+        second.step_session(-1);
+        assert_eq!(second.session_name(), Some("spare"));
+        second.last_session();
+        assert_eq!((second.session_name(), second.tabs[0].tree.leaves().len()), (Some("notes"), 2));
+        // A session is shown by one window: asking for the first window's says so, and changes nothing.
+        second.switch_session("1");
+        assert_eq!((second.session_name(), second.notices.len()), (Some("notes"), 2));
+        assert!(second.notices[1].lines.concat().contains("open in another window"));
+        // A tab moves to another session with its shell.
+        second.new_tab(None);
+        second.prompt_move();
+        assert_eq!(second.entries("").iter().map(|e| e.label.as_str()).collect::<Vec<_>>(), ["Move this tab to 1", "Move this tab to spare"]);
+        assert_eq!(second.entries("fresh").last().unwrap().action, super::Action::MoveTabNew);
+        second.palette = None;
+        second.move_tab("spare");
+        assert_eq!(second.tabs.len(), 1);
+        settled(&[("1", 1, 1), ("notes", 2, 1), ("spare", 2, 0)]);
+        // A layout from the config file: a session that starts with its tabs.
+        second.config.layout = vec![crate::config::LayoutConfig { name: "api".into(), tabs: vec![crate::config::LayoutTab { dir: Some(std::env::temp_dir()), command: None }, crate::config::LayoutTab::default()] }];
+        second.prompt_sessions();
+        let start = second.entries("").into_iter().find(|e| e.label == "Start api").expect("the layout is offered");
+        assert_eq!((start.hint.as_str(), start.action), ("layout  \u{b7}  2 tabs", super::Action::StartLayout(0)));
+        second.palette = None;
+        second.start_layout(0);
+        assert_eq!((second.session_name(), second.tabs.len()), (Some("api"), 2));
+        settled(&[("1", 1, 1), ("notes", 2, 0), ("spare", 2, 0), ("api", 2, 1)]);
+        second.prompt_sessions();
+        assert!(!second.entries("").iter().any(|e| e.label == "Start api"), "started, it is a session like the others");
+        second.palette = None;
+        second.last_session();
+        assert_eq!(second.session_name(), Some("notes"));
+        settled(&[("1", 1, 1), ("notes", 2, 1), ("spare", 2, 0), ("api", 2, 0)]);
+
         // Closing a window leaves its session; the next window takes the
         // one left last, not one that a window is showing.
         drop(first);
-        settled(&[("1", 1, 0), ("notes", 2, 1), ("spare", 1, 0)]);
+        settled(&[("1", 1, 0), ("notes", 2, 1), ("spare", 2, 0), ("api", 2, 0)]);
         let third = window(&pipe, beacon_mux::ATTACH_AUTO);
         assert_eq!((third.session_name(), third.tabs.len()), (Some("1"), 1));
 
         // Ending everything ends the daemon.
         drop((second, third));
-        for name in ["1", "notes", "spare"] {
+        for name in ["1", "notes", "spare", "api"] {
             script.end_session(name);
         }
         let deadline = Instant::now() + Duration::from_secs(10);

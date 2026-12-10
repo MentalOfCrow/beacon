@@ -34,6 +34,10 @@ pub enum Event {
     Sessions { req: u32, sessions: Vec<SessionInfo> },
     /// The session this window shows was given a new name.
     Renamed { name: String },
+    /// Another window asked for the session this one shows: come forward.
+    Raise,
+    /// A shell wants the user in a session no window shows.
+    Calling { session: String, what: String },
     /// The daemon went away; nothing more will arrive.
     Disconnected,
 }
@@ -147,6 +151,7 @@ impl Client {
                     match greeting {
                         ServerMsg::Hello { version, session, layout, panes } if version == VERSION => Ok((r, w, panes, layout, session, started)),
                         ServerMsg::Hello { version, .. } => Err(io::Error::new(io::ErrorKind::Unsupported, format!("the running session daemon speaks version {version}, this program version {VERSION}; `beacon --end-sessions` ends it and its shells"))),
+                        ServerMsg::Taken { session } => Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("session {session} is open in another window"))),
                         _ => Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected answer from the session daemon")),
                     }
                 };
@@ -174,7 +179,9 @@ impl Client {
                             Ok(ServerMsg::Status { pane, status }) => Event::Status { pane, status },
                             Ok(ServerMsg::Sessions { req, sessions }) => Event::Sessions { req, sessions },
                             Ok(ServerMsg::Renamed { name }) => Event::Renamed { name },
-                            Ok(ServerMsg::Hello { .. }) => continue,
+                            Ok(ServerMsg::Raise) => Event::Raise,
+                            Ok(ServerMsg::Calling { session, what }) => Event::Calling { session, what },
+                            Ok(ServerMsg::Hello { .. } | ServerMsg::Taken { .. }) => continue,
                             Err(_) => {
                                 let _ = event_tx.send(Event::Disconnected);
                                 wake();
@@ -302,6 +309,12 @@ impl Client {
     /// End every shell of a session, and with them the session.
     pub fn end_session(&self, name: &str) {
         self.send(ClientMsg::EndSession { name: name.into() });
+    }
+
+    /// Put a pane into the session `session`, made if there is none by
+    /// that name. This client hears no more of the pane.
+    pub fn move_pane(&self, pane: PaneId, session: &str) {
+        self.send(ClientMsg::Move { pane, session: session.into() });
     }
 
     /// Have every pane keep this many lines of history, from now on.

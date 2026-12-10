@@ -169,10 +169,39 @@ fn shells_outlive_their_clients() {
     while let Some(event) = second.wait(Duration::from_millis(50)) {
         assert!(!matches!(event, Event::Added { .. }), "the other session's window heard of it: {event:?}");
     }
-    // A window can ask for a session by name, and shows what another window shows.
-    let mirror = window(&pipe, "work");
-    assert_eq!((mirror.session.as_str(), mirror.panes.len(), mirror.layout.as_slice()), ("work", 2, &b"their tab"[..]));
-    drop(mirror);
+    // A session is shown by one window: asking by name for one on show is
+    // refused, and its window is asked to come forward.
+    let refused = Client::connect_as(&pipe, None, "work", Arc::new(|| {})).err().expect("a second window on a session");
+    assert_eq!(refused.kind(), std::io::ErrorKind::AlreadyExists, "{refused}");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match other.wait(Duration::from_millis(200)) {
+            Some(Event::Raise) => break,
+            _ => assert!(Instant::now() < deadline, "the session's window was not asked to come forward"),
+        }
+    }
+    // The list says what each runs, and shows the end of a screen.
+    let listed = script.sessions().unwrap();
+    assert_eq!(listed.iter().map(|s| s.shells.len()).collect::<Vec<_>>(), vec![2, 2]);
+    assert!(listed.iter().all(|s| !s.screen.is_empty()), "{listed:?}");
+    // A pane moves to another session: its window gets it, and the one that sent it lets go.
+    second.move_pane(extra, "work");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match other.wait(Duration::from_millis(200)) {
+            Some(Event::Added { pane: p, .. }) if p == extra => break,
+            _ => assert!(Instant::now() < deadline, "the pane did not arrive in the other session"),
+        }
+    }
+    assert_eq!(second.list().unwrap().iter().map(|p| p.id).collect::<Vec<_>>(), vec![pane]);
+    // And back, to a session by name from a script.
+    other.move_pane(extra, "1");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while second.list().unwrap().len() != 2 {
+        assert!(Instant::now() < deadline, "the pane did not come back");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    second.attach(extra);
     // Ending a session ends its shells; with its window gone it is forgotten.
     script.end_session("work");
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -208,6 +237,17 @@ fn shells_outlive_their_clients() {
         assert!(Instant::now() < deadline, "the pane did not go idle");
         std::thread::sleep(Duration::from_millis(100));
     }
+    // A bell in a session no window shows: the windows there are hear of it.
+    let far = script.spawn_wait_to(os::SHELL, 60, 10, "", "", "quiet").unwrap();
+    script.input(far, os::BELL);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match second.wait(Duration::from_millis(200)) {
+            Some(Event::Calling { session, .. }) if session == "quiet" => break,
+            _ => assert!(Instant::now() < deadline, "the window did not hear of the waiting session"),
+        }
+    }
+    script.kill(far);
     script.kill(extra);
     drop(script);
 

@@ -127,7 +127,7 @@ fn open_tabs(shell: &mut Shell, config: &Config) {
         }
         shell.connect_sessions(&pipe, launch);
     }
-    if !shell.restore_sessions() {
+    if !shell.restore_sessions() && !shell.open_layout() {
         shell.new_tab(None);
     }
 }
@@ -776,6 +776,20 @@ impl App {
             Action::RenameListed(n) => g.shell.prompt_rename_listed(n),
             Action::EndOlder => g.shell.prompt_older(),
             Action::ConfirmEndOlder => g.shell.end_older(),
+            Action::NextSession => g.shell.step_session(1),
+            Action::PrevSession => g.shell.step_session(-1),
+            Action::LastSession => g.shell.last_session(),
+            // The session keeps running: closing the window ends nothing of it.
+            Action::Detach => el.exit(),
+            Action::MoveTab => g.shell.prompt_move(),
+            Action::MoveTabTo(n) => g.shell.move_tab_listed(n),
+            Action::MoveTabNew => {
+                if let Some(name) = typed {
+                    g.shell.move_tab(&name);
+                }
+            }
+            Action::StartLayout(n) => g.shell.start_layout(n),
+            Action::GoWaiting => g.shell.go_waiting(),
         }
         if g.shell.tabs.is_empty() {
             el.exit();
@@ -955,6 +969,12 @@ impl ApplicationHandler<()> for App {
         let Some(g) = &mut self.gfx else { return };
         if g.shell.pump() {
             g.window.request_redraw();
+        }
+        // Another window asked for the session this one shows.
+        if g.shell.take_raise() {
+            g.window.set_minimized(false);
+            g.window.focus_window();
+            g.window.request_user_attention(Some(winit::window::UserAttentionType::Informational));
         }
         // A pane rang its bell, or an agent began waiting for an answer.
         if g.shell.take_ring() {

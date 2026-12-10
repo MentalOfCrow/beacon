@@ -131,6 +131,11 @@ const ACTIONS: &[(&str, Action)] = &[
     ("find", Action::Find),
     ("new-session", Action::NewSession),
     ("rename-session", Action::RenameSession),
+    ("next-session", Action::NextSession),
+    ("previous-session", Action::PrevSession),
+    ("last-session", Action::LastSession),
+    ("detach", Action::Detach),
+    ("move-tab", Action::MoveTab),
 ];
 
 /// Bindings in effect when the config file says nothing.
@@ -167,6 +172,9 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("ctrl+shift+b", "toggle-sidebar"),
     ("ctrl+shift+s", "sessions"),
     ("ctrl+shift+f", "find"),
+    ("ctrl+shift+bracketright", "next-session"),
+    ("ctrl+shift+bracketleft", "previous-session"),
+    ("ctrl+shift+l", "last-session"),
 ];
 
 /// A shortcut in effect.

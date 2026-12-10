@@ -24,7 +24,7 @@ Version 0.4.0, December 2026.
 - Bell as a flash or a sound, cursor blink, padding.
 
 ### Sessions
-- A daemon keeps shells alive when a window closes (protocol version 7).
+- A daemon keeps shells alive when a window closes (protocol version 8).
 - Each window is on a session of its own; sessions are listed, switched,
   renamed and ended from the title bar or the palette, with a question
   before one is ended. The list says of each what its shells run and
@@ -32,6 +32,16 @@ Version 0.4.0, December 2026.
   (Delete) from its own row.
 - `beacon --session <name>`, and `beacon ctl` to list, spawn, rename and
   end, with a question before a session is ended (`--yes` answers it).
+- The list shows more of the session marked: each of its shells and the
+  last lines of a screen.
+- A session is shown by one window; asking for one on show brings its
+  window forward.
+- Next, previous and last session by key (Ctrl+Shift+], [ and L); detach
+  as a command; a tab moved, with its shells, to another session.
+- A shell that starts waiting in a session no window shows is announced
+  in the windows that are open, with a mark on the session button.
+- Layouts in the config file (`[[layout]]`): a session that starts with
+  tabs of its own, each in its directory with its command.
 - After an upgrade, a window says when an earlier version's daemon still
   holds shells, and the palette or `beacon --end-sessions` ends them.
 

@@ -36,6 +36,8 @@ pub struct Config {
     pub terminal: TerminalConfig,
     pub session: SessionConfig,
     pub agent: AgentConfig,
+    /// Sessions that start with tabs of their own: `[[layout]]` tables.
+    pub layout: Vec<LayoutConfig>,
     /// Shortcut changes: key combination to action name, or "none".
     pub keys: std::collections::BTreeMap<String, String>,
     /// Directory of the file this was read from, for relative paths.
@@ -52,6 +54,35 @@ pub struct FontConfig {
     pub size: f32,
     /// Height of a terminal line, as a multiple of the font size.
     pub line_height: f32,
+}
+
+/// The tabs a session of this name starts with, when it is new.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct LayoutConfig {
+    pub name: String,
+    pub tabs: Vec<LayoutTab>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct LayoutTab {
+    /// Where the tab's shell starts; `~` is the home directory.
+    pub dir: Option<PathBuf>,
+    /// What runs in it instead of the shell.
+    pub command: Option<String>,
+}
+
+impl LayoutTab {
+    /// The directory, with a leading `~` made the home directory.
+    pub fn place(&self) -> Option<PathBuf> {
+        let dir = self.dir.as_ref()?;
+        let home = || std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from);
+        match dir.strip_prefix("~") {
+            Ok(rest) => home().map(|home| if rest.as_os_str().is_empty() { home } else { home.join(rest) }),
+            Err(_) => Some(dir.clone()),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -180,7 +211,7 @@ fn default_shell() -> String {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { overridden: Vec::new(), shell: default_shell(), font: FontConfig::default(), window: WindowConfig::default(), theme: ThemeConfig::default(), terminal: TerminalConfig::default(), session: SessionConfig::default(), agent: AgentConfig::default(), keys: Default::default(), dir: None }
+        Config { overridden: Vec::new(), shell: default_shell(), font: FontConfig::default(), window: WindowConfig::default(), theme: ThemeConfig::default(), terminal: TerminalConfig::default(), session: SessionConfig::default(), agent: AgentConfig::default(), layout: Vec::new(), keys: Default::default(), dir: None }
     }
 }
 
@@ -396,5 +427,12 @@ mod tests {
         assert!(Config::parse("[window]\nopacty = 0.5\n").is_err(), "misspelled key");
         assert!(Config::parse("[theme]\naccent = \"blue\"\n").is_err(), "bad colour");
         assert!(Config::parse("[window]\nbackdrop = \"glass\"\n").is_err(), "unknown backdrop");
+        // Layouts: sessions that start with tabs of their own.
+        let with = Config::parse("[[layout]]\nname = \"api\"\ntabs = [{ dir = \"C:/work/api\", command = \"nvim\" }, { dir = \"~\" }, {}]\n\n[[layout]]\nname = \"notes\"\n").unwrap();
+        assert_eq!(with.layout.iter().map(|l| (l.name.as_str(), l.tabs.len())).collect::<Vec<_>>(), [("api", 3), ("notes", 0)]);
+        assert_eq!((with.layout[0].tabs[0].command.as_deref(), with.layout[0].tabs[0].place()), (Some("nvim"), Some(PathBuf::from("C:/work/api"))));
+        assert!(with.layout[0].tabs[1].place().is_some_and(|home| home != std::path::Path::new("~")));
+        assert_eq!(with.layout[0].tabs[2].place(), None);
+        assert!(Config::parse("[[layout]]\nname = \"x\"\ntab = []\n").is_err());
     }
 }

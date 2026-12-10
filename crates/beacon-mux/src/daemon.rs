@@ -42,6 +42,15 @@ struct Pane {
     label: String,
     cwd: String,
     session: SessionId,
+    /// When it last wrote anything.
+    wrote: Instant,
+}
+
+impl Pane {
+    /// What it runs and where, in a few words.
+    fn running(&self) -> String {
+        running(&self.label, &self.term.title().unwrap_or_default(), &self.term.pwd().and_then(|pwd| beacon_vt::directory_of(&pwd)).unwrap_or_else(|| self.cwd.clone()))
+    }
 }
 
 enum Event {
@@ -127,14 +136,17 @@ impl Daemon {
                 let panes = self.panes.values().filter(|p| p.session == s.id);
                 let mut oldest: Vec<(&PaneId, &Pane)> = self.panes.iter().filter(|(_, p)| p.session == s.id).collect();
                 oldest.sort_by_key(|(id, _)| **id);
-                let said = oldest.iter().map(|(_, p)| running(&p.label, &p.term.title().unwrap_or_default(), &p.term.pwd().and_then(|pwd| beacon_vt::directory_of(&pwd)).unwrap_or_else(|| p.cwd.clone())));
+                let shells: Vec<String> = oldest.iter().map(|(_, p)| p.running()).collect();
+                let screen = oldest.iter().max_by_key(|(_, p)| p.wrote).map(|(_, p)| last_lines(&p.term.plain_text().unwrap_or_default(), 8)).unwrap_or_default();
                 SessionInfo {
                     name: s.name.clone(),
                     panes: panes.clone().count() as u32,
                     windows: self.windows.values().filter(|w| **w == s.id).count() as u32,
                     status: panes.map(|p| p.status).max_by_key(|status| *status as u8).unwrap_or(Status::Idle),
-                    about: about(said),
+                    about: about(shells.iter().cloned()),
                     idle: s.since.elapsed().as_secs().min(u32::MAX as u64) as u32,
+                    shells: shells.into_iter().filter(|s| !s.is_empty()).take(12).collect(),
+                    screen,
                 }
             })
             .collect()
@@ -165,7 +177,7 @@ impl Daemon {
             }
             let _ = events.send(Event::Closed(id));
         });
-        self.panes.insert(id, Pane { pty, input, term, size: (cols, rows), watchers: Vec::new(), tracker: Tracker::new(), status: Status::Idle, label, cwd, session });
+        self.panes.insert(id, Pane { pty, input, term, size: (cols, rows), watchers: Vec::new(), tracker: Tracker::new(), status: Status::Idle, label, cwd, session, wrote: Instant::now() });
         Ok(id)
     }
 
@@ -178,6 +190,14 @@ impl Daemon {
                 p.status = status;
                 for tx in self.clients.values() {
                     let _ = tx.send(ServerMsg::Status { pane: *id, status });
+                }
+                // Nobody is looking at a session no window shows: the
+                // windows there are hear that it wants the user.
+                if status == Status::Waiting && !self.windows.values().any(|s| *s == p.session) {
+                    let session = self.sessions.iter().find(|s| s.id == p.session).map(|s| s.name.clone()).unwrap_or_default();
+                    for tx in self.windows.keys().filter_map(|window| self.clients.get(window)) {
+                        let _ = tx.send(ServerMsg::Calling { session: session.clone(), what: p.running() });
+                    }
                 }
             }
         }
@@ -197,6 +217,14 @@ impl Daemon {
             ClientMsg::Hello { attach, .. } => {
                 let (mut name, mut layout) = (String::new(), Vec::new());
                 if !attach.is_empty() {
+                    // A session is shown by one window: asking for one
+                    // that is on show brings its window forward instead.
+                    if let Some(taken) = self.session_id(attach.trim()).filter(|id| !attach.starts_with('+') && self.windows.values().any(|w| w == id)) {
+                        for (window, _) in self.windows.iter().filter(|(_, s)| **s == taken) {
+                            self.send(*window, ServerMsg::Raise);
+                        }
+                        return self.send(client, ServerMsg::Taken { session: attach.trim().to_string() });
+                    }
                     let id = self.attach(&attach);
                     self.windows.insert(client, id);
                     if let Some(s) = self.sessions.iter().find(|s| s.id == id) {
@@ -299,6 +327,21 @@ impl Daemon {
                     let _ = p.pty.kill();
                 }
             }
+            ClientMsg::Move { pane, session } => {
+                let name = session.trim();
+                if name.is_empty() || name.starts_with('+') || !self.panes.contains_key(&pane) {
+                    return;
+                }
+                let to = self.session_id(name).unwrap_or_else(|| self.new_session(Some(name)));
+                let Some(p) = self.panes.get_mut(&pane) else { return };
+                p.session = to;
+                p.watchers.retain(|c| *c != client);
+                let (size, label) = (p.size, p.label.clone());
+                // A window showing where it went gets it as a tab.
+                for (window, _) in self.windows.iter().filter(|(window, s)| **window != client && **s == to) {
+                    self.send(*window, ServerMsg::Added { pane, cols: size.0, rows: size.1, label: label.clone() });
+                }
+            }
             ClientMsg::SetLayout(bytes) => {
                 let own = self.windows.get(&client).copied();
                 if let Some(s) = self.sessions.iter_mut().find(|s| Some(s.id) == own) {
@@ -313,6 +356,7 @@ impl Daemon {
             Event::Output(id, bytes) => {
                 let Some(p) = self.panes.get_mut(&id) else { return };
                 p.term.write(&bytes);
+                p.wrote = Instant::now();
                 p.tracker.output(&bytes, Instant::now());
                 p.watchers.retain(|c| self.clients.get(c).is_some_and(|tx| tx.send(ServerMsg::Output { pane: id, bytes: bytes.clone() }).is_ok()));
             }
@@ -358,6 +402,14 @@ fn running(label: &str, title: &str, dir: &str) -> String {
         (false, true) => what,
         (false, false) => format!("{what} in {place}"),
     }
+}
+
+/// The last `most` lines of `text` that have anything on them, each cut
+/// to what a small preview can show.
+fn last_lines(text: &str, most: usize) -> String {
+    let mut lines: Vec<String> = text.lines().rev().map(str::trim_end).filter(|l| !l.is_empty()).take(most).map(|l| l.chars().take(160).collect()).collect();
+    lines.reverse();
+    lines.join("\n")
 }
 
 /// A session's shells in a line: the first three that differ, and how
@@ -449,7 +501,7 @@ pub fn run(pipe: &str) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{about, running};
+    use super::{about, last_lines, running};
 
     #[test]
     fn a_session_says_what_its_shells_run_and_where() {
@@ -462,5 +514,7 @@ mod tests {
         let shells = ["a in x", "", "a in x", "b", "c", "d", "e"].map(String::from);
         assert_eq!(about(shells.into_iter()), "a in x, b, c and 2 more");
         assert_eq!(about(std::iter::empty()), "");
+        assert_eq!(last_lines("one\n\ntwo  \nthree\n\n\n", 2), "two\nthree");
+        assert_eq!(last_lines("", 8), "");
     }
 }
