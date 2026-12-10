@@ -3410,6 +3410,8 @@ mod tests {
             shell.scroll_prompts(1);
             live(shell)
         });
+        // A shell at its prompt leaves the mouse to selecting.
+        assert!(!shell.active_session().unwrap().term.mouse_tracking(), "{program} at its prompt holds the mouse");
     }
 
     #[test]
