@@ -52,12 +52,21 @@ Version 0.4.0, December 2026.
   and deleted; `beacon --profile <name>`; "Load profile" in the palette.
 - Options set by a command-line flag are marked as such.
 - Shortcuts recorded in the dialog; a command palette.
+- Ctrl+C copies what is selected and interrupts otherwise; Ctrl+V pastes.
+
+### Finding faults
+- A window that stops answering for five seconds writes a note of what
+  it was doing, and on Windows a dump of its threads' stacks, to
+  `%LOCALAPPDATA%\Beacon\hangs`. Nothing is sent anywhere.
 
 ### Agents
 - Coding agents started in git worktrees of their own, in the directory
   of the focused pane, with their status in the tab and a notice when one
   ends.
 - An MCP server over the daemon: list sessions and panes, spawn panes.
+- A view of what each agent has changed since its branch began: files,
+  lines added and removed, commits, and the difference itself to read
+  (Ctrl+Shift+R). It only reads; nothing in it changes a repository.
 
 ## Next
 
@@ -83,8 +92,9 @@ Version 0.4.0, December 2026.
   offers them: it matches letters in either case and has no other way.
 - Images in the terminal (Kitty graphics), once libghostty offers them to
   embedders.
-- A fuller agent workspace: an overview of all agents, their diffs, and
-  merging a worktree back.
+- More of the agent workspace: merging an agent's branch back and
+  removing its worktree, with a question first and a way through
+  conflicts.
 - Importing themes and settings from other terminals.
 - Licensing and the commercial release.
 

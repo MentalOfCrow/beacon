@@ -41,11 +41,13 @@ mod keys;
 mod mcp;
 mod panes;
 mod profiles;
+mod review;
 mod settings;
 mod shell;
 #[cfg(test)]
 mod testing;
 mod theme;
+mod watchdog;
 
 use beacon_render::Renderer;
 use beacon_vt::{KeyAction, KeyInput, mods};
@@ -148,6 +150,8 @@ struct SnapshotArgs {
     /// Show the agents sidebar, with the tabs named as these agents
     /// (name or name:status, comma separated; empty for no agents).
     agents: Option<String>,
+    /// Show what the agents have changed.
+    review: bool,
     /// Display scale factor to draw at.
     scale: f32,
     /// Also show an informational notice.
@@ -280,6 +284,11 @@ fn snapshot(a: SnapshotArgs) {
             let status = [beacon_vt::Status::Idle, beacon_vt::Status::Busy, beacon_vt::Status::Waiting].into_iter().find(|s| s.name() == status).unwrap_or_default();
             shell.label_tab(index, name, status);
         }
+    }
+    if a.review {
+        // One frame to learn the window size, then the view over it.
+        shell.render(&device, &queue, &mut renderer, &view, a.size, 0.0);
+        shell.show_review();
     }
     if let Some(page) = &a.settings {
         // One frame to learn the window size, then the dialog over it.
@@ -506,6 +515,7 @@ impl App {
     /// Read the settings again and apply what can change while running.
     /// A file with mistakes leaves everything as it is.
     fn reload_config(&mut self, quiet: bool) {
+        watchdog::stage(watchdog::Stage::Settings);
         let mut config = match Config::read(explicit_config(&self.args).as_deref()) {
             Ok(config) => config,
             Err(e) => return self.report(&format!("{e}\nKeeping the current settings."), true),
@@ -611,8 +621,10 @@ impl App {
     /// Draw the window now.
     fn draw(&mut self) {
         let Some(g) = &mut self.gfx else { return };
+        watchdog::stage(watchdog::Stage::Output);
         g.shell.pump();
         let animating = g.shell.tick();
+        watchdog::stage(watchdog::Stage::Frame);
         let frame = match g.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
             wgpu::CurrentSurfaceTexture::Outdated => {
@@ -633,10 +645,13 @@ impl App {
                 return;
             }
         };
+        watchdog::stage(watchdog::Stage::Drawing);
         let view = frame.texture.create_view(&Default::default());
         g.shell.render(&g.device, &g.queue, &mut g.renderer, &view, g.size, self.started.elapsed().as_secs_f32());
+        watchdog::stage(watchdog::Stage::Showing);
         g.window.pre_present_notify();
         g.queue.present(frame);
+        watchdog::stage(watchdog::Stage::Events);
         if g.shell.shader_on || animating {
             g.window.request_redraw(); // the effect animates, or a drag is autoscrolling
         }
@@ -746,6 +761,9 @@ impl App {
                 }
             }
             Action::SelectAgent(n) => g.shell.select_agent(n),
+            Action::Review => g.shell.toggle_review(),
+            Action::ReviewRefresh => g.shell.review_load(),
+            Action::ReviewPick(n) => g.shell.review_pick(n),
         }
         if g.shell.tabs.is_empty() {
             el.exit();
@@ -891,8 +909,13 @@ impl ApplicationHandler<()> for App {
         self.sync_settings(el);
     }
 
+    fn new_events(&mut self, _: &ActiveEventLoop, _: winit::event::StartCause) {
+        watchdog::busy();
+    }
+
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         use winit::event_loop::ControlFlow;
+        watchdog::idle();
         match self.retry {
             Some(at) if Instant::now() >= at => {
                 self.retry = None;
@@ -1082,6 +1105,27 @@ impl App {
                         action = g.shell.palette_key(key);
                     } else if let Some(text) = event.text.as_deref().filter(|t| t.chars().all(|c| !c.is_control())) {
                         g.shell.text(text);
+                    }
+                    g.window.request_redraw();
+                    if let Some(action) = action {
+                        self.perform(el, action);
+                    }
+                    return;
+                }
+                if g.shell.reviewing() && bound != Some(Action::Review) {
+                    // The view of the agents' changes has the keyboard.
+                    if event.state != ElementState::Pressed {
+                        return;
+                    }
+                    let mut action = None;
+                    match &event.logical_key {
+                        Key::Named(NamedKey::PageUp) => g.shell.review_page(-1),
+                        Key::Named(NamedKey::PageDown | NamedKey::Space) => g.shell.review_page(1),
+                        key => match edit_key(key) {
+                            Some(key) => action = g.shell.review_key(key),
+                            None if event.text.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("r")) => g.shell.review_load(),
+                            None => {}
+                        },
                     }
                     g.window.request_redraw();
                     if let Some(action) = action {
@@ -1471,6 +1515,7 @@ fn main() {
             palette: get("--palette"),
             settings: get("--settings"),
             agents: get("--agents"),
+            review: args.iter().any(|a| a == "--review"),
             scale: get("--scale").and_then(|s| s.parse().ok()).unwrap_or(1.0),
             notice: args.iter().any(|a| a == "--notice"),
             problems: problems.clone(),
@@ -1506,6 +1551,7 @@ fn main() {
         });
     }
     let mut app = App { retry: None, own_write: None, args: args.clone(), watched, reload, problems, proxy: event_loop.create_proxy(), config, keymap, backend, position: get("--pos").and_then(|s| s.split_once(',').map(|(x, y)| (x.parse().unwrap(), y.parse().unwrap()))), gfx: None, modifiers: ModifiersState::empty(), last_title_click: None, started: Instant::now() };
+    watchdog::start();
     event_loop.run_app(&mut app).unwrap();
 }
 

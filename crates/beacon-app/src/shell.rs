@@ -39,6 +39,13 @@ const ID_FIND: Id = 12;
 const ID_FIND_OLDER: Id = 13;
 const ID_FIND_NEWER: Id = 14;
 const ID_FIND_CLOSE: Id = 15;
+const ID_REVIEW_OPEN: Id = 16;
+const ID_REVIEW_GO: Id = 17;
+const ID_REVIEW_REFRESH: Id = 18;
+const ID_REVIEW_CLOSE: Id = 19;
+const ID_REVIEW_ITEM: Id = 7_000_000;
+/// The height of a line of a difference, before scaling.
+const REVIEW_LINE: f32 = 18.0;
 const ID_AGENT: Id = 6_000_000;
 const ID_TAB: Id = 1_000;
 const ID_TAB_CLOSE: Id = 2_000_000;
@@ -152,6 +159,25 @@ pub enum Action {
     ApplyRename,
     /// Go to an agent's pane, by its place in the sidebar.
     SelectAgent(usize),
+    /// Show or hide what the agents have changed.
+    Review,
+    /// Read the agents' changes again.
+    ReviewRefresh,
+    /// Show the changes of the agent at this place in the list.
+    ReviewPick(usize),
+}
+
+/// The view of what the agents have changed.
+pub struct Review {
+    /// The agent whose changes are shown, by its place in the list.
+    selected: usize,
+    /// The first line of the difference in view.
+    scroll: usize,
+    /// What is known of each agent's directory, and which are being read.
+    reports: std::collections::HashMap<String, crate::review::Report>,
+    pending: std::collections::HashSet<String>,
+    tx: std::sync::mpsc::Sender<(String, crate::review::Report)>,
+    rx: std::sync::mpsc::Receiver<(String, crate::review::Report)>,
 }
 
 /// What the settings dialog needs to know, from the shell's own fields.
@@ -561,6 +587,8 @@ pub struct Shell {
     blink_timer: Arc<std::sync::atomic::AtomicBool>,
     /// Whether the list of agents is shown beside the panes.
     pub sidebar: bool,
+    /// The view of the agents' changes, while it is open.
+    review: Option<Review>,
     /// Set while a thread is waiting to wake the window for a status change.
     status_timer: Arc<std::sync::atomic::AtomicBool>,
     notices: Vec<Notice>,
@@ -654,6 +682,7 @@ impl Shell {
             blink_timer: Default::default(),
             status_timer: Default::default(),
             sidebar: false,
+            review: None,
             notices: Vec::new(),
             font_size: config.font.size,
             fonts: config.fonts(),
@@ -1284,6 +1313,7 @@ impl Shell {
     /// Returns true if anything changed on screen.
     pub fn pump(&mut self) -> bool {
         let mut changed = self.pump_daemon();
+        changed |= self.review_pump();
         let mut exited = Vec::new();
         for (index, tab) in self.tabs.iter_mut().enumerate() {
             for (id, _, pane) in tab.tree.leaves_mut() {
@@ -1650,6 +1680,9 @@ impl Shell {
     /// full-screen programs that ask for that, and otherwise scrolls the
     /// scrollback.
     pub fn wheel(&mut self, rows: f32, mod_bits: u16) {
+        if self.review.is_some() {
+            return self.review_scroll(-(rows.round() as isize));
+        }
         // The wheel acts on the pane under the pointer without moving focus.
         let previous = self.focus_under_pointer();
         self.wheel_focused(rows, mod_bits);
@@ -1719,12 +1752,13 @@ impl Shell {
 
     pub fn toggle_palette(&mut self) {
         self.refresh_profiles();
+        self.review = None;
         self.palette = if self.palette.is_some() { None } else { Some(Palette::default()) };
     }
 
     /// Whether a panel over the window has the keyboard and the mouse.
     fn modal(&self) -> bool {
-        self.palette.is_some() || self.settings_inside()
+        self.palette.is_some() || self.review.is_some() || self.settings_inside()
     }
 
     /// Whether the settings dialog is open over this window, not in one
@@ -1918,6 +1952,7 @@ impl Shell {
 
     /// Show the pane of agent number `n` of the sidebar.
     pub fn select_agent(&mut self, n: usize) {
+        self.review = None;
         let Some((tab, pane)) = self.agents().get(n).map(|a| (a.0, a.1)) else { return };
         self.select(tab);
         if let Some(tab) = self.tabs.get_mut(tab) {
@@ -1926,6 +1961,263 @@ impl Shell {
                 tab.zoomed = false;
             }
         }
+    }
+
+    // ------------------------------------------------------------- review
+
+    /// Where each agent works, in the order of `agents`. A pane that was
+    /// given no directory runs where Beacon was started.
+    fn agent_dirs(&self) -> Vec<String> {
+        let here = || std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default();
+        let mut all = Vec::new();
+        for tab in &self.tabs {
+            for (_, _, pane) in tab.tree.leaves() {
+                if !pane.session.label.is_empty() {
+                    all.push(if pane.session.cwd.is_empty() { here() } else { pane.session.cwd.clone() });
+                }
+            }
+        }
+        all
+    }
+
+    pub fn reviewing(&self) -> bool {
+        self.review.is_some()
+    }
+
+    /// Show what the agents have changed, or put the view away.
+    pub fn toggle_review(&mut self) {
+        if self.review.take().is_some() {
+            return;
+        }
+        self.palette = None;
+        let shown = self.tabs.get(self.active).map(|tab| (self.active, tab.focus));
+        let selected = self.agents().iter().position(|a| Some((a.0, a.1)) == shown).unwrap_or(0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.review = Some(Review { selected, scroll: 0, reports: Default::default(), pending: Default::default(), tx, rx });
+        self.review_load();
+    }
+
+    /// Read what every agent has changed. Git is asked on threads of
+    /// their own, so a large repository does not hold the window up.
+    pub fn review_load(&mut self) {
+        let dirs = self.agent_dirs();
+        let wake = self.wake.clone();
+        let Some(r) = self.review.as_mut() else { return };
+        for dir in dirs {
+            if dir.is_empty() || !r.pending.insert(dir.clone()) {
+                continue;
+            }
+            let (tx, wake) = (r.tx.clone(), wake.clone());
+            std::thread::spawn(move || {
+                let report = crate::review::report(std::path::Path::new(&dir));
+                if tx.send((dir, report)).is_ok() {
+                    wake();
+                }
+            });
+        }
+    }
+
+    /// Open the view and wait for what it shows, for snapshots and tests.
+    pub fn show_review(&mut self) {
+        if self.review.is_none() {
+            self.toggle_review();
+        }
+        if let Some(r) = self.review.as_mut() {
+            while !r.pending.is_empty() {
+                let Ok((dir, report)) = r.rx.recv_timeout(std::time::Duration::from_secs(20)) else { break };
+                r.pending.remove(&dir);
+                r.reports.insert(dir, report);
+            }
+        }
+    }
+
+    /// Take in what the threads have read. Returns whether anything came.
+    fn review_pump(&mut self) -> bool {
+        let Some(r) = self.review.as_mut() else { return false };
+        let mut changed = false;
+        while let Ok((dir, report)) = r.rx.try_recv() {
+            r.pending.remove(&dir);
+            r.reports.insert(dir, report);
+            changed = true;
+        }
+        changed
+    }
+
+    /// The changes of the agent being shown, once they are read.
+    fn review_report(&self) -> Option<&crate::review::Report> {
+        let r = self.review.as_ref()?;
+        r.reports.get(self.agent_dirs().get(r.selected)?)
+    }
+
+    fn review_size(&self) -> (f32, f32) {
+        let s = self.scale;
+        ((self.size.0 as f32 - 48.0 * s).min(1180.0 * s).max(240.0 * s), (self.size.1 as f32 - 72.0 * s).max(200.0 * s))
+    }
+
+    /// How many lines of a difference the view has room for.
+    fn review_room(&self) -> usize {
+        let s = self.scale;
+        (((self.review_size().1 - (49.0 + 41.0 + 8.0) * s) / (REVIEW_LINE * s)).floor() as usize).max(1)
+    }
+
+    pub fn review_scroll(&mut self, lines: isize) {
+        let most = self.review_report().map_or(0, |p| p.lines.len()).saturating_sub(self.review_room()) as isize;
+        if let Some(r) = self.review.as_mut() {
+            r.scroll = (r.scroll as isize).saturating_add(lines).clamp(0, most) as usize;
+        }
+    }
+
+    pub fn review_page(&mut self, pages: isize) {
+        self.review_scroll(pages * (self.review_room() as isize - 2).max(1));
+    }
+
+    pub fn review_pick(&mut self, n: usize) {
+        let count = self.agents().len();
+        if let Some(r) = self.review.as_mut().filter(|_| n < count) {
+            (r.selected, r.scroll) = (n, 0);
+        }
+    }
+
+    /// A key while the view is open. Returns what to do, if the key asks
+    /// for something outside the view.
+    pub fn review_key(&mut self, key: EditKey) -> Option<Action> {
+        let count = self.agents().len();
+        let (selected, scroll) = self.review.as_ref().map(|r| (r.selected, r.scroll))?;
+        match key {
+            EditKey::Escape => return Some(Action::Review),
+            EditKey::Enter if count > 0 => return Some(Action::SelectAgent(selected)),
+            EditKey::Up if count > 0 => self.review_pick((selected + count - 1) % count),
+            EditKey::Down if count > 0 => self.review_pick((selected + 1) % count),
+            EditKey::Home => self.review_scroll(isize::MIN / 2),
+            EditKey::End => self.review_scroll(isize::MAX / 2),
+            // From one file of the difference to the next.
+            EditKey::Left | EditKey::Right => {
+                let files: Vec<usize> = self.review_report().map(|p| p.lines.iter().enumerate().filter(|(_, l)| l.kind == crate::review::Kind::File).map(|(n, _)| n).collect()).unwrap_or_default();
+                let to = if key == EditKey::Right { files.iter().find(|n| **n > scroll) } else { files.iter().rev().find(|n| **n < scroll) };
+                if let Some(to) = to {
+                    self.review_scroll(*to as isize - scroll as isize);
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn review_tree(&self, r: &Review) -> El {
+        use crate::review::Kind;
+        let (s, t) = (self.scale, &self.theme);
+        let (agents, dirs) = (self.agents(), self.agent_dirs());
+        let (width, height) = self.review_size();
+        let (green, red) = (ui::rgba(t.palette[2], 1.0), ui::rgba(t.palette[1], 1.0));
+        let button = |id: Id, label: &str| ui::row().id(id).h(26.0 * s).pad(10.0 * s, 0.0).radius(6.0 * s).bg(t.hover).hover_bg(t.hover_strong).child(ui::text(label, 11.5 * s, t.text));
+        let rule = || El::default().h(1.0).bg(t.panel_border);
+        let header = ui::row()
+            .h(48.0 * s)
+            .pad(16.0 * s, 0.0)
+            .gap(8.0 * s)
+            .child(ui::text("Agents\u{2019} changes", 14.0 * s, t.text).bold())
+            .child(ui::spacer())
+            .child(button(ID_REVIEW_REFRESH, "Refresh   R"))
+            .child(button(ID_REVIEW_GO, "Go to pane   Enter"))
+            .child(button(ID_REVIEW_CLOSE, "Close   Esc"));
+
+        // The agents, each with how much it has changed.
+        let list_w = (250.0 * s).min(width * 0.4);
+        // Given their height, so that they start at the top of the panel.
+        let body_h = height - 49.0 * s;
+        let mut list = ui::col().w(list_w).h(body_h).pad(8.0 * s, 8.0 * s).gap(2.0 * s);
+        for (n, (_, _, name, status)) in agents.iter().enumerate() {
+            let dot = match status {
+                Status::Waiting => t.waiting,
+                Status::Busy => t.accent,
+                Status::Idle => [t.text_dim[0], t.text_dim[1], t.text_dim[2], 0.6],
+            };
+            let mut about = ui::row().gap(8.0 * s);
+            match dirs.get(n).and_then(|dir| r.reports.get(dir)) {
+                None => about = about.child(ui::text("Reading\u{2026}", 11.0 * s, t.text_dim)),
+                Some(p) if p.problem.is_some() => about = about.child(ui::text("Not in a git repository", 11.0 * s, t.text_dim).truncate()),
+                Some(p) if p.counts.files == 0 && p.counts.commits == 0 => about = about.child(ui::text("No changes", 11.0 * s, t.text_dim)),
+                Some(p) => {
+                    let files = if p.counts.files == 1 { "1 file".to_string() } else { format!("{} files", p.counts.files) };
+                    about = about.child(ui::text(files, 11.0 * s, t.text_dim)).child(ui::text(format!("+{}", p.counts.added), 11.0 * s, green)).child(ui::text(format!("\u{2212}{}", p.counts.removed), 11.0 * s, red));
+                }
+            }
+            let words = ui::col().w(list_w - 16.0 * s - 20.0 * s - 17.0 * s).gap(3.0 * s).child(ui::text(*name, 12.5 * s, t.text).truncate()).child(about);
+            let mut row = ui::row().id(ID_REVIEW_ITEM + n as Id).h(46.0 * s).pad(10.0 * s, 0.0).gap(10.0 * s).radius(7.0 * s).hover_bg(t.hover).child(El::default().w(7.0 * s).h(7.0 * s).radius(3.5 * s).bg(dot)).child(words);
+            if n == r.selected {
+                row = row.bg(t.selected);
+            }
+            list = list.child(row);
+        }
+        if agents.is_empty() {
+            let hint = self.hints.get(&Action::NewAgent).map_or("the command palette".to_string(), |keys| keys.clone());
+            list = list.child(ui::col().pad(6.0 * s, 6.0 * s).gap(4.0 * s).child(ui::text("No agents yet.", 12.0 * s, t.text_dim)).child(ui::text(format!("Start one with {hint}."), 12.0 * s, t.text_dim).truncate()));
+        }
+
+        // The difference of the one chosen.
+        let diff_w = width - list_w - 1.0;
+        let room = self.review_room();
+        let report = dirs.get(r.selected).and_then(|dir| r.reports.get(dir));
+        let mut top = ui::row().w(diff_w).h(40.0 * s).pad(14.0 * s, 0.0).gap(12.0 * s);
+        let lines_h = room as f32 * REVIEW_LINE * s;
+        let mut lines = ui::col().w(diff_w - 12.0 * s).h(lines_h);
+        let says = |text: &str| ui::row().h(40.0 * s).pad(14.0 * s, 0.0).child(ui::text(text, 12.5 * s, t.text_dim));
+        let mut bar = El::default().w(4.0 * s);
+        match report {
+            None if agents.is_empty() => lines = lines.child(says("An agent works in a git worktree of its own; what it changes there shows here.")),
+            None => lines = lines.child(says("Reading what changed\u{2026}")),
+            Some(p) if p.problem.is_some() => {
+                top = top.child(ui::text("Nothing to show", 12.5 * s, t.text));
+                lines = lines.child(says(p.problem.as_deref().unwrap_or_default()));
+            }
+            Some(p) => {
+                let commits = if p.counts.commits == 1 { "1 commit".to_string() } else { format!("{} commits", p.counts.commits) };
+                top = top
+                    .child(ui::text(p.branch.as_str(), 12.5 * s, t.text).font(Font::Mono).truncate())
+                    .child(ui::text(format!("since {}", p.base), 11.5 * s, t.text_dim))
+                    .child(ui::text(commits, 11.5 * s, t.text_dim))
+                    .child(ui::text(format!("+{}", p.counts.added), 11.5 * s, green))
+                    .child(ui::text(format!("\u{2212}{}", p.counts.removed), 11.5 * s, red))
+                    .child(ui::spacer());
+                if p.lines.is_empty() {
+                    lines = lines.child(says("Nothing has changed since the branch began."));
+                } else {
+                    let last = (r.scroll + room).min(p.lines.len());
+                    top = top.child(ui::text(format!("lines {}\u{2013}{} of {}", r.scroll + 1, last, p.lines.len()), 11.0 * s, t.text_dim));
+                }
+                for line in p.lines.iter().skip(r.scroll).take(room) {
+                    let (ink, ground) = match line.kind {
+                        Kind::Added => (green, Some(ui::rgba(t.palette[2], 0.10))),
+                        Kind::Removed => (red, Some(ui::rgba(t.palette[1], 0.10))),
+                        Kind::File => (t.text, Some(t.hover)),
+                        Kind::Hunk => (t.accent, None),
+                        Kind::Note => (t.text_dim, None),
+                        Kind::Same => (t.text_dim, None),
+                    };
+                    let mut text = ui::text(line.text.as_str(), 12.0 * s, ink).font(Font::Mono).truncate();
+                    if line.kind == Kind::File {
+                        text = text.bold();
+                    }
+                    let mut row = ui::row().w(diff_w - 12.0 * s).h(REVIEW_LINE * s).pad(14.0 * s, 0.0).child(text);
+                    if let Some(ground) = ground {
+                        row = row.bg(ground);
+                    }
+                    lines = lines.child(row);
+                }
+                // Where in the difference the view is.
+                if p.lines.len() > room {
+                    let track = room as f32 * REVIEW_LINE * s;
+                    let thumb = (track * room as f32 / p.lines.len() as f32).max(18.0 * s);
+                    let at = (track - thumb) * r.scroll as f32 / (p.lines.len() - room) as f32;
+                    bar = ui::col().w(4.0 * s).h(track).radius(2.0 * s).bg(t.sunken).child(El::default().h(at)).child(El::default().w(4.0 * s).h(thumb).radius(2.0 * s).bg(t.text_dim));
+                }
+            }
+        }
+        let keys = ui::text("\u{2191}\u{2193} agent    \u{2190}\u{2192} file    PgUp PgDn scroll", 11.0 * s, t.text_dim);
+        let diff = ui::col().w(diff_w).h(body_h).child(top.child(El::default().w(12.0 * s)).child(keys)).child(rule()).child(El::default().h(4.0 * s)).child(ui::row().w(diff_w).h(lines_h).child(lines).child(El::default().w(4.0 * s)).child(bar));
+        let body = ui::row().h(body_h).child(list).child(El::default().w(1.0).h(body_h).bg(t.panel_border)).child(diff);
+        let panel = ui::col().id(ID_PALETTE).w(width).h(height).bg(t.panel).radius(10.0 * s).border(1.0, t.panel_border).child(header).child(rule()).child(body);
+        ui::col().id(ID_SCRIM).align_center().bg(t.scrim).child(El::default().h(36.0 * s)).child(panel)
     }
 
     /// Name the focused pane of a tab as an agent's, for screenshots.
@@ -1967,6 +2259,7 @@ impl Shell {
             ("Minimize window", Action::Minimize),
             ("Settings", Action::ToggleSettings),
             ("New agent\u{2026}", Action::NewAgent),
+            ("Review agents\u{2019} changes", Action::Review),
             ("Find in this pane\u{2026}", Action::Find),
             ("Go to the previous prompt", Action::PrevPrompt),
             ("Go to the next prompt", Action::NextPrompt),
@@ -2054,6 +2347,15 @@ impl Shell {
                 _ => None,
             };
         }
+        if let Some(r) = &self.review {
+            return match self.overlay_frame.hit(x, y)? {
+                ID_SCRIM | ID_REVIEW_CLOSE => Some(Action::Review),
+                ID_REVIEW_REFRESH => Some(Action::ReviewRefresh),
+                ID_REVIEW_GO => Some(Action::SelectAgent(r.selected)),
+                id if id >= ID_REVIEW_ITEM => Some(Action::ReviewPick((id - ID_REVIEW_ITEM) as usize)),
+                _ => None,
+            };
+        }
         if self.settings_inside() {
             return None; // the dialog answers the mouse itself
         }
@@ -2069,6 +2371,7 @@ impl Shell {
             ID_SETTINGS => Action::ToggleSettings,
             ID_SESSIONS => Action::Sessions,
             ID_AGENT_NEW => Action::NewAgent,
+            ID_REVIEW_OPEN => Action::Review,
             id if id >= ID_AGENT => Action::SelectAgent((id - ID_AGENT) as usize),
             ID_DRAG => Action::DragWindow,
             ID_MINIMIZE => Action::Minimize,
@@ -2169,7 +2472,8 @@ impl Shell {
         let agents = self.agents();
         let shown = self.tabs.get(self.active).map(|tab| (self.active, tab.focus));
         let add = ui::row().id(ID_AGENT_NEW).w(24.0 * s).h(24.0 * s).center().radius(6.0 * s).hover_bg(t.hover_strong).hover_fg(t.text).child(self.icon("\u{E710}", 9.0, t.text_dim));
-        let header = ui::row().h(34.0 * s).pad(6.0 * s, 0.0).child(ui::text("AGENTS", 10.5 * s, t.text_dim).bold()).child(ui::spacer()).child(add);
+        let review = ui::row().id(ID_REVIEW_OPEN).h(24.0 * s).pad(8.0 * s, 0.0).center().radius(6.0 * s).hover_bg(t.hover_strong).hover_fg(t.text).child(ui::text("Changes", 11.0 * s, t.text_dim));
+        let header = ui::row().h(34.0 * s).pad(6.0 * s, 0.0).gap(2.0 * s).child(ui::text("AGENTS", 10.5 * s, t.text_dim).bold()).child(ui::spacer()).child(review).child(add);
         let mut list = ui::col().w(216.0 * s).fill_h().pad(8.0 * s, 2.0 * s).gap(2.0 * s).bg(ui::rgba(0x000000, 0.16)).child(header);
         for (n, (tab, pane, name, status)) in agents.iter().enumerate() {
             let (dot, doing) = match status {
@@ -2393,6 +2697,9 @@ impl Shell {
         if let Some(p) = &self.palette {
             let tree = self.palette_tree(p);
             self.overlay_frame = ui::render(&tree, window, self.pointer, &mut self.painter.glyphs, &mut self.overlay);
+        } else if let Some(r) = &self.review {
+            let tree = self.review_tree(r);
+            self.overlay_frame = ui::render(&tree, window, self.pointer, &mut self.painter.glyphs, &mut self.overlay);
         }
         // The dialog over this window, for a snapshot; otherwise it is
         // drawn in a window of its own, by `render_settings`.
@@ -2567,6 +2874,62 @@ mod tests {
                 eprintln!("{shell} is not installed, and was not tried");
             }
         }
+    }
+
+    #[test]
+    fn the_agents_view_goes_through_agents_files_and_lines() {
+        use crate::review::{Kind, Line, Report};
+        use super::{Action, EditKey};
+        let config = crate::config::Config { shell: crate::testing::SHELL.into(), ..Default::default() };
+        let mut shell = super::Shell::new(&config, 1.0, std::sync::Arc::new(|| {}));
+        shell.size = (1200, 600);
+        shell.new_tab(None);
+        shell.new_tab(None);
+        shell.label_tab(0, "one", beacon_vt::Status::Idle);
+        shell.label_tab(1, "two", beacon_vt::Status::Busy);
+        shell.tabs[0].session_mut().unwrap().cwd = "/work/one".into();
+        shell.tabs[1].session_mut().unwrap().cwd = "/work/two".into();
+
+        // It opens on the agent in view, and has the keyboard and mouse.
+        shell.toggle_review();
+        assert!(shell.reviewing() && shell.modal());
+        assert_eq!(shell.review.as_ref().unwrap().selected, 1);
+        // A long difference of three files, as if git had been read.
+        let mut lines = Vec::new();
+        for file in 0..3 {
+            lines.push(Line { kind: Kind::File, text: format!("file{file}.rs") });
+            lines.extend((0..99).map(|n| Line { kind: Kind::Added, text: format!("+{n}") }));
+        }
+        let room = shell.review_room();
+        assert!(room > 5 && room < 100);
+        shell.review.as_mut().unwrap().reports.insert("/work/two".into(), Report { lines, ..Report::default() });
+
+        let at = |shell: &super::Shell| shell.review.as_ref().unwrap().scroll;
+        shell.wheel(-3.0, 0);
+        assert_eq!(at(&shell), 3, "the wheel is the view's");
+        shell.review_key(EditKey::Right);
+        assert_eq!(at(&shell), 100, "to the next file");
+        shell.review_key(EditKey::Left);
+        assert_eq!(at(&shell), 0);
+        shell.review_page(1);
+        assert_eq!(at(&shell), room - 2);
+        shell.review_key(EditKey::End);
+        assert_eq!(at(&shell), 300 - room, "never past the end");
+        shell.review_key(EditKey::Home);
+        assert_eq!(at(&shell), 0);
+
+        // The arrows go round the agents, each from its top.
+        shell.review_scroll(5);
+        assert_eq!(shell.review_key(EditKey::Down), None);
+        assert_eq!((shell.review.as_ref().unwrap().selected, at(&shell)), (0, 0));
+        // Enter goes to the agent's pane and puts the view away.
+        assert_eq!(shell.review_key(EditKey::Enter), Some(Action::SelectAgent(0)));
+        shell.select_agent(0);
+        assert!(!shell.reviewing());
+        assert_eq!(shell.active, 0);
+        // Escape asks for the view to be put away.
+        shell.toggle_review();
+        assert_eq!(shell.review_key(EditKey::Escape), Some(Action::Review));
     }
 
     #[test]

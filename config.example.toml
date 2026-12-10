@@ -140,6 +140,7 @@ command = "cmd.exe /k claude"
 #   toggle-maximize   (none)            focus-down        alt+down
 #   minimize          (none)            quit              (none)
 #   settings          ctrl+comma        new-agent         ctrl+shift+a
+#   review-agents     ctrl+shift+r
 #   toggle-sidebar    ctrl+shift+b      sessions          ctrl+shift+s
 #   find              ctrl+shift+f      new-session       (none)
 #   rename-session    (none)            previous-prompt   ctrl+shift+pageup

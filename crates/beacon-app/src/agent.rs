@@ -51,7 +51,7 @@ pub fn place(repo: &Path, name: &str) -> Place {
 }
 
 /// Run git in `dir` and return what it printed.
-fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     let mut command = Command::new("git");
     command.arg("-C").arg(dir).args(args);
     #[cfg(windows)]

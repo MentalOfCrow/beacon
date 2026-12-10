@@ -244,14 +244,18 @@ mod tests {
 
     #[test]
     fn unix_shells_are_asked_to_report_their_directory() {
-        let on = |line: &str| integrate_with(line, Some(Path::new("/data/beacon")), None);
-        assert_eq!(on("bash"), "bash --rcfile /data/beacon/bash/bashrc");
-        assert_eq!(on("/usr/bin/bash -i"), "/usr/bin/bash --rcfile /data/beacon/bash/bashrc -i");
-        assert_eq!(on("zsh"), "env ZDOTDIR=/data/beacon/zsh zsh");
-        assert_eq!(on("/bin/zsh -l"), "env ZDOTDIR=/data/beacon/zsh /bin/zsh -l");
-        assert_eq!(on("fish --login"), format!("fish --login -C {}", quote(FISH)));
-        assert_eq!(integrate_with("zsh", Some(Path::new("/my data")), Some("/home/me/.config/zsh")), r#"env ZDOTDIR="/my data/zsh" BEACON_ZDOTDIR=/home/me/.config/zsh zsh"#);
-        assert_eq!(integrate_with(r#""/opt/my tools/bash""#, Some(Path::new("/my data")), None), r#""/opt/my tools/bash" --rcfile "/my data/bash/bashrc""#);
+        // The files' paths are joined the system's way, so the lines read
+        // as below only where that way is a slash.
+        if cfg!(unix) {
+            let on = |line: &str| integrate_with(line, Some(Path::new("/data/beacon")), None);
+            assert_eq!(on("bash"), "bash --rcfile /data/beacon/bash/bashrc");
+            assert_eq!(on("/usr/bin/bash -i"), "/usr/bin/bash --rcfile /data/beacon/bash/bashrc -i");
+            assert_eq!(on("zsh"), "env ZDOTDIR=/data/beacon/zsh zsh");
+            assert_eq!(on("/bin/zsh -l"), "env ZDOTDIR=/data/beacon/zsh /bin/zsh -l");
+            assert_eq!(on("fish --login"), format!("fish --login -C {}", quote(FISH)));
+            assert_eq!(integrate_with("zsh", Some(Path::new("/my data")), Some("/home/me/.config/zsh")), r#"env ZDOTDIR="/my data/zsh" BEACON_ZDOTDIR=/home/me/.config/zsh zsh"#);
+            assert_eq!(integrate_with(r#""/opt/my tools/bash""#, Some(Path::new("/my data")), None), r#""/opt/my tools/bash" --rcfile "/my data/bash/bashrc""#);
+        }
         // Not where there is nowhere to keep the files, as on Windows.
         for line in ["bash", "zsh", "fish"] {
             assert_eq!(integrate_with(line, None, None), line);
