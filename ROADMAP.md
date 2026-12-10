@@ -1,9 +1,9 @@
 # Beacon roadmap
 
 Beacon is a terminal built on libghostty, with its own interface drawn on
-winit and wgpu. Windows comes first; Linux runs, and macOS follows. It is a closed
-commercial product, so every dependency is permissively licensed and every
-theme and shader is written for Beacon.
+winit and wgpu. Windows comes first; Linux runs, and macOS follows. It is open
+source under the MIT licence; every dependency is permissively licensed and
+every theme and shader is written for Beacon.
 
 Version 0.4.0, December 2026.
 
@@ -132,7 +132,7 @@ Version 0.4.0, December 2026.
   (today the agent is asked to merge the main branch into its own).
 - Importing more from other terminals: their shortcuts, and the themes
   Ghostty keeps outside its settings file.
-- Licensing and the commercial release.
+- Packaged releases, with the licence texts of everything linked in.
 
 ## Known limits
 

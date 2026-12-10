@@ -1,4 +1,4 @@
-# Beacon is closed source: only permissive licences may be linked in.
+# Beacon is under the MIT licence: only permissive licences may be linked in.
 [licenses]
 allow = [
     "MIT", "MIT-0", "Apache-2.0", "Apache-2.0 WITH LLVM-exception",
