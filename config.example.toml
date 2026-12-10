@@ -124,9 +124,13 @@ command = "cmd.exe /k claude"
 # equal, comma, period, slash, backslash, semicolon, quote, backquote,
 # bracketleft, bracketright.
 #
+# Ctrl+C copies when text is selected and interrupts the program otherwise.
+# To give Ctrl+V back to the shell (vim's block selection, bash's
+# quoted insert), set "ctrl+v" = "none".
+#
 # Actions and their defaults:
-#   command-palette   ctrl+shift+p      copy              ctrl+shift+c
-#   new-tab           ctrl+shift+t      paste             ctrl+shift+v, shift+insert
+#   command-palette   ctrl+shift+p      copy              ctrl+c, ctrl+shift+c
+#   new-tab           ctrl+shift+t      paste             ctrl+v, ctrl+shift+v, shift+insert
 #   next-tab          ctrl+tab          scroll-page-up    shift+pageup
 #   previous-tab      ctrl+shift+tab    scroll-page-down  shift+pagedown
 #   split-right       ctrl+shift+e      toggle-shader     f12

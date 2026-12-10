@@ -149,6 +149,9 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("alt+right", "focus-right"),
     ("alt+up", "focus-up"),
     ("alt+down", "focus-down"),
+    // With nothing selected Ctrl+C is the shell's, to interrupt: see main.rs.
+    ("ctrl+c", "copy"),
+    ("ctrl+v", "paste"),
     ("ctrl+shift+c", "copy"),
     ("ctrl+shift+v", "paste"),
     ("shift+insert", "paste"),
@@ -303,7 +306,7 @@ impl Keymap {
     /// One shortcut to show beside each bound action.
     pub fn hints(&self) -> HashMap<Action, String> {
         let mut all: Vec<(String, Action)> = self.map.iter().map(|(c, a)| (c.to_string(), *a)).collect();
-        all.sort_by(|a, b| a.0.cmp(&b.0)); // a stable choice when an action has several shortcuts
+        all.sort_by(|a, b| (a.0.len(), &a.0).cmp(&(b.0.len(), &b.0))); // the shortest, when an action has several shortcuts
         let mut hints = HashMap::new();
         for (text, action) in all {
             hints.entry(action).or_insert(text);
@@ -370,7 +373,10 @@ mod tests {
         assert_eq!(keys.get(KeyCode::KeyT, mods(true, true, false)), Some(Action::NewTab));
         assert_eq!(keys.get(KeyCode::ArrowLeft, mods(false, false, true)), Some(Action::FocusPane(Move::Left)));
         assert_eq!(keys.get(KeyCode::KeyT, mods(true, false, false)), None);
-        assert_eq!(keys.hints()[&Action::Paste], "Ctrl+Shift+V");
+        assert_eq!(keys.hints()[&Action::Paste], "Ctrl+V");
+        assert_eq!(keys.hints()[&Action::Copy], "Ctrl+C");
+        assert_eq!(keys.get(KeyCode::KeyC, mods(true, false, false)), Some(Action::Copy));
+        assert_eq!(keys.get(KeyCode::KeyV, mods(true, false, false)), Some(Action::Paste));
     }
 
     #[test]

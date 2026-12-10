@@ -372,7 +372,12 @@ struct SettingsWindow {
 const SETTINGS_SIZE: (f64, f64) = (940.0, 680.0);
 const SETTINGS_LEAST: (f64, f64) = (640.0, 420.0);
 
+/// How long to leave it before asking again for a frame that was not to be had.
+const FRAME_RETRY: std::time::Duration = std::time::Duration::from_millis(250);
+
 struct App {
+    /// When to try again to draw, after a frame was not to be had.
+    retry: Option<Instant>,
     args: Vec<String>,
     /// Files the watcher thread checks, and its signal that one changed.
     watched: Arc<Mutex<Vec<PathBuf>>>,
@@ -610,9 +615,21 @@ impl App {
         let animating = g.shell.tick();
         let frame = match g.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
-            _ => {
+            wgpu::CurrentSurfaceTexture::Outdated => {
                 g.surface.configure(&g.device, &g.config);
                 g.window.request_redraw();
+                return;
+            }
+            // No frame is to be had: the window is hidden or covered, or
+            // the wait for one ran out, which takes a second each time.
+            // Asking again at once would spend every second waiting and
+            // leave the window deaf to everything else, so ask again in
+            // a while.
+            other => {
+                if matches!(other, wgpu::CurrentSurfaceTexture::Lost) {
+                    g.surface.configure(&g.device, &g.config);
+                }
+                self.retry = Some(Instant::now() + FRAME_RETRY);
                 return;
             }
         };
@@ -664,6 +681,8 @@ impl App {
             Action::Copy => {
                 if let Some(text) = g.shell.selection_text() {
                     copy_text(&text);
+                    // Copied is done with: the next Ctrl+C interrupts again.
+                    g.shell.clear_selection();
                 }
             }
             Action::Paste => {
@@ -872,6 +891,24 @@ impl ApplicationHandler<()> for App {
         self.sync_settings(el);
     }
 
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        use winit::event_loop::ControlFlow;
+        match self.retry {
+            Some(at) if Instant::now() >= at => {
+                self.retry = None;
+                el.set_control_flow(ControlFlow::Wait);
+                if let Some(g) = &self.gfx {
+                    g.window.request_redraw();
+                    if let Some(w) = &g.settings {
+                        w.window.request_redraw();
+                    }
+                }
+            }
+            Some(at) => el.set_control_flow(ControlFlow::WaitUntil(at)),
+            None => el.set_control_flow(ControlFlow::Wait),
+        }
+    }
+
     fn user_event(&mut self, el: &ActiveEventLoop, _: ()) {
         if self.reload.swap(false, Ordering::Relaxed) {
             // A change the settings dialog wrote itself is already applied.
@@ -1024,6 +1061,12 @@ impl App {
                     PhysicalKey::Code(code) if event.state == ElementState::Pressed => self.keymap.get(code, self.modifiers),
                     _ => None,
                 };
+                // Ctrl+C copies when something is selected and is the
+                // shell's otherwise, to interrupt what runs in it.
+                let bound = match bound {
+                    Some(Action::Copy) if self.modifiers == ModifiersState::CONTROL && g.shell.selection_text().is_none() => None,
+                    bound => bound,
+                };
                 if bound == Some(Action::TogglePalette) {
                     self.perform(el, Action::TogglePalette);
                     return;
@@ -1111,9 +1154,17 @@ impl App {
         let Some(w) = &g.settings else { return };
         let frame = match w.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
-            _ => {
+            wgpu::CurrentSurfaceTexture::Outdated => {
                 w.surface.configure(&g.device, &w.config);
                 w.window.request_redraw();
+                return;
+            }
+            // As in `draw`: no frame now, so ask again in a while.
+            other => {
+                if matches!(other, wgpu::CurrentSurfaceTexture::Lost) {
+                    w.surface.configure(&g.device, &w.config);
+                }
+                self.retry = Some(Instant::now() + FRAME_RETRY);
                 return;
             }
         };
@@ -1454,7 +1505,7 @@ fn main() {
             }
         });
     }
-    let mut app = App { own_write: None, args: args.clone(), watched, reload, problems, proxy: event_loop.create_proxy(), config, keymap, backend, position: get("--pos").and_then(|s| s.split_once(',').map(|(x, y)| (x.parse().unwrap(), y.parse().unwrap()))), gfx: None, modifiers: ModifiersState::empty(), last_title_click: None, started: Instant::now() };
+    let mut app = App { retry: None, own_write: None, args: args.clone(), watched, reload, problems, proxy: event_loop.create_proxy(), config, keymap, backend, position: get("--pos").and_then(|s| s.split_once(',').map(|(x, y)| (x.parse().unwrap(), y.parse().unwrap()))), gfx: None, modifiers: ModifiersState::empty(), last_title_click: None, started: Instant::now() };
     event_loop.run_app(&mut app).unwrap();
 }
 
