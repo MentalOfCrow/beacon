@@ -82,12 +82,12 @@ scrollback = 10000
 # The cursor until a program asks for another: "block", "bar" or "underline".
 cursor = "block"
 cursor-blink = false
-# Have bash, zsh, fish, PowerShell and cmd tell Beacon which directory they
-# are in. No profile is touched: fish, PowerShell and cmd get a few words
-# added to their command line, and bash and zsh start from a small file in
-# Beacon's data directory that reads your own startup files first. A shell
-# command that already says what to run is left alone, and so is a login
-# bash (`bash -l`). Beacon uses it to start new panes and agents where you
+# Have bash, zsh, fish, nushell, PowerShell and cmd tell Beacon which
+# directory they are in. No profile is touched: fish, nushell, PowerShell
+# and cmd get a few words added to their command line, and bash and zsh
+# start from a small file in Beacon's data directory that reads your own
+# startup files first (for `bash -l`, the ones a login shell reads). A
+# shell command that already says what to run is left alone. Beacon uses it to start new panes and agents where you
 # are. They also mark their prompts, which previous-prompt and
 # next-prompt go between.
 shell-integration = true

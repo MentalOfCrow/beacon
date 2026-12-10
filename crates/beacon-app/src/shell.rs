@@ -3410,7 +3410,8 @@ mod tests {
             }
         };
         let live = |shell: &mut super::Shell| shell.active_session().unwrap().term.scrollbar().is_some_and(|bar| bar.at_bottom());
-        wait(&mut shell, "said where it is", &|shell| shell.pane_dir().is_some());
+        // Said by the shell itself, in a way that names a directory there is.
+        wait(&mut shell, "said where it is", &|shell| shell.active_session().unwrap().term.pwd().and_then(|pwd| beacon_vt::directory_of(&pwd)).is_some_and(|dir| std::path::Path::new(&dir).is_dir()));
         shell.active_session().unwrap().text(&format!("{long}\r"));
         wait(&mut shell, "ran the command", &|shell| shell.active_session().unwrap().term.plain_text().is_ok_and(|text| text.contains("end-42")));
         wait(&mut shell, "marked the prompt", &|shell| {
@@ -3430,6 +3431,20 @@ mod tests {
     #[cfg(unix)]
     fn the_view_goes_to_the_prompts_bash_marks() {
         goes_to_prompts("bash", "seq 200; echo end-$((40 + 2))");
+    }
+
+    /// Bash on Windows, as Git brings it, where it is installed: as it
+    /// is, and asked to be a login shell.
+    #[test]
+    #[cfg(windows)]
+    fn the_view_goes_to_the_prompts_bash_on_windows_marks() {
+        let bash = std::path::Path::new(r"C:\Program Files\Git\bin\bash.exe");
+        if !bash.is_file() {
+            return;
+        }
+        for flags in ["", " --login -i"] {
+            goes_to_prompts(&format!("\"{}\"{flags}", bash.display()), "seq 200; echo end-$((40 + 2))");
+        }
     }
 
     #[test]

@@ -17,8 +17,10 @@ Version 0.4.0, December 2026.
 - Scrollback search with a find bar that stays open, with its matches,
   while you type in the shell; and links opened with Ctrl+click (OSC 8
   links and plain web and mail addresses).
-- Bash, zsh, fish, PowerShell and cmd report their directory, so Beacon
-  knows where a pane is.
+- Bash, zsh, fish, nushell, PowerShell and cmd report their directory,
+  so Beacon knows where a pane is. Bash does on Windows too, as Git and
+  MSYS2 bring it, and when it is asked to be a login shell (`bash -l`).
+  Nushell's has not been run: it was written from its documentation.
 - Bash, zsh, fish, PowerShell and cmd mark their prompts, and the view
   goes from one prompt to the next (Ctrl+Shift+PageUp and PageDown).
 - Bell as a flash or a sound, cursor blink, padding.
@@ -72,7 +74,8 @@ Version 0.4.0, December 2026.
   and deleted; `beacon --profile <name>`; "Load profile" in the palette.
 - Options set by a command-line flag are marked as such.
 - The look of another terminal brought over from its settings file, on
-  the Profiles page: colours, font and size, opacity and padding, from
+  the Profiles page: colours, font and size, opacity, padding and the
+  shortcuts set there for things Beacon does too, from
   Windows Terminal, Alacritty, Ghostty and kitty. What the settings
   were is kept as "Last settings". The colour schemes Windows Terminal
   comes with are known; a Ghostty theme kept in a file of its own is
@@ -123,22 +126,23 @@ Version 0.4.0, December 2026.
   from a font built in: native text (FreeType with HarfBuzz) and
   sub-pixel text, blur behind a translucent window, and the
   attention sound.
-- Shell integration for nushell and for a login bash.
 - Find options (match case, whole words), once libghostty's search
   offers them: it matches letters in either case and has no other way.
 - Images in the terminal (Kitty graphics), once libghostty offers them to
   embedders.
 - More of the agent workspace: settling a merge's conflicts in Beacon
   (today the agent is asked to merge the main branch into its own).
-- Importing more from other terminals: their shortcuts, and the themes
-  Ghostty keeps outside its settings file.
+- Importing more from other terminals: the themes Ghostty keeps outside
+  its settings file.
 - Packaged releases, with the licence texts of everything linked in.
 
 ## Known limits
 
 - Links need Ctrl+Shift in programs that track the mouse.
 - cmd's own `PROMPT` is replaced while "Follow the shell's directory" is on.
-- A login bash (`bash -l`) does not report its directory.
+- A bash asked to be a login shell is started as one that is not, from
+  a file that reads what a login shell reads: `shopt login_shell` says
+  no there, and `logout` does not end it (`exit` does).
 - Bash writes the terminal's size back as it gets a prompt ready, so a
   resize in that instant is lost on it until the next one.
 - Shells held by an earlier version's daemon cannot be carried over to a

@@ -1877,7 +1877,7 @@ impl Settings {
             let control = self.button(Ctl::Import(n), "Import", cx);
             rows.push(self.item(&format!("Import from {name}"), file, control, None, cx));
         }
-        rows.push(Self::note(if cx.imports.is_empty() { "No settings of Windows Terminal, Alacritty, Ghostty or kitty were found on this computer." } else { "Brings over the colours, the font and its size, the opacity and the padding. What the settings were is kept as \u{201c}Last settings\u{201d}." }, cx));
+        rows.push(Self::note(if cx.imports.is_empty() { "No settings of Windows Terminal, Alacritty, Ghostty or kitty were found on this computer." } else { "Brings over the colours, the font, the opacity, the padding and the shortcuts Beacon has too. What the settings were is kept as \u{201c}Last settings\u{201d}." }, cx));
         rows.push(Self::note("beacon --profile Work opens a window on a profile without changing the settings.", cx));
         rows
     }

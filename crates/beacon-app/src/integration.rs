@@ -4,10 +4,14 @@
 //! (OSC 133), so the view can go from one to the next.
 //!
 //! No profile is touched. PowerShell, cmd and fish get a few words more
-//! on their command line. Bash and zsh have no such words, so each is
+//! on their command line, and nushell is told to do what it can by
+//! itself. Bash and zsh have no such words, so each is
 //! pointed at a small startup file of Beacon's, kept in its data
 //! directory, that reads the user's own and then adds the report. A
-//! command line that already tells the shell what to run is left as it is.
+//! login bash reads no file a command line can name, so it is started as
+//! a bash that is not one, from a file that reads what a login bash
+//! does. A command line that already tells the shell what to run is left
+//! as it is.
 
 use std::path::{Path, PathBuf};
 
@@ -23,15 +27,43 @@ const POWERSHELL: &str = "$global:__beacon_prompt=$function:prompt;function glob
 /// prompt it has by default, and the mark of where it ends.
 const CMD: &str = "$E]133;A;redraw=0$E\\$E]7;file://localhost/$P$E\\$P$G$E]133;B$E\\";
 
-/// What bash reads in place of `~/.bashrc`: that file, and then the
-/// report, before each prompt. Each byte of the directory that an address
-/// cannot hold as it is goes as `%xx`.
-const BASH: &str = r#"# Beacon's shell integration for bash. Beacon writes this file again
+/// How the file bash reads in place of `~/.bashrc` starts: with that file.
+const BASH_RC: &str = r#"# Beacon's shell integration for bash. Beacon writes this file again
 # whenever it starts a shell; change ~/.bashrc, not this.
 if [ -r ~/.bashrc ]; then . ~/.bashrc; fi
+"#;
 
+/// How the file starts that a bash asked to be a login shell reads: with
+/// what a login bash reads, and with what it reads when it ends set up.
+/// The shell itself is not a login shell: `shopt login_shell` says no.
+const BASH_LOGIN: &str = r#"# Beacon's shell integration for a login bash. Beacon writes this file
+# again whenever it starts a shell; change your own profile, not this.
+if [ -r /etc/profile ]; then . /etc/profile; fi
+for __beacon_file in ~/.bash_profile ~/.bash_login ~/.profile; do
+    if [ -r "$__beacon_file" ]; then
+        . "$__beacon_file"
+        break
+    fi
+done
+unset __beacon_file
+[[ $(trap -p EXIT) ]] || trap 'if [ -r ~/.bash_logout ]; then . ~/.bash_logout; fi' EXIT
+"#;
+
+/// The rest of both: the report, before each prompt. Each byte of the
+/// directory that an address cannot hold as it is goes as `%xx`.
+const BASH: &str = r#"
 __beacon_cwd() {
-    local LC_ALL=C dir=$PWD url= c i
+    local dir=$PWD url= c i
+    # On Windows the directory is told the way Windows names it, which is
+    # asked for once for each directory.
+    if [[ $OSTYPE == msys* || $OSTYPE == cygwin* ]]; then
+        if [[ $PWD != "${__beacon_pwd-}" ]]; then
+            __beacon_pwd=$PWD
+            __beacon_dir=$(cygpath -m -- "$PWD" 2>/dev/null)
+        fi
+        [[ ${__beacon_dir-} ]] && dir=/$__beacon_dir
+    fi
+    local LC_ALL=C
     for ((i = 0; i < ${#dir}; i++)); do
         c=${dir:i:1}
         case $c in
@@ -129,9 +161,16 @@ fi
 /// asked to mark where a prompt starts and where a command's output does.
 const FISH: &str = r"function __beacon_cwd --on-variable PWD; printf '\e]7;file://%s%s\a' $hostname (string escape --style=url -- $PWD); end; __beacon_cwd; if string match -qr '^[0-3]\.' -- $version; function __beacon_prompt --on-event fish_prompt; printf '\e]133;A\a'; end; function __beacon_output --on-event fish_preexec; printf '\e]133;C\a'; end; end";
 
+/// What nushell runs once it has read the user's configuration. It
+/// reports its directory and marks its prompts by itself when its
+/// settings say so, and here they are made to say so.
+const NU: &str = "$env.config.shell_integration.osc7 = true; $env.config.shell_integration.osc133 = true";
+
 /// Beacon's startup files for bash and zsh, by their place under the
 /// directory they are kept in.
-const FILES: [(&str, &str); 2] = [("bash/bashrc", BASH), ("zsh/.zshenv", ZSH)];
+fn files() -> [(&'static str, String); 3] {
+    [("bash/bashrc", format!("{BASH_RC}{BASH}")), ("bash/profile", format!("{BASH_LOGIN}{BASH}")), ("zsh/.zshenv", ZSH.to_string())]
+}
 
 /// Where the startup files are kept on this system.
 fn home() -> Option<PathBuf> {
@@ -139,8 +178,8 @@ fn home() -> Option<PathBuf> {
         return Some(std::env::temp_dir().join("beacon-integration-test"));
     }
     let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
-    if !cfg!(unix) {
-        None
+    if cfg!(windows) {
+        Some(var("LOCALAPPDATA")?.join("Beacon").join("shell-integration"))
     } else if cfg!(target_os = "macos") {
         Some(var("HOME")?.join("Library/Application Support/Beacon/shell-integration"))
     } else {
@@ -154,7 +193,7 @@ fn install(dir: &Path) -> std::io::Result<()> {
     // One at a time, as two tabs may be opening at once.
     static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _writing = WRITING.lock();
-    for (name, text) in FILES {
+    for (name, text) in files() {
         let path = dir.join(name);
         if std::fs::read(&path).is_ok_and(|now| now == text.as_bytes()) {
             continue;
@@ -187,7 +226,7 @@ fn split(line: &str) -> (&str, &str) {
 /// `line` with what makes its shell report its directory, when it starts
 /// a shell known here and nothing in it says what to run.
 pub fn integrate(line: &str) -> String {
-    let files = home().filter(|_| cfg!(unix)).and_then(|dir| match install(&dir) {
+    let files = home().and_then(|dir| match install(&dir) {
         Ok(()) => Some(dir),
         Err(e) => {
             eprintln!("beacon: could not write the shell startup files in {}: {e}", dir.display());
@@ -198,9 +237,9 @@ pub fn integrate(line: &str) -> String {
     integrate_with(line, files.as_deref(), zdotdir.as_deref())
 }
 
-/// [`integrate`] on a Unix system whose startup files are under `files`
-/// and where the user's `ZDOTDIR` is `zdotdir`, or on Windows, where
-/// there are no such files.
+/// [`integrate`] where the startup files are under `files` and the
+/// user's `ZDOTDIR` is `zdotdir`. On Windows only bash, as Git and MSYS2
+/// bring it, starts from such a file.
 fn integrate_with(line: &str, files: Option<&Path>, zdotdir: Option<&str>) -> String {
     let (program, rest) = split(line);
     let name = program.rsplit(['\\', '/']).next().unwrap_or(program).to_ascii_lowercase();
@@ -208,24 +247,33 @@ fn integrate_with(line: &str, files: Option<&Path>, zdotdir: Option<&str>) -> St
     let only = |allowed: &[&str]| rest.split_whitespace().all(|word| allowed.contains(&word.to_ascii_lowercase().as_str()));
     // The flags of the Unix shells are told apart by case.
     let just = |allowed: &[&str]| rest.split_whitespace().all(|word| allowed.contains(&word));
-    let file = |name: &str| files.and_then(|dir| dir.join(name).to_str().map(quote));
+    // Bash on Windows reads a path with slashes, and a backslash is no escape there.
+    let file = |name: &str| files.and_then(|dir| dir.join(name).to_str().map(|path| if cfg!(windows) { quote(&path.replace('\\', "/")) } else { quote(path) }));
+    // The program as the line has it, quotes and all.
+    let head = line.trim()[..line.trim().len() - rest.len()].trim_end();
     match name {
         "pwsh" | "powershell" if only(&["-nologo", "-nol", "-noprofile", "-nop"]) => format!("{} -NoExit -Command \"{POWERSHELL}\"", line.trim()),
         "cmd" if only(&["/d", "/q"]) => format!("{} /k prompt {CMD}", line.trim()),
-        // A login shell does not read the file `--rcfile` names, and a
-        // long option has to come before the short ones.
-        "bash" if just(&["-i"]) => match file("bash/bashrc") {
-            Some(rc) => format!("{} --rcfile {rc} {rest}", quote(program)).trim_end().to_string(),
-            None => line.to_string(),
-        },
-        "zsh" if just(&["-i", "-l", "--login"]) => match file("zsh") {
+        // A login shell does not read the file `--rcfile` names: it is
+        // started as one that is not, from the file that reads what a
+        // login shell does. A long option has to come before the short ones.
+        "bash" if just(&["-i", "-l", "--login"]) => {
+            let login = rest.split_whitespace().any(|word| word != "-i");
+            match file(if login { "bash/profile" } else { "bash/bashrc" }) {
+                Some(rc) if rest.contains("-i") => format!("{head} --rcfile {rc} -i"),
+                Some(rc) => format!("{head} --rcfile {rc}"),
+                None => line.to_string(),
+            }
+        }
+        "zsh" if cfg!(unix) && just(&["-i", "-l", "--login"]) => match file("zsh") {
             Some(dir) => {
                 let theirs = zdotdir.map(|dir| format!(" {}", quote(&format!("BEACON_ZDOTDIR={dir}")))).unwrap_or_default();
                 format!("env ZDOTDIR={dir}{theirs} {}", line.trim())
             }
             None => line.to_string(),
         },
-        "fish" if files.is_some() && just(&["-i", "--interactive", "-l", "--login"]) => format!("{} -C {}", line.trim(), quote(FISH)),
+        "nu" if just(&["-i", "--interactive", "-l", "--login"]) => format!("{} --execute {}", line.trim(), quote(NU)),
+        "fish" if cfg!(unix) && files.is_some() && just(&["-i", "--interactive", "-l", "--login"]) => format!("{} -C {}", line.trim(), quote(FISH)),
         _ => line.to_string(),
     }
 }
@@ -242,6 +290,8 @@ mod tests {
         assert!(integrate("PowerShell").ends_with('"'));
         assert_eq!(integrate("cmd.exe"), "cmd.exe /k prompt $E]133;A;redraw=0$E\\$E]7;file://localhost/$P$E\\$P$G$E]133;B$E\\");
         assert_eq!(integrate(r"C:\Windows\System32\cmd.exe /d"), r"C:\Windows\System32\cmd.exe /d /k prompt $E]133;A;redraw=0$E\$E]7;file://localhost/$P$E\$P$G$E]133;B$E\");
+        assert_eq!(integrate("nu"), format!("nu --execute \"{NU}\""));
+        assert_eq!(integrate(r#""C:\Program Files\nu\bin\nu.exe" -l"#), format!(r#""C:\Program Files\nu\bin\nu.exe" -l --execute "{NU}""#));
         assert!(POWERSHELL.contains("]133;A"), "it marks its prompts");
         assert!(!POWERSHELL.contains('"'), "it sits inside double quotes");
     }
@@ -254,13 +304,22 @@ mod tests {
             let on = |line: &str| integrate_with(line, Some(Path::new("/data/beacon")), None);
             assert_eq!(on("bash"), "bash --rcfile /data/beacon/bash/bashrc");
             assert_eq!(on("/usr/bin/bash -i"), "/usr/bin/bash --rcfile /data/beacon/bash/bashrc -i");
+            assert_eq!(on("bash -l"), "bash --rcfile /data/beacon/bash/profile");
+            assert_eq!(on("bash --login -i"), "bash --rcfile /data/beacon/bash/profile -i");
             assert_eq!(on("zsh"), "env ZDOTDIR=/data/beacon/zsh zsh");
             assert_eq!(on("/bin/zsh -l"), "env ZDOTDIR=/data/beacon/zsh /bin/zsh -l");
             assert_eq!(on("fish --login"), format!("fish --login -C {}", quote(FISH)));
             assert_eq!(integrate_with("zsh", Some(Path::new("/my data")), Some("/home/me/.config/zsh")), r#"env ZDOTDIR="/my data/zsh" BEACON_ZDOTDIR=/home/me/.config/zsh zsh"#);
             assert_eq!(integrate_with(r#""/opt/my tools/bash""#, Some(Path::new("/my data")), None), r#""/opt/my tools/bash" --rcfile "/my data/bash/bashrc""#);
         }
-        // Not where there is nowhere to keep the files, as on Windows.
+        // Bash alone on Windows, where Git and MSYS2 bring it.
+        if cfg!(windows) {
+            let on = |line: &str| integrate_with(line, Some(Path::new(r"C:\Users\me\AppData\Local\Beacon\shell-integration")), None);
+            assert_eq!(on(r#""C:\Program Files\Git\bin\bash.exe" --login -i"#), r#""C:\Program Files\Git\bin\bash.exe" --rcfile C:/Users/me/AppData/Local/Beacon/shell-integration/bash/profile -i"#);
+            assert_eq!(on("bash.exe"), "bash.exe --rcfile C:/Users/me/AppData/Local/Beacon/shell-integration/bash/bashrc");
+            assert_eq!((on("zsh"), on("fish")), ("zsh".to_string(), "fish".to_string()));
+        }
+        // Not where there is nowhere to keep the files.
         for line in ["bash", "zsh", "fish"] {
             assert_eq!(integrate_with(line, None, None), line);
         }
@@ -279,7 +338,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("beacon-integration-files-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         install(&dir).unwrap();
-        assert_eq!(std::fs::read_to_string(dir.join("bash/bashrc")).unwrap(), BASH);
+        assert_eq!(std::fs::read_to_string(dir.join("bash/bashrc")).unwrap(), format!("{BASH_RC}{BASH}"));
+        assert!(std::fs::read_to_string(dir.join("bash/profile")).unwrap().starts_with(BASH_LOGIN));
         std::fs::write(dir.join("zsh/.zshenv"), "changed").unwrap();
         install(&dir).unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("zsh/.zshenv")).unwrap(), ZSH);
@@ -289,10 +349,10 @@ mod tests {
 
     #[test]
     fn a_command_line_that_says_what_to_run_is_left_alone() {
-        for line in ["pwsh.exe -Command Get-Date", "pwsh -File build.ps1", "powershell -NoExit -c ls", "cmd.exe /d /q /k prompt $G", "cmd /c dir", "wsl.exe -d Ubuntu", "claude", "nu", ""] {
+        for line in ["pwsh.exe -Command Get-Date", "pwsh -File build.ps1", "powershell -NoExit -c ls", "cmd.exe /d /q /k prompt $G", "cmd /c dir", "wsl.exe -d Ubuntu", "claude", "nu -c ls", "nu script.nu", "nu -e date", ""] {
             assert_eq!(integrate(line), line);
         }
-        for line in ["bash -l", "bash --login", "bash --norc", "bash -c ls", "bash build.sh", "zsh -f", "zsh -c ls", "fish -c ls", "fish -N", "fish -C date", "sh", "dash"] {
+        for line in ["bash --norc", "bash -c ls", "bash build.sh", "zsh -f", "zsh -c ls", "fish -c ls", "fish -N", "fish -C date", "sh", "dash"] {
             assert_eq!(integrate_with(line, Some(Path::new("/data/beacon")), None), line);
         }
     }

@@ -1,6 +1,7 @@
 //! Bringing the look over from another terminal: the colours, the font
 //! and its size, the window's opacity and padding, read from the
-//! settings file that terminal keeps. Windows Terminal, Alacritty,
+//! settings file that terminal keeps; and with them the shortcuts set
+//! there for things Beacon does too. Windows Terminal, Alacritty,
 //! Ghostty and kitty are known. Only ever reads those files.
 
 use crate::settings::Edit;
@@ -72,6 +73,12 @@ pub struct Found {
     /// From 0, see-through, to 1, solid.
     pub opacity: Option<f32>,
     pub padding: Option<f32>,
+    /// Shortcuts: a key combination as Beacon writes one, and the name of
+    /// what it does there.
+    pub keys: Vec<(String, &'static str)>,
+    /// How many shortcuts were for something Beacon does not do, or on
+    /// keys it cannot bind.
+    pub keys_left: usize,
     /// What could not be brought over, for the user to read.
     pub notes: Vec<String>,
 }
@@ -107,6 +114,221 @@ fn number(text: &str) -> Option<f32> {
 fn family(text: &str) -> Option<String> {
     let first = text.split(',').next()?.trim().trim_matches(['"', '\'']).trim();
     (!first.is_empty()).then(|| first.to_string())
+}
+
+/// A key combination as another terminal writes one, its parts given
+/// apart, in Beacon's spelling; nothing when Beacon cannot bind it.
+fn chord<'a>(parts: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let mut words: Vec<&str> = Vec::new();
+    let mut digit = String::new();
+    for part in parts {
+        let part = part.trim().to_ascii_lowercase();
+        let word = match part.as_str() {
+            "ctrl" | "control" => "ctrl",
+            "shift" => "shift",
+            "alt" | "opt" | "option" => "alt",
+            "win" | "super" | "cmd" | "command" => "super",
+            "," | "comma" => "comma",
+            "." | "period" => "period",
+            "/" | "slash" => "slash",
+            "\\" | "backslash" => "backslash",
+            ";" | "semicolon" => "semicolon",
+            "'" | "quote" | "apostrophe" => "quote",
+            "`" | "backquote" | "backtick" | "grave" | "grave_accent" => "backquote",
+            "[" | "bracketleft" | "bracket_left" | "left_bracket" | "lbracket" => "bracketleft",
+            "]" | "bracketright" | "bracket_right" | "right_bracket" | "rbracket" => "bracketright",
+            "-" | "minus" | "hyphen" => "minus",
+            "=" | "equal" | "equals" | "plus" => "equal",
+            "pgup" | "pageup" | "page_up" => "pageup",
+            "pgdn" | "pagedown" | "page_down" => "pagedown",
+            "esc" | "escape" => "escape",
+            "enter" | "return" => "enter",
+            "del" | "delete" => "delete",
+            "ins" | "insert" => "insert",
+            "left" | "arrow_left" | "arrowleft" => "left",
+            "right" | "arrow_right" | "arrowright" => "right",
+            "up" | "arrow_up" | "arrowup" => "up",
+            "down" | "arrow_down" | "arrowdown" => "down",
+            "tab" | "space" | "home" | "end" | "backspace" => KEY_WORDS.iter().find(|w| **w == part)?,
+            other => {
+                // A letter, a digit (Alacritty writes Key0) or a function key.
+                let other = other.strip_prefix("key").filter(|d| d.len() == 1).unwrap_or(other);
+                let plain = other.len() == 1 && other.chars().all(|c| c.is_ascii_alphanumeric());
+                let function = other.strip_prefix('f').is_some_and(|n| n.parse::<u8>().is_ok_and(|n| (1..=12).contains(&n)));
+                if !plain && !function {
+                    return None;
+                }
+                digit = other.to_string();
+                ""
+            }
+        };
+        words.push(word);
+    }
+    let text = words.iter().map(|w| if w.is_empty() { digit.as_str() } else { w }).collect::<Vec<_>>().join("+");
+    // Modifiers first, as Beacon's own are written, and only what it can bind.
+    crate::keys::Chord::parse(&text)?;
+    let mut out: Vec<&str> = ["ctrl", "shift", "alt", "super"].into_iter().filter(|m| words.contains(m)).collect();
+    out.extend(words.iter().map(|w| if w.is_empty() { digit.as_str() } else { w }).filter(|w| !["ctrl", "shift", "alt", "super"].contains(w)));
+    Some(out.join("+"))
+}
+
+const KEY_WORDS: [&str; 5] = ["tab", "space", "home", "end", "backspace"];
+
+/// What a command of Windows Terminal is called in Beacon.
+fn windows_terminal_action(command: &serde_json::Value) -> Option<&'static str> {
+    let name = command.as_str().or_else(|| command.get("action").and_then(|a| a.as_str()))?;
+    let word = |key: &str| command.get(key).and_then(|v| v.as_str()).unwrap_or("");
+    Some(match name {
+        "copy" => "copy",
+        "paste" => "paste",
+        "newTab" => "new-tab",
+        "nextTab" => "next-tab",
+        "prevTab" => "previous-tab",
+        "closeTab" => "close-tab",
+        "closePane" => "close-pane",
+        "find" => "find",
+        "commandPalette" => "command-palette",
+        "openSettings" => "settings",
+        "togglePaneZoom" => "zoom-pane",
+        "resetFontSize" => "reset-font-size",
+        "scrollUpPage" => "scroll-page-up",
+        "scrollDownPage" => "scroll-page-down",
+        "quit" | "closeWindow" => "quit",
+        "splitPane" => match word("split") {
+            "down" | "horizontal" | "up" => "split-down",
+            _ => "split-right",
+        },
+        "moveFocus" => match word("direction") {
+            "left" => "focus-left",
+            "right" => "focus-right",
+            "up" => "focus-up",
+            "down" => "focus-down",
+            _ => return None,
+        },
+        "adjustFontSize" => match command.get("delta").and_then(|d| d.as_f64()) {
+            Some(by) if by > 0.0 => "increase-font-size",
+            Some(by) if by < 0.0 => "decrease-font-size",
+            _ => return None,
+        },
+        "scrollToMark" => match word("direction") {
+            "previous" => "previous-prompt",
+            "next" => "next-prompt",
+            _ => return None,
+        },
+        _ => return None,
+    })
+}
+
+/// What an action of Ghostty is called in Beacon.
+fn ghostty_action(action: &str) -> Option<&'static str> {
+    let (name, how) = action.split_once(':').unwrap_or((action, ""));
+    Some(match (name, how) {
+        ("copy_to_clipboard", _) => "copy",
+        ("paste_from_clipboard", _) => "paste",
+        ("new_tab", _) => "new-tab",
+        ("next_tab", _) => "next-tab",
+        ("previous_tab", _) => "previous-tab",
+        ("close_tab", _) => "close-tab",
+        ("close_surface", _) => "close-pane",
+        ("new_split", "down" | "up") => "split-down",
+        ("new_split", _) => "split-right",
+        ("goto_split", "left") => "focus-left",
+        ("goto_split", "right") => "focus-right",
+        ("goto_split", "up" | "top") => "focus-up",
+        ("goto_split", "down" | "bottom") => "focus-down",
+        ("toggle_split_zoom", _) => "zoom-pane",
+        ("increase_font_size", _) => "increase-font-size",
+        ("decrease_font_size", _) => "decrease-font-size",
+        ("reset_font_size", _) => "reset-font-size",
+        ("scroll_page_up", _) => "scroll-page-up",
+        ("scroll_page_down", _) => "scroll-page-down",
+        ("jump_to_prompt", by) if by.starts_with('-') => "previous-prompt",
+        ("jump_to_prompt", _) => "next-prompt",
+        ("open_config", _) => "settings",
+        ("toggle_command_palette", _) => "command-palette",
+        ("toggle_maximize", _) => "toggle-maximize",
+        ("quit" | "close_window", _) => "quit",
+        _ => return None,
+    })
+}
+
+/// What an action of kitty, with the words after it, is called in Beacon.
+fn kitty_action(action: &str) -> Option<&'static str> {
+    let mut words = action.split_whitespace();
+    let name = words.next()?;
+    let rest: Vec<&str> = words.collect();
+    Some(match name {
+        "copy_to_clipboard" | "copy_or_interrupt" => "copy",
+        "paste_from_clipboard" => "paste",
+        "new_tab" | "new_tab_with_cwd" => "new-tab",
+        "next_tab" => "next-tab",
+        "previous_tab" => "previous-tab",
+        "close_tab" => "close-tab",
+        "close_window" => "close-pane",
+        "new_window" | "new_window_with_cwd" => "split-right",
+        "launch" if rest.contains(&"--location=hsplit") => "split-down",
+        "launch" if rest.contains(&"--location=vsplit") => "split-right",
+        "neighboring_window" => match rest.first().copied() {
+            Some("left") => "focus-left",
+            Some("right") => "focus-right",
+            Some("up" | "top") => "focus-up",
+            Some("down" | "bottom") => "focus-down",
+            _ => return None,
+        },
+        "change_font_size" => match rest.last().copied() {
+            Some("0") => "reset-font-size",
+            Some(by) if by.starts_with('-') => "decrease-font-size",
+            Some(_) => "increase-font-size",
+            None => return None,
+        },
+        "scroll_page_up" => "scroll-page-up",
+        "scroll_page_down" => "scroll-page-down",
+        "scroll_to_prompt" if rest.first().is_some_and(|by| by.starts_with('-')) => "previous-prompt",
+        "scroll_to_prompt" => "next-prompt",
+        "toggle_maximized" => "toggle-maximize",
+        "edit_config_file" => "settings",
+        "quit" => "quit",
+        _ => return None,
+    })
+}
+
+/// What an action of Alacritty is called in Beacon.
+fn alacritty_action(action: &str) -> Option<&'static str> {
+    Some(match action {
+        "Copy" => "copy",
+        "Paste" => "paste",
+        "IncreaseFontSize" => "increase-font-size",
+        "DecreaseFontSize" => "decrease-font-size",
+        "ResetFontSize" => "reset-font-size",
+        "ScrollPageUp" => "scroll-page-up",
+        "ScrollPageDown" => "scroll-page-down",
+        "SearchForward" | "SearchBackward" => "find",
+        "ToggleMaximized" => "toggle-maximize",
+        "Minimize" => "minimize",
+        "Quit" => "quit",
+        _ => return None,
+    })
+}
+
+impl Found {
+    /// Note a shortcut of the other terminal: kept when Beacon has the
+    /// action and can bind the keys, counted as left out otherwise.
+    fn key(&mut self, keys: Option<String>, action: Option<&'static str>) {
+        match (keys, action) {
+            (Some(keys), Some(action)) => {
+                self.keys.retain(|(old, _)| *old != keys);
+                self.keys.push((keys, action));
+            }
+            _ => self.keys_left += 1,
+        }
+    }
+
+    fn keys_note(&mut self) {
+        if self.keys_left > 0 {
+            let (n, were) = (self.keys_left, if self.keys_left == 1 { "shortcut is" } else { "shortcuts are" });
+            self.notes.push(format!("{n} of its {were} for something Beacon does not do, or on keys it cannot bind, and left out."));
+        }
+    }
 }
 
 /// JSON as Windows Terminal writes it, with its comments and the commas
@@ -202,6 +424,28 @@ fn windows_terminal(text: &str) -> Result<Found, String> {
         }
         None => found.notes.push(format!("Its colour scheme \u{201c}{name}\u{201d} is not in the file and is not one Windows Terminal comes with, so the colours were left as they are.")),
     }
+    // Shortcuts: beside their command, as it wrote them once, or in a
+    // list of their own that names the command by its id.
+    let actions = root.get("actions").and_then(Value::as_array).cloned().unwrap_or_default();
+    let mut bound: Vec<(Value, Value)> = Vec::new();
+    for action in &actions {
+        if let (Some(keys), Some(command)) = (action.get("keys"), action.get("command")) {
+            bound.push((keys.clone(), command.clone()));
+        }
+    }
+    for binding in root.get("keybindings").and_then(Value::as_array).cloned().unwrap_or_default() {
+        let id = binding.get("id").and_then(Value::as_str);
+        let command = actions.iter().find(|a| id.is_some() && a.get("id").and_then(Value::as_str) == id).and_then(|a| a.get("command")).cloned();
+        if let Some(keys) = binding.get("keys") {
+            bound.push((keys.clone(), command.unwrap_or(Value::Null)));
+        }
+    }
+    for (keys, command) in bound {
+        // One combination, or the first of several.
+        let keys = keys.as_str().or_else(|| keys.get(0).and_then(Value::as_str)).unwrap_or("");
+        found.key(chord(keys.split('+')), windows_terminal_action(&command));
+    }
+    found.keys_note();
     Ok(found)
 }
 
@@ -223,6 +467,14 @@ fn alacritty(text: &str) -> Result<Found, String> {
     if at(&["general", "import"]).or(at(&["import"])).is_some() {
         found.notes.push("It reads other files too (import), which were not followed.".into());
     }
+    let bindings = at(&["keyboard", "bindings"]).or(at(&["key_bindings"])).and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    for binding in bindings {
+        let word = |key: &str| binding.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let (key, mods) = (word("key"), word("mods"));
+        let parts = mods.split('|').filter(|m| !m.trim().is_empty()).chain([key.as_str()]);
+        found.key(chord(parts), alacritty_action(&word("action")));
+    }
+    found.keys_note();
     Ok(found)
 }
 
@@ -258,9 +510,18 @@ fn ghostty(text: &str) -> Result<Found, String> {
             "background-opacity" => found.opacity = number(&value).map(|v| v.clamp(0.0, 1.0)),
             "window-padding-x" => found.padding = number(&value),
             "theme" => theme = Some(value),
+            // `keys=action`; a word and a colon before the keys says how
+            // widely they hold, and `>` joins keys pressed one after another.
+            "keybind" => {
+                if let Some((keys, action)) = value.rsplit_once('=').filter(|(keys, _)| !keys.is_empty()) {
+                    let keys = keys.rsplit(':').next().unwrap_or(keys);
+                    found.key(if keys.contains('>') { None } else { chord(keys.split('+')) }, ghostty_action(action.trim()));
+                }
+            }
             _ => {}
         }
     }
+    found.keys_note();
     if let Some(theme) = theme.filter(|_| found.background.is_none()) {
         found.notes.push(format!("Its theme \u{201c}{}\u{201d} is a file of Ghostty\u{2019}s own, which was not read, so the colours were left as they are.", theme.trim_matches('"')));
     }
@@ -269,8 +530,16 @@ fn ghostty(text: &str) -> Result<Found, String> {
 
 fn kitty(text: &str) -> Result<Found, String> {
     let mut found = Found::default();
-    for (key, value) in pairs(text, false) {
+    let all = pairs(text, false);
+    // The modifiers `kitty_mod` stands for, wherever in the file they are set.
+    let kitty_mod = all.iter().rev().find(|(key, _)| key == "kitty_mod").map_or("ctrl+shift".to_string(), |(_, value)| value.clone());
+    for (key, value) in all {
         match key.as_str() {
+            "map" => {
+                let (keys, action) = value.split_once(char::is_whitespace).unwrap_or((&value, ""));
+                let keys = keys.replace("kitty_mod", &kitty_mod);
+                found.key(if keys.contains('>') { None } else { chord(keys.split('+')) }, kitty_action(action));
+            }
             "background" => found.background = color(&value),
             "foreground" => found.foreground = color(&value),
             "cursor" => found.cursor = color(&value),
@@ -287,6 +556,7 @@ fn kitty(text: &str) -> Result<Found, String> {
             }
         }
     }
+    found.keys_note();
     Ok(found)
 }
 
@@ -377,6 +647,9 @@ impl Found {
         if let Some(padding) = self.padding.filter(|p| (0.0..=200.0).contains(p)) {
             edits.push(set(&["window", "padding"], (padding as f64).round().into()));
         }
+        for (keys, action) in &self.keys {
+            edits.push(set(&["keys", keys], (*action).into()));
+        }
         edits
     }
 
@@ -398,6 +671,11 @@ impl Found {
         }
         if self.padding.is_some() {
             parts.push("padding".into());
+        }
+        match self.keys.len() {
+            0 => {}
+            1 => parts.push("1 shortcut".into()),
+            n => parts.push(format!("{n} shortcuts")),
         }
         parts.join(", ")
     }
@@ -484,6 +762,50 @@ mod tests {
         let found = parse(Kind::Kitty, "font_family      Fira Code\nfont_size 11.0\nbackground #fdf6e3\nforeground #657b83\ncolor0 #073642\ncolor15 #fdf6e3\ncursor #586e75\nbackground_opacity 1.0\nwindow_padding_width 4 8\ninclude theme.conf\n").unwrap();
         assert_eq!((found.background, found.foreground, found.cursor, found.palette[0], found.palette[15]), (Some(0xfdf6e3), Some(0x657b83), Some(0x586e75), Some(0x073642), Some(0xfdf6e3)));
         assert_eq!((found.font.as_deref(), found.size, found.opacity, found.padding, found.notes.len()), (Some("Fira Code"), Some(11.0), Some(1.0), Some(4.0), 1));
+    }
+
+    #[test]
+    fn shortcuts_come_over_for_what_beacon_does_too() {
+        let keys = |found: &Found| found.keys.iter().map(|(k, a)| format!("{k}={a}")).collect::<Vec<_>>().join(" ");
+        // Windows Terminal, in the way it writes them now and the way it did.
+        let found = parse(Kind::WindowsTerminal, r#"{
+            "actions": [
+                { "command": { "action": "sendInput", "input": "\n" }, "id": "User.sendInput" },
+                { "command": { "action": "copy", "singleLine": false }, "id": "User.copy" },
+                { "command": { "action": "splitPane", "split": "auto" }, "id": "User.split" },
+                { "command": { "action": "moveFocus", "direction": "left" }, "keys": "alt+left" },
+                { "command": "find", "keys": ["ctrl+shift+f", "f3"] },
+                { "command": "paste", "keys": "ctrl+numpad_0" }
+            ],
+            "keybindings": [
+                { "id": "User.sendInput", "keys": "shift+enter" },
+                { "id": "User.split", "keys": "alt+shift+d" },
+                { "id": "User.copy", "keys": "ctrl+c" },
+                { "id": "Terminal.Unknown", "keys": "ctrl+," }
+            ]
+        }"#).unwrap();
+        assert_eq!(keys(&found), "alt+left=focus-left ctrl+shift+f=find shift+alt+d=split-right ctrl+c=copy");
+        assert_eq!(found.keys_left, 3);
+        assert!(found.notes.last().unwrap().starts_with("3 of its shortcuts are"), "{:?}", found.notes);
+        assert!(found.summary().ends_with("4 shortcuts"));
+        // They become [keys] entries the config reads without complaint.
+        let text = crate::settings::apply("", &found.edits()).unwrap();
+        let config = crate::config::Config::parse(&text).unwrap();
+        assert!(crate::keys::Keymap::new(&config.keys).1.is_empty(), "{text}");
+        assert_eq!(config.keys.get("shift+alt+d").map(String::as_str), Some("split-right"));
+
+        let found = parse(Kind::Alacritty, "[[keyboard.bindings]]\nkey = \"V\"\nmods = \"Control|Shift\"\naction = \"Paste\"\n[[keyboard.bindings]]\nkey = \"Key0\"\nmods = \"Control\"\naction = \"ResetFontSize\"\n[[keyboard.bindings]]\nkey = \"N\"\nmods = \"Control\"\naction = \"SpawnNewInstance\"\n").unwrap();
+        assert_eq!((keys(&found).as_str(), found.keys_left), ("ctrl+shift+v=paste ctrl+0=reset-font-size", 1));
+
+        let found = parse(Kind::Ghostty, "keybind = ctrl+shift+t=new_tab\nkeybind = global:cmd+grave_accent=toggle_quick_terminal\nkeybind = super+d=new_split:right\nkeybind = ctrl+a>n=new_window\nkeybind = alt+page_up=jump_to_prompt:-1\nkeybind = ctrl+equal=increase_font_size:1\n").unwrap();
+        assert_eq!((keys(&found).as_str(), found.keys_left), ("ctrl+shift+t=new-tab super+d=split-right alt+pageup=previous-prompt ctrl+equal=increase-font-size", 2));
+
+        let found = parse(Kind::Kitty, "map kitty_mod+enter launch --location=hsplit --cwd=current\nmap ctrl+shift+left neighboring_window left\nmap kitty_mod+minus change_font_size all -2.0\nmap f11 toggle_fullscreen\nmap ctrl+a>c new_tab\nkitty_mod ctrl+alt\n").unwrap();
+        assert_eq!((keys(&found).as_str(), found.keys_left), ("ctrl+alt+enter=split-down ctrl+shift+left=focus-left ctrl+alt+minus=decrease-font-size", 2));
+
+        assert_eq!(chord("Ctrl+Shift+PgUp".split('+')).as_deref(), Some("ctrl+shift+pageup"));
+        assert_eq!(chord("shift+ctrl+f5".split('+')).as_deref(), Some("ctrl+shift+f5"));
+        assert_eq!((chord("ctrl+numpad_0".split('+')), chord(["ctrl"]), chord("ctrl+f13".split('+'))), (None, None, None));
     }
 
     /// Whatever terminals this computer has: their files are read without a mistake.
