@@ -847,7 +847,9 @@ impl ApplicationHandler<()> for App {
         #[cfg(windows)]
         {
             use winit::platform::windows::WindowAttributesExtWindows;
-            attrs = attrs.with_undecorated_shadow(true);
+            // A class of its own, for window managers and scripts to tell
+            // Beacon's windows from others, and its two kinds apart.
+            attrs = attrs.with_class_name(CLASS_TERMINAL).with_undecorated_shadow(true);
             // The icon embedded in the program by build.rs, for the
             // taskbar and the window switcher.
             use winit::platform::windows::IconExtWindows;
@@ -1266,8 +1268,13 @@ impl App {
                     return;
                 }
                 w.size = (size.width, size.height);
-                (w.config.width, w.config.height) = w.size;
-                w.surface.configure(&g.device, &w.config);
+                // As the terminal window's: a roomy surface is not remade
+                // as the window is resized, which would blink.
+                let room = surface_size(&w.window, w.size, g.roomy, (w.config.width, w.config.height));
+                if room != (w.config.width, w.config.height) {
+                    (w.config.width, w.config.height) = room;
+                    w.surface.configure(&g.device, &w.config);
+                }
                 return self.draw_settings();
             }
             WindowEvent::CursorMoved { position, .. } => {
@@ -1331,6 +1338,26 @@ impl App {
     }
 }
 
+/// The window classes on Windows: what a window manager or a script
+/// matches Beacon's windows by, whatever their titles say.
+///
+/// These two names are a promise: people write rules against them, and
+/// a rule stops matching the day a name changes. They are not to be
+/// renamed, and a new kind of window gets a new name of its own.
+#[cfg(windows)]
+const CLASS_TERMINAL: &str = "BeaconTerminal";
+#[cfg(windows)]
+const CLASS_SETTINGS: &str = "BeaconSettings";
+
+#[cfg(all(test, windows))]
+mod class_tests {
+    /// Fails when a class is renamed: see the note on the names.
+    #[test]
+    fn the_window_classes_keep_their_names() {
+        assert_eq!((super::CLASS_TERMINAL, super::CLASS_SETTINGS), ("BeaconTerminal", "BeaconSettings"));
+    }
+}
+
 /// Make the window the settings dialog is shown in, hidden for now. It
 /// has no frame of the system's, like the terminal window: the dialog's
 /// top band moves it, its edges resize it and its own button closes it.
@@ -1347,12 +1374,14 @@ fn settings_window(el: &ActiveEventLoop, g: &Gfx) -> Result<SettingsWindow, Stri
         let icon = |px: u32| winit::window::Icon::from_resource(1, Some(winit::dpi::PhysicalSize::new(px, px))).ok();
         // Made as the terminal window is, since the swap chain is of the
         // same kind: see where that one is made.
-        attrs = attrs.with_undecorated_shadow(true).with_no_redirection_bitmap(true).with_window_icon(icon(32)).with_taskbar_icon(icon(256));
+        attrs = attrs.with_class_name(CLASS_SETTINGS).with_undecorated_shadow(true).with_no_redirection_bitmap(true).with_window_icon(icon(32)).with_taskbar_icon(icon(256));
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
+        // The same application as the terminal window, so the same icon;
+        // on X11 the instance name tells the two apart.
         use winit::platform::wayland::WindowAttributesExtWayland;
-        attrs = attrs.with_name("beacon", "beacon");
+        attrs = attrs.with_name("beacon", "beacon-settings");
     }
     let window = Arc::new(el.create_window(attrs).map_err(|e| e.to_string())?);
     window.set_ime_allowed(true);
@@ -1364,7 +1393,8 @@ fn settings_window(el: &ActiveEventLoop, g: &Gfx) -> Result<SettingsWindow, Stri
     }
     let size = window.inner_size();
     let size = (size.width.max(1), size.height.max(1));
-    let mut config = surface.get_default_config(&g.adapter, size.0, size.1).ok_or("the graphics adapter cannot draw to it")?;
+    let room = surface_size(&window, size, g.roomy, (0, 0));
+    let mut config = surface.get_default_config(&g.adapter, room.0, room.1).ok_or("the graphics adapter cannot draw to it")?;
     config.format = g.config.format;
     config.present_mode = wgpu::PresentMode::AutoVsync;
     // The dialog is solid, whatever the terminal window is.

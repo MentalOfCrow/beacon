@@ -53,6 +53,10 @@ Version 0.4.0, December 2026.
   with Beacon (`shader-file = "builtin:<name>"`). Up to three at once,
   each applied to what the one before it draws.
 - Interface text drawn with DirectWrite, with fallback fonts by language.
+- Windows a window manager can tell apart: on Windows the terminal
+  window has the class `BeaconTerminal` and the settings window
+  `BeaconSettings`; on X11 the instance names are `beacon` and
+  `beacon-settings`.
 - Resizing a window no longer blinks: its surface is kept as large as the
   screen and is not remade.
 
