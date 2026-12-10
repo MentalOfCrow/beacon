@@ -65,6 +65,10 @@ fn main() {
                     .arg("--system")
                     .arg(&deps)
                     .arg("-Doptimize=ReleaseFast")
+                    // Its version, said outright: otherwise its build asks
+                    // git, finds Beacon's checkout around it, and refuses a
+                    // Beacon release tag as one of its own.
+                    .arg(format!("-Dversion-string={VT_VERSION}"))
                     .arg("-Dcpu=baseline")
                     .arg(format!("-Dtarget={zt}"))
                     .status()
