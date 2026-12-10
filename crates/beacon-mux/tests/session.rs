@@ -182,7 +182,12 @@ fn shells_outlive_their_clients() {
     }
     // The list says what each runs, and shows the end of a screen.
     let listed = script.sessions().unwrap();
-    assert_eq!(listed.iter().map(|s| s.shells.len()).collect::<Vec<_>>(), vec![2, 2]);
+    assert_eq!(listed.iter().map(|s| s.panes).collect::<Vec<_>>(), vec![2, 2]);
+    // cmd sets a title; a plain sh started nowhere in particular says
+    // nothing of what it runs or where, and is left out of the words.
+    if cfg!(windows) {
+        assert_eq!(listed.iter().map(|s| s.shells.len()).collect::<Vec<_>>(), vec![2, 2]);
+    }
     assert!(listed.iter().all(|s| !s.screen.is_empty()), "{listed:?}");
     // A pane moves to another session: its window gets it, and the one that sent it lets go.
     second.move_pane(extra, "work");

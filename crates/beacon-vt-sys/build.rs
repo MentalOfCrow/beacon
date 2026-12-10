@@ -13,8 +13,11 @@ const VT_VERSION: &str = "1.0.2";
 
 fn zig_target(rust_target: &str) -> &'static str {
     match rust_target {
-        "x86_64-pc-windows-msvc" | "x86_64-pc-windows-gnu" => "x86_64-windows-gnu",
-        "aarch64-pc-windows-msvc" => "aarch64-windows-gnu",
+        // The MSVC ABI for MSVC builds: the GNU one gives compiler_rt
+        // COMDAT sections Microsoft's linker rejects (LNK1143).
+        "x86_64-pc-windows-msvc" => "x86_64-windows-msvc",
+        "x86_64-pc-windows-gnu" => "x86_64-windows-gnu",
+        "aarch64-pc-windows-msvc" => "aarch64-windows-msvc",
         "x86_64-unknown-linux-gnu" => "x86_64-linux-gnu",
         "aarch64-unknown-linux-gnu" => "aarch64-linux-gnu",
         "x86_64-unknown-linux-musl" => "x86_64-linux-musl",

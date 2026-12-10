@@ -4079,6 +4079,8 @@ mod tests {
         assert_eq!(second.session_name(), Some("spare"), "past session 1, which the first window shows; notices: {:?}", said());
         second.last_session();
         assert_eq!(second.session_name(), Some("notes"));
+        // Once the daemon knows spare has no window again.
+        settled(&[("1", 1, 1), ("notes", 2, 1), ("spare", 1, 0)]);
         second.step_session(-1);
         assert_eq!(second.session_name(), Some("spare"));
         second.last_session();
