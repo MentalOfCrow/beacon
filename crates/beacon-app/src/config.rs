@@ -200,6 +200,10 @@ pub struct ThemeConfig {
     pub selection: Option<Hex>,
     /// The terminal's cursor; the terminal text colour when unset.
     pub cursor: Option<Hex>,
+    /// How far apart text and its background are kept, as a contrast
+    /// ratio from 1 to 21. Text closer than this to what it is on is
+    /// made darker or lighter until it is not. 1 changes nothing.
+    pub minimum_contrast: f32,
     /// Single colours of the sixteen that programs ask for by number,
     /// by the names of [`crate::theme::PALETTE_NAMES`].
     pub palette: std::collections::BTreeMap<String, Hex>,
@@ -268,6 +272,7 @@ impl Config {
         self.font.size = self.font.size.clamp(6.0, 96.0);
         self.font.line_height = self.font.line_height.clamp(1.0, 2.0);
         self.window.dim_inactive = self.window.dim_inactive.clamp(0.0, 0.8);
+        self.theme.minimum_contrast = self.theme.minimum_contrast.clamp(1.0, 21.0);
         self.terminal.scrollback = self.terminal.scrollback.min(1_000_000);
     }
 

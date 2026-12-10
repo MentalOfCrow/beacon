@@ -76,6 +76,9 @@ Version 0.4.0, December 2026.
   Windows Terminal, Alacritty, Ghostty and kitty. What the settings
   were is kept as "Last settings". A colour scheme that terminal keeps
   outside its settings file is not read.
+- Minimum contrast (`[theme] minimum-contrast`, and Settings, Colours):
+  text too close in colour to its background is made darker or lighter
+  until it reads, whatever colours a program picked.
 - The effects suit light themes: one drawn behind the text stains a
   light background with its colour where it lights a dark one.
 - Shortcuts recorded in the dialog; a command palette.

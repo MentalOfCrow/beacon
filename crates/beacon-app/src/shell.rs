@@ -753,6 +753,7 @@ impl Shell {
         let theme = config.theme();
         let mut painter = Painter::new(config.font.size * scale, config.fonts());
         painter.selection = beacon_vt::Rgb { r: (theme.selection >> 16) as u8, g: (theme.selection >> 8) as u8, b: theme.selection as u8 };
+        painter.min_contrast = config.theme.minimum_contrast;
         Shell {
             tabs: Vec::new(),
             active: 0,
@@ -852,6 +853,7 @@ impl Shell {
         }
         let sel = self.theme.selection;
         self.painter.selection = beacon_vt::Rgb { r: (sel >> 16) as u8, g: (sel >> 8) as u8, b: sel as u8 };
+        self.painter.min_contrast = config.theme.minimum_contrast;
         self.shader_on = config.window.shader;
         self.opacity = config.window.opacity;
         self.tab_opacity = config.window.tab_opacity;
@@ -1542,6 +1544,7 @@ impl Shell {
         let selection = self.painter.selection;
         self.painter = Painter::new((self.font_size + self.font_zoom).max(4.0) * self.scale, self.fonts.clone());
         self.painter.selection = selection;
+        self.painter.min_contrast = self.config.theme.minimum_contrast;
     }
 
     pub fn focus_move(&mut self, towards: Move) {

@@ -53,6 +53,54 @@ fn solid(x: f32, y: f32, w: f32, h: f32, color: [f32; 4]) -> Instance {
     Instance { pos: [x, y], size: [w, h], uv_pos: [0.0; 2], uv_size: [0.0; 2], color, kind: KIND_SOLID, clip: NO_CLIP }
 }
 
+/// How bright a colour is to the eye, from 0 to 1 (WCAG relative luminance).
+fn luminance(c: Rgb) -> f32 {
+    let channel = |v: u8| {
+        let v = v as f32 / 255.0;
+        if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * channel(c.r) + 0.7152 * channel(c.g) + 0.0722 * channel(c.b)
+}
+
+/// How far apart two colours are to the eye, from 1 (the same) to 21
+/// (black on white).
+pub fn contrast(a: Rgb, b: Rgb) -> f32 {
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// The text colour `fg` as it can be read on `bg`: itself when the two
+/// are at least `min` apart, and otherwise moved towards black or white,
+/// whichever stands out more there, only as far as it takes.
+pub fn readable(fg: Rgb, bg: Rgb, min: f32) -> Rgb {
+    if min <= 1.0 || contrast(fg, bg) >= min {
+        return fg;
+    }
+    let (black, white) = (Rgb { r: 0, g: 0, b: 0 }, Rgb { r: 255, g: 255, b: 255 });
+    let end = if contrast(white, bg) >= contrast(black, bg) { white } else { black };
+    let mix = |t: f32| {
+        let part = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
+        Rgb { r: part(fg.r, end.r), g: part(fg.g, end.g), b: part(fg.b, end.b) }
+    };
+    // Black or white itself may not reach it; nothing does better.
+    if contrast(end, bg) < min {
+        return end;
+    }
+    let (mut low, mut high) = (0.0f32, 1.0f32);
+    for _ in 0..8 {
+        let middle = (low + high) / 2.0;
+        if contrast(mix(middle), bg) >= min { high = middle } else { low = middle }
+    }
+    mix(high)
+}
+
+/// Whether `text` is drawn to join its neighbours or fill its cell, as
+/// lines, blocks and the arrows of a prompt are: such a thing is a
+/// shape in its colour, not text to read, and keeps the colour it has.
+fn is_shape(text: &str) -> bool {
+    text.chars().next().is_some_and(|c| matches!(c as u32, 0x2500..=0x259F | 0xE0A0..=0xE0D7 | 0x1FB00..=0x1FBFF))
+}
+
 struct PaintCell {
     x: u16,
     y: u16,
@@ -75,6 +123,9 @@ pub struct Painter {
     pub cursor_on: bool,
     /// The cursor's colour; the text colour when not set.
     pub cursor: Option<beacon_vt::Rgb>,
+    /// How far text is kept from its background, see [`readable`]; 1 leaves
+    /// every colour as the program chose it.
+    pub min_contrast: f32,
     cells: Vec<PaintCell>,
     text: String,
 }
@@ -82,7 +133,7 @@ pub struct Painter {
 impl Painter {
     /// `selection` is the background of selected cells; set it from the theme.
     pub fn new(font_px: f32, fonts: Fonts) -> Self {
-        Painter { glyphs: Glyphs::new(font_px, fonts), selection: beacon_vt::Rgb { r: 0x2c, g: 0x44, b: 0x7a }, instances: Vec::new(), focused: true, cursor_on: true, cursor: None, cells: Vec::new(), text: String::new() }
+        Painter { glyphs: Glyphs::new(font_px, fonts), selection: beacon_vt::Rgb { r: 0x2c, g: 0x44, b: 0x7a }, instances: Vec::new(), focused: true, cursor_on: true, cursor: None, min_contrast: 1.0, cells: Vec::new(), text: String::new() }
     }
 
     /// Rebuild `instances` from `frame`, with the grid's top-left at
@@ -121,11 +172,12 @@ impl Painter {
         for c in &self.cells {
             let (x, y) = pos(c);
             let s = c.style;
-            let mut fg = rgba(if s.inverse { c.bg.unwrap_or(default_bg) } else { c.fg.unwrap_or(default_fg) });
+            let text = &self.text[c.text.clone()];
+            let (ink, behind) = if s.inverse { (c.bg.unwrap_or(default_bg), c.fg.unwrap_or(default_fg)) } else { (c.fg.unwrap_or(default_fg), c.bg.unwrap_or(default_bg)) };
+            let mut fg = rgba(if self.min_contrast > 1.0 && !is_shape(text) { readable(ink, behind, self.min_contrast) } else { ink });
             if s.faint {
                 fg[3] = 0.5;
             }
-            let text = &self.text[c.text.clone()];
             if !s.invisible && !text.is_empty() && text != " " {
                 self.glyphs.push(text, s.bold, s.italic, x, y, fg, &mut self.instances);
             }
@@ -187,5 +239,37 @@ impl Painter {
 
         let c = rgba(default_bg);
         Ok([c[0], c[1], c[2]])
+    }
+}
+
+#[cfg(test)]
+mod contrast_tests {
+    use super::*;
+
+    fn rgb(v: u32) -> Rgb {
+        Rgb { r: (v >> 16) as u8, g: (v >> 8) as u8, b: v as u8 }
+    }
+
+    #[test]
+    fn text_too_close_to_its_background_is_moved_until_it_reads() {
+        let (white, black) = (rgb(0xffffff), rgb(0x000000));
+        assert!((contrast(white, black) - 21.0).abs() < 0.01 && (contrast(white, white) - 1.0).abs() < 0.01);
+        // Near-white text on a light blue, as PowerShell lists folders.
+        let (text, blue) = (rgb(0xf2f5fb), rgb(0x82aaff));
+        assert!(contrast(text, blue) < 3.0);
+        // Off, and where it reads already, the colour is the program's.
+        assert_eq!(readable(text, blue, 1.0), text);
+        assert_eq!(readable(text, rgb(0x0b1020), 4.5), text);
+        // Otherwise it goes the way that stands out, here to dark, and no further than asked.
+        let moved = readable(text, blue, 4.5);
+        assert!(contrast(moved, blue) >= 4.5 && contrast(moved, blue) < 5.0, "{moved:?} is {}", contrast(moved, blue));
+        assert!(luminance(moved) < luminance(blue));
+        // Dark on dark goes to light.
+        let moved = readable(rgb(0x1b2233), rgb(0x0b1020), 3.0);
+        assert!(contrast(moved, rgb(0x0b1020)) >= 3.0 && luminance(moved) > luminance(rgb(0x1b2233)));
+        // On a middle grey not even black reaches 21: black it is.
+        assert_eq!(readable(rgb(0x808080), rgb(0x808080), 21.0), black);
+        // Lines, blocks and prompt arrows are shapes, not text.
+        assert!(is_shape("\u{2588}") && is_shape("\u{2500}") && is_shape("\u{E0B0}") && !is_shape("a") && !is_shape(""));
     }
 }

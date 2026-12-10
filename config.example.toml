@@ -63,6 +63,11 @@ name = "midnight"
 # panel = "#111829"
 # danger = "#e5484d"
 # selection = "#2c447a"     # background of selected text
+# Keep text readable whatever colours a program picks: text closer than
+# this to the colour it is on (a contrast ratio, 1 to 21) is made darker
+# or lighter until it is not. 4.5 reads well; 1 leaves every colour alone.
+# Lines, blocks and prompt arrows keep their colour.
+# minimum-contrast = 1.0
 
 # The sixteen colours programs print text in, changing the theme's:
 # black, red, green, yellow, blue, magenta, cyan, white, and each with

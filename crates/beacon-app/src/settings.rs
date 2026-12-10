@@ -217,6 +217,7 @@ enum Slider {
     Dim,
     FontSize,
     LineHeight,
+    Contrast,
 }
 
 impl Slider {
@@ -229,6 +230,7 @@ impl Slider {
             Slider::Dim => (0.0, 0.8, 0.01),
             Slider::FontSize => (8.0, 36.0, 0.5),
             Slider::LineHeight => (1.0, 2.0, 0.05),
+            Slider::Contrast => (1.0, 10.0, 0.5),
         }
     }
 
@@ -240,6 +242,7 @@ impl Slider {
             Slider::Dim => ["window", "dim-inactive"],
             Slider::FontSize => ["font", "size"],
             Slider::LineHeight => ["font", "line-height"],
+            Slider::Contrast => ["theme", "minimum-contrast"],
         }
     }
 
@@ -251,6 +254,7 @@ impl Slider {
             Slider::Dim => c.window.dim_inactive,
             Slider::FontSize => c.font.size,
             Slider::LineHeight => c.font.line_height,
+            Slider::Contrast => c.theme.minimum_contrast.max(1.0),
         }
     }
 
@@ -260,6 +264,8 @@ impl Slider {
             Slider::Padding => format!("{v:.0} px"),
             Slider::FontSize => format!("{v:.1}"),
             Slider::LineHeight => format!("{v:.2}"),
+            Slider::Contrast if v <= 1.0 => "Off".to_string(),
+            Slider::Contrast => format!("{v:.1} to 1"),
         }
     }
 
@@ -1647,6 +1653,8 @@ impl Settings {
         // First what most people come for: the colours of the text that
         // programs print, such as folders and links in a listing.
         let mut rows = vec![Self::heading("Text colours", cx), Self::listing(cx), Self::note("Programs choose among these sixteen colours; which one a folder or a link gets is the program's choice", cx)];
+        let control = self.slider(Slider::Contrast, false, cx);
+        rows.push(self.item("Keep text readable", "Text too close in colour to what it is on is made darker or lighter; 4.5 to 1 reads well", control, Some(Slot::Slider(Slider::Contrast)), cx));
         // The sixteen colours programs print text in: eight to a row,
         // each a tile that opens its colour under the row.
         for (line, title) in ["Normal", "Bright"].into_iter().enumerate() {
