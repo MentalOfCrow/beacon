@@ -71,9 +71,23 @@ fn desktop_entry(program: &Path) -> String {
     )
 }
 
+/// The entry for the settings window, which has an application id of its
+/// own: hidden from the menus, it is there to give that window the
+/// program's icon and name.
+fn settings_entry(program: &Path) -> String {
+    let program = program.to_string_lossy();
+    format!(
+        "[Desktop Entry]\nType=Application\nName=Beacon Settings\nComment=The settings of Beacon\nTryExec={program}\nExec={}\nIcon={APP_ID}\nTerminal=false\nNoDisplay=true\nStartupWMClass={SETTINGS_ID}\n",
+        exec_quote(&program)
+    )
+}
+
 /// What the desktop knows the program by: the name of its entry and of
-/// its icon, and the application id its windows carry.
+/// its icon, and the application id its terminal windows carry.
 const APP_ID: &str = "beacon";
+
+/// The application id the settings window carries, and the name of its entry.
+const SETTINGS_ID: &str = "beacon-settings";
 
 /// Sizes of the icon given to the desktop: those drawn by `cargo xtask
 /// icon` that an icon theme has a place for.
@@ -98,6 +112,7 @@ fn install_desktop(root: &Path, program: &Path) -> Result<Vec<PathBuf>, String> 
     // An absolute path: the desktop may not have the directory on its PATH.
     let program = program.canonicalize().map_err(|e| format!("could not find {}: {e}", program.display()))?;
     written.push(write(data.join("applications").join(format!("{APP_ID}.desktop")), desktop_entry(&program).as_bytes())?);
+    written.push(write(data.join("applications").join(format!("{SETTINGS_ID}.desktop")), settings_entry(&program).as_bytes())?);
     Ok(written)
 }
 
@@ -173,5 +188,7 @@ mod tests {
         let entry = desktop_entry(Path::new("/opt/my apps/beacon"));
         assert!(entry.contains("\nExec=\"/opt/my apps/beacon\"\n") && entry.contains("\nTryExec=/opt/my apps/beacon\n"), "{entry}");
         assert!(entry.contains("\nIcon=beacon\n") && entry.contains("\nStartupWMClass=beacon\n"), "{entry}");
+        let entry = settings_entry(Path::new("/opt/my apps/beacon"));
+        assert!(entry.contains("\nIcon=beacon\n") && entry.contains("\nStartupWMClass=beacon-settings\n") && entry.contains("\nNoDisplay=true\n"), "{entry}");
     }
 }

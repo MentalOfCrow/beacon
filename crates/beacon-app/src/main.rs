@@ -912,9 +912,8 @@ impl ApplicationHandler<()> for App {
         {
             // The name the desktop knows the program by: that of the entry
             // `cargo xtask install` writes, whose icon the window then gets.
-            // It is the application id on Wayland and the class on X11.
             use winit::platform::wayland::WindowAttributesExtWayland;
-            attrs = attrs.with_name("beacon", "beacon");
+            attrs = attrs.with_name(NAME_TERMINAL, NAME_TERMINAL);
         }
         let window = Arc::new(el.create_window(attrs).unwrap());
         window.set_ime_allowed(true);
@@ -1391,12 +1390,31 @@ const CLASS_TERMINAL: &str = "BeaconTerminal";
 #[cfg(windows)]
 const CLASS_SETTINGS: &str = "BeaconSettings";
 
+
+/// The window names on Linux, for the same purpose and with the same
+/// promise: each is a window's application id on Wayland, and both the
+/// class and the instance of its `WM_CLASS` on X11. The terminal's is
+/// also the name of the desktop entry, which is how it gets its icon.
+#[cfg(all(unix, not(target_os = "macos")))]
+const NAME_TERMINAL: &str = "beacon";
+#[cfg(all(unix, not(target_os = "macos")))]
+const NAME_SETTINGS: &str = "beacon-settings";
+
 #[cfg(all(test, windows))]
 mod class_tests {
     /// Fails when a class is renamed: see the note on the names.
     #[test]
     fn the_window_classes_keep_their_names() {
         assert_eq!((super::CLASS_TERMINAL, super::CLASS_SETTINGS), ("BeaconTerminal", "BeaconSettings"));
+    }
+}
+
+#[cfg(all(test, unix, not(target_os = "macos")))]
+mod name_tests {
+    /// Fails when a name is renamed: see the note on the names.
+    #[test]
+    fn the_window_names_keep_their_names() {
+        assert_eq!((super::NAME_TERMINAL, super::NAME_SETTINGS), ("beacon", "beacon-settings"));
     }
 }
 
@@ -1420,10 +1438,12 @@ fn settings_window(el: &ActiveEventLoop, g: &Gfx) -> Result<SettingsWindow, Stri
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        // The same application as the terminal window, so the same icon;
-        // on X11 the instance name tells the two apart.
+        // A name of its own, in both places: Wayland gives a window only
+        // the first, as its application id. The entry of that name
+        // `cargo xtask install` writes, hidden from the menus, gives it
+        // the terminal's icon.
         use winit::platform::wayland::WindowAttributesExtWayland;
-        attrs = attrs.with_name("beacon", "beacon-settings");
+        attrs = attrs.with_name(NAME_SETTINGS, NAME_SETTINGS);
     }
     let window = Arc::new(el.create_window(attrs).map_err(|e| e.to_string())?);
     window.set_ime_allowed(true);
