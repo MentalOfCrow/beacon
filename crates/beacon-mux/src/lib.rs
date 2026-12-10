@@ -20,7 +20,7 @@ use unix as os;
 use windows as os;
 
 pub use client::{Client, Event, Launch, PaneHandle};
-pub use os::default_pipe;
+pub use os::{default_pipe, listening};
 
 /// The pipes of daemons of earlier versions of this program that still
 /// run. Their shells cannot be shown by this version: the two do not

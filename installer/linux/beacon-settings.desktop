@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Beacon Settings
+Comment=The settings of Beacon
+TryExec=beacon
+Exec=beacon
+Icon=beacon
+Terminal=false
+NoDisplay=true
+StartupWMClass=beacon-settings

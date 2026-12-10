@@ -198,6 +198,14 @@ pub enum Action {
     LastSession,
     /// Close the window; its session keeps running.
     Detach,
+    /// Ask GitHub whether a newer Beacon is out.
+    CheckUpdates,
+    /// Ask whether to update to the newer Beacon found.
+    Update,
+    /// Download it, put it in place and start it.
+    ConfirmUpdate,
+    /// Open the newer release's page.
+    OpenRelease,
     /// Ask which session the tab in view should move to.
     MoveTab,
     /// Move it to the session at this place in the list, or to a new
@@ -220,6 +228,10 @@ enum Job {
     /// The merge of the agent working in this directory did not go
     /// through. True when it was started for the user to settle.
     Stuck(String, agent::Stuck, bool),
+    /// What the check for a newer Beacon found; true when it was asked for.
+    Checked(Result<Option<crate::update::Release>, String>, bool),
+    /// The newer Beacon is in place, or why it is not.
+    Updated(Result<crate::update::Next, String>),
 }
 
 /// The view of what the agents have changed.
@@ -596,6 +608,8 @@ enum Mode {
     Stuck(usize),
     /// Whether to end the shells of an earlier version's daemon.
     Older,
+    /// Whether to update to the newer Beacon found.
+    Update,
     /// The session the tab in view should move to.
     MoveTab,
 }
@@ -718,6 +732,12 @@ pub struct Shell {
     renaming: String,
     /// Daemons of earlier versions that still run, by their pipes.
     older: Vec<String>,
+    /// A newer release, when a check found one.
+    update: Option<crate::update::Release>,
+    /// A check or an update is under way.
+    updating: bool,
+    /// The update is in place: what to start once the window has closed.
+    restart: Option<crate::update::Next>,
     /// The session this window showed before the one it shows.
     last_session: String,
     /// Sessions no window shows where a shell is waiting for the user.
@@ -816,6 +836,9 @@ impl Shell {
             sessions: Vec::new(),
             renaming: String::new(),
             older: Vec::new(),
+            update: None,
+            updating: false,
+            restart: None,
             last_session: String::new(),
             calling: Vec::new(),
             raise: false,
@@ -1154,6 +1177,97 @@ impl Shell {
             let failed: Vec<String> = pipes.iter().filter_map(|pipe| beacon_mux::end_daemon(pipe).err().map(|e| e.to_string())).collect();
             if failed.is_empty() { Job::Done("The earlier version\u{2019}s shells have ended.".into(), false) } else { Job::Done(format!("Could not end the earlier version\u{2019}s shells: {}", failed.join("; ")), true) }
         });
+    }
+
+    /// Look for a newer Beacon on a thread of its own: once a day when the
+    /// settings allow, or now when `asked`.
+    pub fn check_updates(&mut self, asked: bool) {
+        if self.updating {
+            if asked {
+                self.notify("Beacon is already looking for an update.", false);
+            }
+            return;
+        }
+        let dir = std::path::Path::new(&self.config_file).parent().map(std::path::Path::to_path_buf);
+        if !asked && (!self.config.updates.check || dir.as_deref().is_none_or(|d| !crate::update::due(d))) {
+            return;
+        }
+        if let Some(dir) = &dir {
+            crate::update::stamp(dir);
+        }
+        self.updating = true;
+        self.job(move || Job::Checked(crate::update::check(), asked));
+    }
+
+    fn checked(&mut self, found: Result<Option<crate::update::Release>, String>, asked: bool) {
+        self.updating = false;
+        match found {
+            Ok(Some(release)) => {
+                let palette = self.hints.get(&Action::TogglePalette).cloned().unwrap_or_else(|| "the command palette".into());
+                self.notify(&format!("Beacon {} is out. To update: {palette}, then \u{201c}Update Beacon\u{201d}.", release.version), false);
+                self.update = Some(release);
+            }
+            Ok(None) if asked => self.notify(&format!("Beacon {} is the latest version.", crate::update::CURRENT), false),
+            Ok(None) => {}
+            Err(e) if asked => self.notify(&format!("Could not look for an update: {e}"), true),
+            // A check of its own that failed is tried again tomorrow.
+            Err(_) => {}
+        }
+    }
+
+    /// Ask whether to update to the release found; look for one first if
+    /// none has been.
+    pub fn prompt_update(&mut self) {
+        if self.update.is_none() {
+            return self.check_updates(true);
+        }
+        if let Err(how) = self.self_update() {
+            self.notify(&how, false);
+        }
+        self.palette = Some(Palette { mode: Mode::Update, ..Palette::default() });
+    }
+
+    /// How this copy is updated, or what to tell the user instead.
+    fn self_update(&self) -> Result<crate::update::Install, String> {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+        match crate::update::install_kind(&exe) {
+            crate::update::Install::Elsewhere(how) => Err(how),
+            kind => Ok(kind),
+        }
+    }
+
+    /// Download the newer Beacon, check it and put it in place.
+    pub fn update_now(&mut self) {
+        self.palette = None;
+        let (Some(release), Ok(kind)) = (self.update.clone(), self.self_update()) else { return };
+        if self.updating {
+            return;
+        }
+        // The Windows installer cannot replace a program that runs, and
+        // the session daemon is this program: it ends first.
+        if matches!(kind, crate::update::Install::WindowsInstaller(_)) {
+            let pipe = beacon_mux::default_pipe();
+            if beacon_mux::listening(&pipe) {
+                let _ = beacon_mux::end_daemon(&pipe);
+            }
+        }
+        self.updating = true;
+        self.notify(&format!("Downloading Beacon {}\u{2026}", release.version), false);
+        self.job(move || Job::Updated(crate::update::install(&release, &kind)));
+    }
+
+    pub fn open_release(&mut self) {
+        self.palette = None;
+        let page = self.update.as_ref().map_or_else(|| format!("https://github.com/{}/releases/latest", crate::update::REPO), |r| r.page.clone());
+        if let Err(e) = open_with_system(&page) {
+            self.notify(&format!("Could not open {page}: {e}"), true);
+        }
+    }
+
+    /// What to start once this window has closed, when an update is in place.
+    pub fn take_restart(&mut self) -> Option<crate::update::Next> {
+        self.restart.take()
     }
 
     /// Show another session in this window: one by name, or one of the
@@ -2665,6 +2779,14 @@ impl Shell {
                     self.review_load();
                 }
                 Job::Stuck(dir, stuck, started) => self.stuck(dir, stuck, started),
+                Job::Checked(found, asked) => self.checked(found, asked),
+                Job::Updated(done) => {
+                    self.updating = false;
+                    match done {
+                        Ok(next) => self.restart = Some(next),
+                        Err(e) => self.notify(&format!("Beacon was not updated: {e}"), true),
+                    }
+                }
                 Job::Leave(dir, lose) => {
                     self.leave(&dir);
                     self.job(move || match agent::remove(std::path::Path::new(&dir), lose) {
@@ -2839,6 +2961,25 @@ impl Shell {
                 let entry = |label: &str, action| Entry { detail: String::new(), session: None, dot: None, label: label.into(), hint: String::new(), action };
                 return vec![entry("Leave them running", Action::TogglePalette), entry("End them; windows of the earlier version lose their shells", Action::ConfirmEndOlder)];
             }
+            Mode::Update => {
+                let entry = |label: String, action| Entry { detail: String::new(), session: None, dot: None, label, hint: String::new(), action };
+                let Some(release) = &self.update else { return Vec::new() };
+                let mut all = Vec::new();
+                if let Ok(kind) = self.self_update() {
+                    let kept = matches!(kind, crate::update::Install::WindowsInstaller(_)) && beacon_mux::listening(&beacon_mux::default_pipe());
+                    let label = if kept {
+                        format!("Update to Beacon {} and restart; the shells kept running end", release.version)
+                    } else if self.persistent() {
+                        format!("Update to Beacon {} and restart; sessions keep running", release.version)
+                    } else {
+                        format!("Update to Beacon {} and restart; this window\u{2019}s shells end", release.version)
+                    };
+                    all.push(entry(label, Action::ConfirmUpdate));
+                }
+                all.push(entry(format!("Read what is new in Beacon {}", release.version), Action::OpenRelease));
+                all.push(entry("Not now".into(), Action::TogglePalette));
+                return all;
+            }
             Mode::Sessions => return self.session_entries(query),
             Mode::End(index) => return self.end_entries(index),
             Mode::Merge(n) => return self.job_entries(n, false),
@@ -2890,6 +3031,11 @@ impl Shell {
         if let Some(name) = self.calling.first() {
             more.push((format!("Go to the waiting session: {name}"), Action::GoWaiting));
         }
+        match &self.update {
+            Some(release) => more.push((format!("Update Beacon to {}\u{2026}", release.version), Action::Update)),
+            None => more.push(("Update Beacon: look for a newer version".into(), Action::Update)),
+        }
+        more.push(("Check for updates".into(), Action::CheckUpdates));
         all.extend(more.into_iter().map(|(label, action)| Entry { detail: String::new(), session: None, dot: None, label, hint: self.hints.get(&action).cloned().unwrap_or_default(), action }));
         if !self.older.is_empty() {
             all.push(Entry { detail: String::new(), session: None, dot: None, label: "End the earlier version\u{2019}s shells\u{2026}".into(), hint: String::new(), action: Action::EndOlder });
@@ -3160,6 +3306,7 @@ impl Shell {
                         None => "The agent\u{2019}s branch does not merge as it is",
                     },
                     Mode::Older => "End the shells an earlier version of Beacon left running?",
+                    Mode::Update => "Update Beacon?",
                     Mode::MoveTab => "Move this tab to a session, or type a name for a new one",
                     Mode::Commands => "Type a command",
                 },
@@ -3221,7 +3368,7 @@ impl Shell {
                 match p.mode {
                     Mode::Agent => "The agent gets a branch and a worktree of that name",
                     Mode::Rename => "Shells and tabs stay as they are",
-                    Mode::Sessions | Mode::Commands | Mode::End(_) | Mode::Merge(_) | Mode::Remove(_) | Mode::Stuck(_) | Mode::Older => "Nothing matches",
+                    Mode::Sessions | Mode::Commands | Mode::End(_) | Mode::Merge(_) | Mode::Remove(_) | Mode::Stuck(_) | Mode::Older | Mode::Update => "Nothing matches",
                     Mode::MoveTab => "Type a name to move the tab to a new session",
                 },
                 13.0 * s,
@@ -3764,6 +3911,9 @@ mod tests {
         shell.merge_agent(0);
         shell.remove_agent(0, true);
         assert!(!shell.pump() || shell.notices.len() == 3);
+        // That pump may have brought in what git really says of the
+        // made-up directory, which is no repository: say it again.
+        know(&mut shell, Report { branch: "agent/fix".into(), into: "master".into(), uncommitted: 2, ..Report::default() });
 
         // Removing what was never merged says what is lost.
         shell.prompt_agent_job(0, true);
@@ -3925,7 +4075,8 @@ mod tests {
 
         // From one session to the next that no window shows, and back to the last.
         second.step_session(1);
-        assert_eq!(second.session_name(), Some("spare"), "past session 1, which the first window shows");
+        let said = || second.notices.iter().map(|n| n.lines.concat()).collect::<Vec<_>>();
+        assert_eq!(second.session_name(), Some("spare"), "past session 1, which the first window shows; notices: {:?}", said());
         second.last_session();
         assert_eq!(second.session_name(), Some("notes"));
         second.step_session(-1);

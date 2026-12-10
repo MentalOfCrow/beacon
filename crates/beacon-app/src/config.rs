@@ -36,6 +36,7 @@ pub struct Config {
     pub terminal: TerminalConfig,
     pub session: SessionConfig,
     pub agent: AgentConfig,
+    pub updates: UpdatesConfig,
     /// Sessions that start with tabs of their own: `[[layout]]` tables.
     pub layout: Vec<LayoutConfig>,
     /// Shortcut changes: key combination to action name, or "none".
@@ -159,6 +160,20 @@ impl Default for AgentConfig {
     }
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct UpdatesConfig {
+    /// Look once a day whether a newer Beacon has been released. Nothing
+    /// is downloaded until you ask for the update.
+    pub check: bool,
+}
+
+impl Default for UpdatesConfig {
+    fn default() -> Self {
+        UpdatesConfig { check: true }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct WindowConfig {
@@ -215,7 +230,7 @@ fn default_shell() -> String {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { overridden: Vec::new(), shell: default_shell(), font: FontConfig::default(), window: WindowConfig::default(), theme: ThemeConfig::default(), terminal: TerminalConfig::default(), session: SessionConfig::default(), agent: AgentConfig::default(), layout: Vec::new(), keys: Default::default(), dir: None }
+        Config { overridden: Vec::new(), shell: default_shell(), font: FontConfig::default(), window: WindowConfig::default(), theme: ThemeConfig::default(), terminal: TerminalConfig::default(), session: SessionConfig::default(), agent: AgentConfig::default(), updates: UpdatesConfig::default(), layout: Vec::new(), keys: Default::default(), dir: None }
     }
 }
 

@@ -202,7 +202,7 @@ const PAGES: [(Page, &str, &str, &str); 8] = [
     (Page::Appearance, "Appearance", "\u{E771}", "Theme, window and effects"),
     (Page::Colors, "Colours", "\u{E790}", "Text colours for folders, links and errors, and the colours of the window"),
     (Page::Text, "Text", "\u{E8D2}", "Fonts and sizes"),
-    (Page::Terminal, "Terminal", "\u{E756}", "The shell, the cursor and the bell"),
+    (Page::Terminal, "Terminal", "\u{E756}", "The shell, the cursor, the bell and updates"),
     (Page::Sessions, "Sessions", "\u{E7C4}", "Shells that outlive the window, and layouts they start from"),
     (Page::Agents, "Agents", "\u{E99A}", "Coding agents in worktrees of their own"),
     (Page::Profiles, "Profiles", "\u{E8F1}", "Whole sets of settings, saved under a name"),
@@ -283,6 +283,7 @@ enum Toggle {
     Persist,
     Blink,
     Integration,
+    Updates,
 }
 
 impl Toggle {
@@ -292,6 +293,7 @@ impl Toggle {
             Toggle::Persist => ["session", "persist"],
             Toggle::Blink => ["terminal", "cursor-blink"],
             Toggle::Integration => ["terminal", "shell-integration"],
+            Toggle::Updates => ["updates", "check"],
         }
     }
 
@@ -301,6 +303,7 @@ impl Toggle {
             Toggle::Persist => c.session.persist,
             Toggle::Blink => c.terminal.cursor_blink,
             Toggle::Integration => c.terminal.shell_integration,
+            Toggle::Updates => c.updates.check,
         }
     }
 }
@@ -1802,6 +1805,9 @@ impl Settings {
         rows.push(Self::heading("Attention", cx));
         let control = self.choices_of(Choice::Bell, cx);
         rows.push(self.item("Bell", "When a program rings the bell, or an agent starts waiting for you", control, Some(Slot::Choice(Choice::Bell)), cx));
+        rows.push(Self::heading("Updates", cx));
+        let control = self.toggle(Toggle::Updates, cx);
+        rows.push(self.item("Look for updates", "Once a day, ask GitHub whether a newer Beacon is out. Nothing is downloaded until you choose Update Beacon", control, Some(Slot::Toggle(Toggle::Updates)), cx));
         rows
     }
 

@@ -1,0 +1,190 @@
+# Builds the packages for a version tag (v0.5.0) and publishes them as a
+# GitHub Release, which Beacon's updater then finds:
+#   Windows x64      beacon-<v>-windows-x64.msi, beacon-<v>-windows-x64.zip
+#   Linux x86_64     beacon-<v>-linux-x86_64.tar.gz, beacon_<v>_amd64.deb,
+#                    beacon-<v>-1.x86_64.rpm
+#   macOS arm64      beacon-<v>-macos-arm64.dmg, beacon-<v>-macos-arm64.tar.gz
+# and SHA256SUMS-<system>.txt beside them, which the updater checks every
+# download against. Nothing is built until CI has passed on the tagged
+# commit. The packages are not code-signed: Windows SmartScreen and macOS
+# Gatekeeper ask once before the first start.
+# To release: raise the version, push, then `git tag v<version> && git push origin v<version>`.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      skip_ci_gate:
+        description: "Build without waiting for a green CI run on this commit (emergencies only)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  ci-gate:
+    name: Wait for CI on this commit
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      actions: read
+    steps:
+      - name: Wait for a green CI run
+        if: inputs.skip_ci_gate != true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+        run: |
+          waited=0
+          while :; do
+            runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$SHA&per_page=50" \
+              --jq '[.workflow_runs[] | {status, conclusion, url: .html_url}]')
+            total=$(jq length <<<"$runs")
+            if jq -e 'any(.[]; .conclusion == "success")' <<<"$runs" >/dev/null; then
+              echo "CI passed on $SHA"; exit 0
+            fi
+            if (( total > 0 )) && ! jq -e 'any(.[]; .status != "completed")' <<<"$runs" >/dev/null; then
+              echo "::error::CI did not pass on $SHA"; jq -r '.[] | "  \(.conclusion): \(.url)"' <<<"$runs"; exit 1
+            fi
+            if (( total == 0 && waited >= 600 )); then
+              echo "::error::No CI run for $SHA after 10 minutes"; exit 1
+            fi
+            echo "Waiting for CI on $SHA ($total run(s), ${waited}s so far)"
+            sleep 60; waited=$((waited + 60))
+          done
+
+  windows:
+    name: Windows x64
+    needs: ci-gate
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+      - name: Install WiX Toolset v5
+        run: dotnet tool install --global wix --version 5.0.2
+      - name: Unpack libghostty-vt
+        shell: bash
+        working-directory: vendor/libghostty-vt
+        run: tar -xzf libghostty-vt-1.0.2.tar.gz && tar -xzf libghostty-vt-1.0.2-deps.tar.gz
+      - name: Build and package
+        shell: pwsh
+        run: ./scripts/package-windows.ps1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: beacon-windows
+          path: |
+            dist/*.msi
+            dist/*.zip
+            dist/SHA256SUMS-windows.txt
+          if-no-files-found: error
+
+  # Built on the oldest supported Ubuntu, so the program runs on systems
+  # with an older C library too.
+  linux:
+    name: Linux x86_64
+    needs: ci-gate
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+      - name: Install system libraries and packaging tools
+        run: |
+          sudo apt-get -o Acquire::Retries=5 update
+          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
+            pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev \
+            rpm desktop-file-utils
+      - name: Check the desktop entries
+        run: desktop-file-validate installer/linux/beacon.desktop installer/linux/beacon-settings.desktop
+      - name: Unpack libghostty-vt
+        working-directory: vendor/libghostty-vt
+        run: tar -xzf libghostty-vt-1.0.2.tar.gz && tar -xzf libghostty-vt-1.0.2-deps.tar.gz
+      - name: Build and package
+        run: ./scripts/package-linux.sh
+      - name: Check the packages
+        run: |
+          set -euo pipefail
+          tar -tzf dist/beacon-*-linux-x86_64.tar.gz | grep -q '/bin/beacon$'
+          dpkg-deb --info dist/beacon_*_amd64.deb
+          dpkg-deb --contents dist/beacon_*_amd64.deb | grep -q './usr/bin/beacon$'
+          rpm -qpl dist/beacon-*.rpm | grep -qx /usr/bin/beacon
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: beacon-linux
+          path: |
+            dist/*.tar.gz
+            dist/*.deb
+            dist/*.rpm
+            dist/SHA256SUMS-linux.txt
+          if-no-files-found: error
+
+  # macOS is new to Beacon: a failure here does not hold the release back.
+  macos:
+    name: macOS arm64
+    needs: ci-gate
+    runs-on: macos-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+        with:
+          targets: aarch64-apple-darwin
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+      - name: Unpack libghostty-vt
+        working-directory: vendor/libghostty-vt
+        run: tar -xzf libghostty-vt-1.0.2.tar.gz && tar -xzf libghostty-vt-1.0.2-deps.tar.gz
+      - name: Build and package
+        run: ./scripts/package-macos.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: beacon-macos
+          path: |
+            dist/*.dmg
+            dist/*.tar.gz
+            dist/SHA256SUMS-macos.txt
+          if-no-files-found: error
+
+  # One release for the tag with every package on it. A tag with a hyphen
+  # (v0.5.0-rc.1) makes a pre-release, which the updater does not offer.
+  publish:
+    name: Publish the release
+    needs: [windows, linux, macos]
+    if: always() && startsWith(github.ref, 'refs/tags/v') && needs.windows.result == 'success' && needs.linux.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: beacon-*
+          path: dist
+          merge-multiple: true
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          ls -la dist
+          flags=(--verify-tag --generate-notes --title "Beacon ${TAG#v}")
+          [[ "$TAG" == *-* ]] && flags+=(--prerelease)
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" "${flags[@]}" dist/*

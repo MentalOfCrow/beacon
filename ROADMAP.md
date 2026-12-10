@@ -113,8 +113,21 @@ Version 0.4.0, December 2026.
 - That view reads again by itself when an agent stops working, and when
   agents come and go.
 
+### Releases and updates
+- A version tag builds and publishes a GitHub Release: an MSI installer
+  for the current user and a zip for Windows, a tarball, .deb and .rpm
+  for Linux, a disk image for macOS, each with its SHA-256 listed.
+- Beacon looks for a newer release once a day (`[updates] check`), and
+  "Update Beacon" in the palette downloads it, checks its SHA-256 and
+  puts it in place: by swapping the program in a folder of the user's
+  own, or by running the next installer. Copies a package manager owns
+  are left to it.
+- A website in `docs/`, published to GitHub Pages.
+
 ## Next
 
+- Make a release and update to the next one on each system: the
+  installers and the update in place have only run in CI and in tests.
 - Try by hand what has only been tested by code and still pictures:
   session switching, the find bar, links, shader animation, loading a
   profile in a live window, shell integration with a real PowerShell
@@ -124,8 +137,10 @@ Version 0.4.0, December 2026.
 
 ## Later
 
-- Packaging and an installer for Windows, with updates. Put off for now.
-- macOS: windowing, native text (Core Text), translucency and blur.
+- Code signing on Windows and notarization on macOS, so neither asks
+  before the first start.
+- macOS: it builds and is packaged, but has hardly been run. Native
+  text (Core Text), translucency and blur still to come.
 - Linux, which runs with the session daemon on a Unix socket and icons
   from a font built in: native text (FreeType with HarfBuzz) and
   sub-pixel text, blur behind a translucent window, and the

@@ -13,9 +13,8 @@ shader effects.
 Beacon is developed fully with AI, with a hint of human taste.
 
 Beacon is in development (version 0.4). Windows is where it is used and
-tested most. Linux builds and runs, with parts still to come; macOS has
-not been started. There are no packaged releases yet: you build it from
-source.
+tested most. Linux builds and runs, with parts still to come. macOS
+builds, but has hardly been tried.
 
 ## What it does
 
@@ -41,6 +40,34 @@ source.
 
 `ROADMAP.md` lists what is done, what is next and what is known not to
 work yet.
+
+## Installing
+
+Download the package for your system from the
+[latest release](https://github.com/ulaas/beacon/releases/latest):
+
+| System | Package |
+|---|---|
+| Windows x64 | `beacon-<version>-windows-x64.msi`, an installer for your user alone that needs no administrator rights; or the `.zip`, to run from any folder |
+| Linux x86_64 | `beacon_<version>_amd64.deb` or `beacon-<version>-1.x86_64.rpm`; or the `.tar.gz`, to unpack anywhere |
+| macOS (Apple silicon) | `beacon-<version>-macos-arm64.dmg`: open it and drag Beacon to Applications |
+
+The packages are not code-signed yet. Windows asks once before the
+first start ("More info", then "Run anyway"), and macOS too
+(Control-click Beacon, then "Open").
+
+Each release lists the SHA-256 of its files in `SHA256SUMS-<system>.txt`.
+
+### Updates
+
+Once a day Beacon asks GitHub whether a newer version is out. That is
+one request, and it carries nothing about you. When there is one, a
+notice says so. "Update Beacon" in the command palette (Ctrl+Shift+P)
+then downloads it, checks it against the release's checksums, puts it
+in place and starts it again. Copies installed by a Linux package
+manager or built from source are left alone, and Beacon tells you how
+to update them. The check can be turned off in Settings › Terminal, or
+with `[updates] check = false`.
 
 ## Building
 
@@ -79,6 +106,18 @@ Ctrl+Shift+P the command palette. The settings are kept in one file:
 | Linux | `~/.config/beacon/config.toml` |
 
 `config.example.toml` describes every setting and every shortcut.
+
+## Releasing
+
+Raise the version in `Cargo.toml`, push, then tag the commit:
+
+```sh
+git tag v0.5.0 && git push origin v0.5.0
+```
+
+`.github/workflows/release.yml` waits for CI to pass on that commit,
+builds the packages on Windows, Linux and macOS, and publishes them as
+the release that copies of Beacon update to.
 
 ## Security
 

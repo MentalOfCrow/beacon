@@ -120,8 +120,10 @@ impl Pty {
         // SAFETY: the pointers are to our own variables; the descriptors
         // returned are owned from here on, and the terminal settings are
         // read and written through a descriptor that is open.
+        // macOS takes the settings and size as mutable pointers, Linux as const.
+        let mut winsize = size(opts.cols, opts.rows);
         let (master, slave) = unsafe {
-            check(libc::openpty(&mut master, &mut slave, ptr::null_mut(), ptr::null(), &size(opts.cols, opts.rows)))?;
+            check(libc::openpty(&mut master, &mut slave, ptr::null_mut(), ptr::null_mut(), &raw mut winsize))?;
             let pair = (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave));
             check(libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC))?;
             // Input is UTF-8, so erasing a character erases all its bytes.

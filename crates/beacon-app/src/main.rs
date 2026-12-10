@@ -48,6 +48,7 @@ mod shell;
 #[cfg(test)]
 mod testing;
 mod theme;
+mod update;
 mod watchdog;
 
 use beacon_render::Renderer;
@@ -417,6 +418,8 @@ struct App {
     /// The config file as the settings dialog last wrote it, so the
     /// file watcher's report of that write is not taken for a new change.
     own_write: Option<String>,
+    /// An update is in place: what to start once the window has closed.
+    restart: Option<update::Next>,
 }
 
 fn mod_bits(modifiers: ModifiersState) -> u16 {
@@ -823,6 +826,10 @@ impl App {
             Action::LastSession => g.shell.last_session(),
             // The session keeps running: closing the window ends nothing of it.
             Action::Detach => el.exit(),
+            Action::CheckUpdates => g.shell.check_updates(true),
+            Action::Update => g.shell.prompt_update(),
+            Action::ConfirmUpdate => g.shell.update_now(),
+            Action::OpenRelease => g.shell.open_release(),
             Action::MoveTab => g.shell.prompt_move(),
             Action::MoveTabTo(n) => g.shell.move_tab_listed(n),
             Action::MoveTabNew => {
@@ -959,6 +966,8 @@ impl ApplicationHandler<()> for App {
         shell.bindings = self.keymap.bindings();
         shell.config_file = self.config_path().map(|p| p.display().to_string()).unwrap_or_default();
         open_tabs(&mut shell, &self.config);
+        // Once a day, unless the settings say not to: is there a newer Beacon?
+        shell.check_updates(false);
         for problem in std::mem::take(&mut self.problems).into_iter().chain(shader_problem) {
             eprintln!("beacon: {problem}");
             shell.notify(&problem, true);
@@ -1012,6 +1021,12 @@ impl ApplicationHandler<()> for App {
         let Some(g) = &mut self.gfx else { return };
         if g.shell.pump() {
             g.window.request_redraw();
+        }
+        // An update is in place: close, and start it.
+        if let Some(next) = g.shell.take_restart() {
+            self.restart = Some(next);
+            el.exit();
+            return;
         }
         // Another window asked for the session this one shows.
         if g.shell.take_raise() {
@@ -1422,6 +1437,7 @@ mod name_tests {
 /// has no frame of the system's, like the terminal window: the dialog's
 /// top band moves it, its edges resize it and its own button closes it.
 fn settings_window(el: &ActiveEventLoop, g: &Gfx) -> Result<SettingsWindow, String> {
+    #[cfg_attr(target_os = "macos", allow(unused_mut))]
     let mut attrs = Window::default_attributes()
         .with_title("Beacon Settings")
         .with_visible(false)
@@ -1555,6 +1571,15 @@ fn main() {
         windows_sys::Win32::System::Console::AttachConsole(windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS);
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Run the Windows installer of an update once the window that
+    // downloaded it has closed, then start the new version.
+    if args.first().is_some_and(|a| a == "--finish-update") {
+        std::process::exit(update::finish(&args));
+    }
+    // What an earlier update left behind, now that it no longer runs.
+    if let Ok(exe) = std::env::current_exe() {
+        update::tidy(&exe);
+    }
     // The session daemon: owns shells so they outlive windows. Started
     // by a window when needed; it ends when nothing is left to serve.
     // Scripting: `beacon ctl <command>` talks to the session daemon.
@@ -1694,9 +1719,26 @@ fn main() {
             }
         });
     }
-    let mut app = App { retry: None, own_write: None, args: args.clone(), watched, reload, problems, proxy: event_loop.create_proxy(), config, keymap, backend, position: get("--pos").and_then(|s| s.split_once(',').map(|(x, y)| (x.parse().unwrap(), y.parse().unwrap()))), gfx: None, modifiers: ModifiersState::empty(), last_title_click: None, started: Instant::now() };
+    let mut app = App { retry: None, own_write: None, args: args.clone(), watched, reload, problems, proxy: event_loop.create_proxy(), config, keymap, backend, position: get("--pos").and_then(|s| s.split_once(',').map(|(x, y)| (x.parse().unwrap(), y.parse().unwrap()))), gfx: None, modifiers: ModifiersState::empty(), last_title_click: None, started: Instant::now(), restart: None };
     watchdog::start();
     event_loop.run_app(&mut app).unwrap();
+    // After an update, the new version takes over once this one has let
+    // go of its window and its session.
+    let restart = app.restart.take();
+    drop(app);
+    match restart {
+        Some(update::Next::Restart(exe)) => {
+            if let Err(e) = std::process::Command::new(&exe).args(&args).spawn() {
+                eprintln!("beacon: could not start {}: {e}", exe.display());
+            }
+        }
+        Some(update::Next::Helper(mut helper)) => {
+            if let Err(e) = helper.spawn() {
+                eprintln!("beacon: could not start the update: {e}");
+            }
+        }
+        None => {}
+    }
 }
 
 #[cfg(test)]

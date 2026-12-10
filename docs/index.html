@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Beacon: a terminal that keeps the light on</title>
-<meta name="description" content="Beacon is a terminal for Windows and Linux, built on libghostty. It keeps your shells running in sessions, gives coding agents a workspace of their own, and can be dressed up with shader effects.">
+<meta name="description" content="Beacon is a terminal for Windows, Linux and macOS, built on libghostty. It keeps your shells running in sessions, gives coding agents a workspace of their own, and can be dressed up with shader effects.">
 <meta name="theme-color" content="#070b17">
 <meta property="og:title" content="Beacon">
 <meta property="og:description" content="A terminal for Windows and Linux that keeps your shells running, gives coding agents a workspace of their own, and glows.">
@@ -234,7 +234,7 @@ footer a:hover { color: var(--text); }
     <ul>
       <li class="opt"><a class="link" href="#features">Features</a></li>
       <li class="opt"><a class="link" href="#effects">Effects</a></li>
-      <li class="opt"><a class="link" href="#build">Build</a></li>
+      <li class="opt"><a class="link" href="#build">Download</a></li>
       <li><a class="link gh" href="https://github.com/ulaas/beacon">GitHub</a></li>
     </ul>
   </nav>
@@ -242,7 +242,7 @@ footer a:hover { color: var(--text); }
 
 <main id="main">
   <div class="wrap hero">
-    <p class="eyebrow reveal"><span class="dot" aria-hidden="true"></span>A terminal for Windows and Linux</p>
+    <p class="eyebrow reveal"><span class="dot" aria-hidden="true"></span>A terminal for Windows, Linux and macOS</p>
     <h1 class="reveal" style="--d:.08s">A terminal that keeps the <em>light on</em>.</h1>
     <p class="lede reveal" style="--d:.16s">Beacon keeps your shells running when the window closes, gives coding agents a workspace of their own, and draws it all on the GPU, with shader effects if you want them.</p>
     <div class="ctas reveal" style="--d:.24s">
@@ -250,7 +250,7 @@ footer a:hover { color: var(--text); }
         <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
         View on GitHub
       </a>
-      <a class="btn ghost" href="#build">Build from source</a>
+      <a class="btn ghost" href="https://github.com/ulaas/beacon/releases/latest">Download</a>
     </div>
 
     <div class="stage reveal" style="--d:.32s">
@@ -380,10 +380,14 @@ footer a:hover { color: var(--text); }
   <section id="build" aria-labelledby="build-title">
     <div class="wrap build">
       <div class="reveal">
-        <p class="kicker">Get it</p>
-        <h2 id="build-title">Build it in a minute or two.</h2>
-        <p class="sub">There are no packaged releases yet. Beacon is in development: Windows is used and tested most, Linux builds and runs, and macOS is still to come.</p>
-        <ul class="needs">
+        <p class="kicker">Get Beacon</p>
+        <h2 id="build-title">Install it, or build it yourself.</h2>
+        <p class="sub">Each release has an installer for Windows, .deb and .rpm packages for Linux, and a disk image for macOS. Beacon looks for updates once a day and installs them when you say so. It is in development: Windows is used and tested most, Linux runs well, and macOS is the newest.</p>
+        <div class="ctas" style="justify-content:flex-start;margin-top:1.6rem">
+          <a class="btn primary" href="https://github.com/ulaas/beacon/releases/latest">Download the latest release</a>
+        </div>
+        <p class="sub" style="margin-top:1.6rem;font-size:1rem">To build from source you need:</p>
+        <ul class="needs" style="margin-top:.8rem">
           <li><b>Rust</b> 1.96 or later</li>
           <li><b>Zig</b> 0.17, which builds libghostty-vt</li>
         </ul>

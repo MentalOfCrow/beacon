@@ -144,6 +144,12 @@ command = "cmd.exe /k claude"
 # directory Beacon was started from.
 # repo = "C:\\work\\app"
 
+[updates]
+# Look once a day whether a newer Beacon has been released, with one
+# request to GitHub that carries nothing about you. Nothing is downloaded
+# until you ask: Ctrl+Shift+P, then "Update Beacon".
+check = true
+
 [keys]
 # Change a shortcut by mapping a key combination to an action, or to "none"
 # to free it for the program running in the terminal. Modifiers: ctrl, shift,

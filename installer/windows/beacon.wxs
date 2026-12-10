@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Beacon's Windows installer, built with WiX Toolset v5 by
+  scripts/package-windows.ps1. It installs for the current user only, so
+  it asks for no administrator rights, and Beacon can update itself:
+    %LOCALAPPDATA%\Programs\Beacon\beacon.exe
+  with a Start menu shortcut, and the folder added to the user's PATH so
+  `beacon ctl` works in any shell. The file installed-by-msi tells Beacon's
+  updater that the next update comes as an installer too.
+  The UpgradeCode never changes: it is how one version finds the one
+  before it to replace.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Beacon"
+           Manufacturer="Beacon"
+           Version="$(Version)"
+           UpgradeCode="c9904aa8-1a5c-4ec1-b1c4-38efc679a771"
+           Scope="perUser"
+           Compressed="yes"
+           InstallerVersion="500">
+    <SummaryInformation Description="Beacon, a terminal" />
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Beacon is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="beacon.ico" SourceFile="$(IconFile)" />
+    <Property Id="ARPPRODUCTICON" Value="beacon.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://ulaas.github.io/beacon/" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/ulaas/beacon" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsFolder" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="Beacon" />
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <!-- Per-user components keep their key path in HKCU. -->
+    <ComponentGroup Id="Program" Directory="INSTALLFOLDER">
+      <Component Id="BeaconExe" Guid="*">
+        <File Id="BeaconExeFile" Source="$(StageDir)\beacon.exe" KeyPath="no" />
+        <File Id="MsiMark" Source="$(StageDir)\installed-by-msi" KeyPath="no" />
+        <File Id="License" Source="$(StageDir)\LICENSE.txt" KeyPath="no" />
+        <File Id="Notices" Source="$(StageDir)\THIRD-PARTY-NOTICES.md" KeyPath="no" />
+        <File Id="Example" Source="$(StageDir)\config.example.toml" KeyPath="no" />
+        <RegistryValue Root="HKCU" Key="Software\Beacon" Name="InstallFolder" Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
+        <RemoveFolder Id="RemoveInstallFolder" Directory="INSTALLFOLDER" On="uninstall" />
+        <RemoveFolder Id="RemoveProgramsFolder" Directory="ProgramsFolder" On="uninstall" />
+        <!-- What an update in place left behind. -->
+        <RemoveFile Id="RemoveOld" Name="beacon.exe.old" On="both" />
+        <Environment Id="UserPath" Name="PATH" Value="[INSTALLFOLDER]" Part="last" Action="set" System="no" Permanent="no" />
+      </Component>
+      <Component Id="StartMenu" Directory="ProgramMenuFolder" Guid="*">
+        <Shortcut Id="BeaconShortcut" Name="Beacon" Description="A terminal" Target="[INSTALLFOLDER]beacon.exe" WorkingDirectory="INSTALLFOLDER" Icon="beacon.ico" />
+        <RegistryValue Root="HKCU" Key="Software\Beacon" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <Feature Id="Main" Title="Beacon" Level="1">
+      <ComponentGroupRef Id="Program" />
+    </Feature>
+  </Package>
+</Wix>

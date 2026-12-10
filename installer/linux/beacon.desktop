@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Beacon
+GenericName=Terminal
+Comment=A terminal with tabs, panes and sessions that outlive the window
+TryExec=beacon
+Exec=beacon
+Icon=beacon
+Terminal=false
+Categories=System;TerminalEmulator;
+Keywords=shell;prompt;command;commandline;
+StartupNotify=true
+StartupWMClass=beacon
