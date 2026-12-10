@@ -6,7 +6,11 @@ its own drawn on winit and wgpu. It keeps your shells running in sessions,
 gives AI agents a workspace of their own, and can be dressed up with
 shader effects.
 
+**Website:** <https://ulaas.github.io/beacon/>
+
 ![Beacon with the aurora effect](assets/screenshots/aurora.png)
+
+Beacon is developed fully with AI, with a hint of human taste.
 
 Beacon is in development (version 0.4). Windows is where it is used and
 tested most. Linux builds and runs, with parts still to come; macOS has
@@ -75,6 +79,10 @@ Ctrl+Shift+P the command palette. The settings are kept in one file:
 | Linux | `~/.config/beacon/config.toml` |
 
 `config.example.toml` describes every setting and every shortcut.
+
+## Security
+
+To report a security problem, see `SECURITY.md`.
 
 ## Licence
 

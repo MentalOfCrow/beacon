@@ -1,0 +1,471 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Beacon: a terminal that keeps the light on</title>
+<meta name="description" content="Beacon is a terminal for Windows and Linux, built on libghostty. It keeps your shells running in sessions, gives coding agents a workspace of their own, and can be dressed up with shader effects.">
+<meta name="theme-color" content="#070b17">
+<meta property="og:title" content="Beacon">
+<meta property="og:description" content="A terminal for Windows and Linux that keeps your shells running, gives coding agents a workspace of their own, and glows.">
+<meta property="og:type" content="website">
+<meta property="og:image" content="img/hero.webp">
+<link rel="icon" href="img/favicon.png" type="image/png">
+<style>
+:root {
+  --bg: #070b17;
+  --bg-2: #0b1122;
+  --panel: rgba(255, 255, 255, 0.035);
+  --line: rgba(160, 180, 230, 0.13);
+  --text: #e6ebf7;
+  --muted: #a3aecb;
+  --accent: #82aaff;
+  --accent-2: #6fd3a0;
+  --accent-3: #b79cff;
+  --radius: 18px;
+  --max: 1160px;
+  --ease: cubic-bezier(.2, .7, .2, 1);
+  color-scheme: dark;
+}
+*, *::before, *::after { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 400 17px/1.65 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", sans-serif;
+  -webkit-font-smoothing: antialiased;
+  overflow-x: hidden;
+}
+img { max-width: 100%; display: block; height: auto; }
+a { color: var(--accent); text-underline-offset: 3px; }
+a:hover { color: #a9c4ff; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 6px; }
+code, pre, .mono { font-family: ui-monospace, "Cascadia Mono", "JetBrains Mono", Menlo, Consolas, monospace; }
+
+.skip {
+  position: absolute; left: 1rem; top: -4rem; z-index: 100;
+  background: var(--accent); color: #081026; padding: .6rem 1rem; border-radius: 10px; font-weight: 600;
+}
+.skip:focus { top: 1rem; }
+
+/* The beam: light from the top of the page, behind everything. */
+.sky { position: fixed; inset: 0; z-index: -1; pointer-events: none; overflow: hidden; }
+.sky::before {
+  content: ""; position: absolute; left: 50%; top: -30vh; width: 140vw; height: 120vh;
+  transform: translateX(-50%);
+  background:
+    radial-gradient(closest-side, rgba(130, 170, 255, .22), transparent 70%),
+    conic-gradient(from 180deg at 50% 0%, transparent 160deg, rgba(130, 170, 255, .10) 175deg, rgba(183, 156, 255, .12) 180deg, rgba(111, 211, 160, .08) 185deg, transparent 200deg);
+  filter: blur(10px);
+  animation: sway 14s ease-in-out infinite alternate;
+}
+.sky::after {
+  content: ""; position: absolute; inset: 0;
+  background-image: radial-gradient(rgba(255, 255, 255, .5) 1px, transparent 1px);
+  background-size: 3px 3px;
+  opacity: .025;
+}
+@keyframes sway { from { transform: translateX(-50%) rotate(-3deg); } to { transform: translateX(-50%) rotate(3deg); } }
+
+.wrap { width: min(var(--max), 100% - 2.5rem); margin-inline: auto; }
+
+/* Header */
+header.top {
+  position: sticky; top: 0; z-index: 50;
+  backdrop-filter: saturate(140%) blur(14px);
+  -webkit-backdrop-filter: saturate(140%) blur(14px);
+  background: rgba(7, 11, 23, .6);
+  border-bottom: 1px solid transparent;
+  transition: border-color .3s;
+}
+header.top.scrolled { border-bottom-color: var(--line); }
+.nav { display: flex; align-items: center; justify-content: space-between; height: 64px; }
+.brand { display: flex; align-items: center; gap: .6rem; color: var(--text); text-decoration: none; font-weight: 650; letter-spacing: -.01em; font-size: 1.05rem; }
+.brand img { width: 30px; height: 30px; border-radius: 8px; }
+.nav ul { display: flex; gap: .3rem; list-style: none; margin: 0; padding: 0; }
+.nav a.link { color: var(--muted); text-decoration: none; padding: .45rem .8rem; border-radius: 999px; font-size: .95rem; transition: color .2s, background .2s; }
+.nav a.link:hover { color: var(--text); background: var(--panel); }
+.nav a.gh { color: var(--text); border: 1px solid var(--line); }
+@media (max-width: 680px) { .nav li.opt { display: none; } }
+
+/* Hero */
+.hero { padding: clamp(4rem, 10vw, 7.5rem) 0 2rem; text-align: center; }
+.eyebrow {
+  display: inline-flex; align-items: center; gap: .55rem;
+  padding: .35rem .9rem .35rem .45rem; border: 1px solid var(--line); border-radius: 999px;
+  background: var(--panel); color: var(--muted); font-size: .88rem;
+}
+.eyebrow .dot { width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center; background: rgba(130, 170, 255, .16); }
+.eyebrow .dot::after { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 12px var(--accent); animation: pulse 2.4s ease-in-out infinite; }
+@keyframes pulse { 50% { opacity: .45; transform: scale(.8); } }
+h1 {
+  font-size: clamp(2.6rem, 7vw, 5.2rem); line-height: 1.02; letter-spacing: -.035em; font-weight: 700;
+  margin: 1.4rem auto 1.2rem; max-width: 16ch; text-wrap: balance;
+  background: linear-gradient(180deg, #fff 30%, #b8c6ec);
+  -webkit-background-clip: text; background-clip: text; color: transparent;
+}
+h1 em { font-style: normal; background: linear-gradient(90deg, var(--accent), var(--accent-3) 55%, var(--accent-2)); -webkit-background-clip: text; background-clip: text; }
+.lede { color: var(--muted); font-size: clamp(1.05rem, 2vw, 1.25rem); max-width: 40rem; margin: 0 auto 2.2rem; }
+.ctas { display: flex; gap: .8rem; justify-content: center; flex-wrap: wrap; }
+.btn {
+  display: inline-flex; align-items: center; gap: .55rem; padding: .8rem 1.3rem; border-radius: 12px;
+  font-weight: 600; text-decoration: none; font-size: 1rem; transition: transform .2s var(--ease), box-shadow .2s, background .2s;
+}
+.btn.primary { background: var(--accent); color: #081026; box-shadow: 0 8px 30px -8px rgba(130, 170, 255, .7); }
+.btn.primary:hover { color: #081026; transform: translateY(-2px); box-shadow: 0 14px 40px -10px rgba(130, 170, 255, .85); }
+.btn.ghost { color: var(--text); border: 1px solid var(--line); background: var(--panel); }
+.btn.ghost:hover { color: var(--text); background: rgba(255, 255, 255, .07); transform: translateY(-2px); }
+.btn svg { width: 18px; height: 18px; }
+
+.stage { perspective: 1600px; margin-top: clamp(3rem, 7vw, 5rem); }
+.window {
+  position: relative; border-radius: 14px; overflow: hidden;
+  border: 1px solid rgba(160, 180, 230, .2);
+  box-shadow: 0 50px 120px -30px rgba(0, 0, 0, .8), 0 0 0 1px rgba(0, 0, 0, .4), 0 0 90px -20px rgba(130, 170, 255, .35);
+  background: #0b1020;
+}
+.stage .window { transform: rotateX(var(--tilt, 14deg)) scale(var(--grow, .94)); transform-origin: 50% 0; transition: transform .12s linear; }
+.window::after {
+  content: ""; position: absolute; inset: 0; pointer-events: none;
+  background: linear-gradient(115deg, rgba(255, 255, 255, .07), transparent 35%);
+}
+.chips { display: flex; flex-wrap: wrap; justify-content: center; gap: .5rem 1.6rem; margin: 3rem 0 0; padding: 0; list-style: none; color: var(--muted); font-size: .92rem; }
+.chips li { display: flex; align-items: center; gap: .5rem; }
+.chips li::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--accent-2); }
+
+/* Sections */
+section { padding: clamp(4.5rem, 10vw, 8rem) 0; }
+.kicker { color: var(--accent); font-weight: 600; font-size: .85rem; letter-spacing: .12em; text-transform: uppercase; margin: 0 0 .8rem; }
+h2 { text-wrap: balance; font-size: clamp(2rem, 4.4vw, 3.2rem); line-height: 1.08; letter-spacing: -.03em; margin: 0 0 1rem; font-weight: 700; }
+h3 { font-size: 1.3rem; letter-spacing: -.01em; margin: 0 0 .5rem; }
+.sub { color: var(--muted); max-width: 38rem; margin: 0; font-size: 1.1rem; }
+.center { text-align: center; }
+.center .sub { margin-inline: auto; }
+
+.feature { display: grid; grid-template-columns: 1fr 1.35fr; gap: clamp(2rem, 5vw, 4.5rem); align-items: center; }
+.feature + .feature { margin-top: clamp(5rem, 10vw, 8rem); }
+.feature.flip { grid-template-columns: 1.35fr 1fr; }
+.feature.flip .copy { order: 2; }
+@media (max-width: 860px) { .feature, .feature.flip { grid-template-columns: 1fr; } .feature.flip .copy { order: 0; } }
+.points { list-style: none; padding: 0; margin: 1.5rem 0 0; display: grid; gap: .85rem; }
+.points li { display: grid; grid-template-columns: 22px 1fr; gap: .7rem; color: var(--muted); }
+.points li strong { color: var(--text); font-weight: 600; }
+.points svg { width: 20px; height: 20px; margin-top: 3px; color: var(--accent-2); }
+
+/* Effects gallery */
+.gallery { display: grid; grid-template-columns: repeat(2, 1fr); gap: 1.2rem; margin-top: 3rem; }
+@media (max-width: 760px) { .gallery { grid-template-columns: 1fr; } }
+.tile { margin: 0; border-radius: 14px; overflow: hidden; border: 1px solid var(--line); background: var(--bg-2); position: relative; }
+.tile img { transition: transform .8s var(--ease); }
+.tile:hover img { transform: scale(1.035); }
+.tile figcaption {
+  position: absolute; left: .8rem; bottom: .8rem; padding: .35rem .75rem; border-radius: 999px;
+  background: rgba(7, 11, 23, .78); border: 1px solid var(--line); font-size: .88rem; backdrop-filter: blur(8px);
+}
+.tile figcaption code { color: var(--accent-2); }
+.names { display: flex; flex-wrap: wrap; gap: .45rem; justify-content: center; margin: 2.4rem auto 0; padding: 0; list-style: none; max-width: 52rem; }
+.names li { font-size: .85rem; padding: .25rem .7rem; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); }
+
+/* Cards */
+.cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 1.1rem; margin-top: 3rem; }
+@media (max-width: 900px) { .cards { grid-template-columns: 1fr 1fr; } }
+@media (max-width: 600px) { .cards { grid-template-columns: 1fr; } }
+.card {
+  padding: 1.6rem; border-radius: var(--radius); border: 1px solid var(--line);
+  background: linear-gradient(180deg, rgba(255, 255, 255, .045), rgba(255, 255, 255, .01));
+  transition: border-color .3s, transform .3s var(--ease);
+}
+.card:hover { border-color: rgba(130, 170, 255, .35); transform: translateY(-3px); }
+.card p { color: var(--muted); margin: 0; }
+.card .icon { width: 42px; height: 42px; border-radius: 12px; display: grid; place-items: center; margin-bottom: 1.1rem; background: rgba(130, 170, 255, .12); color: var(--accent); }
+.card .icon svg { width: 22px; height: 22px; }
+
+/* Build */
+.build { display: grid; grid-template-columns: 1fr 1.2fr; gap: clamp(2rem, 5vw, 4rem); align-items: start; }
+@media (max-width: 860px) { .build { grid-template-columns: 1fr; } }
+.term { border-radius: 14px; border: 1px solid var(--line); background: #060a14; overflow: hidden; }
+.term .bar { display: flex; align-items: center; justify-content: space-between; padding: .6rem .9rem; border-bottom: 1px solid var(--line); color: var(--muted); font-size: .82rem; }
+.term .lights { display: flex; gap: 6px; }
+.term .lights i { width: 10px; height: 10px; border-radius: 50%; background: #2a3350; }
+.term pre { margin: 0; padding: 1.2rem 1.3rem; overflow-x: auto; font-size: .92rem; line-height: 1.75; color: #d6deeb; }
+.term .c { color: #7f8bb0; }
+.term .p { color: var(--accent-3); user-select: none; }
+.copy-btn { font: inherit; font-size: .8rem; color: var(--muted); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: .25rem .65rem; cursor: pointer; }
+.copy-btn:hover { color: var(--text); }
+.needs { list-style: none; padding: 0; margin: 1.5rem 0 0; display: grid; gap: .6rem; }
+.needs li { display: flex; gap: .7rem; align-items: baseline; color: var(--muted); }
+.needs li b { color: var(--text); font-weight: 600; min-width: 4.5rem; }
+
+/* AI note */
+.made {
+  position: relative; border-radius: 26px; padding: clamp(2.5rem, 6vw, 4.5rem); text-align: center; overflow: hidden;
+  border: 1px solid var(--line);
+  background: radial-gradient(120% 120% at 50% 0%, rgba(183, 156, 255, .16), transparent 60%), var(--bg-2);
+}
+.made h2 { max-width: 20ch; margin-inline: auto; }
+.made .sub { margin-inline: auto; }
+
+footer { border-top: 1px solid var(--line); padding: 2.5rem 0 3rem; color: var(--muted); font-size: .92rem; }
+footer .row { display: flex; justify-content: space-between; gap: 1.5rem; flex-wrap: wrap; align-items: center; }
+footer a { color: var(--muted); }
+footer a:hover { color: var(--text); }
+
+/* Reveal on scroll. Without JavaScript everything is simply shown. */
+.js .reveal { opacity: 0; transform: translateY(28px); transition: opacity .9s var(--ease), transform .9s var(--ease); transition-delay: var(--d, 0s); }
+.js .reveal.zoom { transform: translateY(28px) scale(.97); }
+.js .reveal.in { opacity: 1; transform: none; }
+
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+  .js .reveal { opacity: 1; transform: none; }
+  .stage .window { transform: none; }
+}
+</style>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<div class="sky" aria-hidden="true"></div>
+
+<header class="top" id="top">
+  <nav class="wrap nav" aria-label="Main">
+    <a class="brand" href="#main"><img src="img/icon.png" alt="" width="30" height="30">Beacon</a>
+    <ul>
+      <li class="opt"><a class="link" href="#features">Features</a></li>
+      <li class="opt"><a class="link" href="#effects">Effects</a></li>
+      <li class="opt"><a class="link" href="#build">Build</a></li>
+      <li><a class="link gh" href="https://github.com/ulaas/beacon">GitHub</a></li>
+    </ul>
+  </nav>
+</header>
+
+<main id="main">
+  <div class="wrap hero">
+    <p class="eyebrow reveal"><span class="dot" aria-hidden="true"></span>A terminal for Windows and Linux</p>
+    <h1 class="reveal" style="--d:.08s">A terminal that keeps the <em>light on</em>.</h1>
+    <p class="lede reveal" style="--d:.16s">Beacon keeps your shells running when the window closes, gives coding agents a workspace of their own, and draws it all on the GPU, with shader effects if you want them.</p>
+    <div class="ctas reveal" style="--d:.24s">
+      <a class="btn primary" href="https://github.com/ulaas/beacon">
+        <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+        View on GitHub
+      </a>
+      <a class="btn ghost" href="#build">Build from source</a>
+    </div>
+
+    <div class="stage reveal" style="--d:.32s">
+      <div class="window" id="hero-window">
+        <img src="img/hero.webp" width="1200" height="720" alt="Beacon showing a cargo test run and a git log, with slow green bands of the aurora effect behind the text." fetchpriority="high">
+      </div>
+    </div>
+
+    <ul class="chips reveal" aria-label="Built with">
+      <li>libghostty for the terminal</li>
+      <li>winit and wgpu for the window</li>
+      <li>Written in Rust</li>
+      <li>MIT licence</li>
+    </ul>
+  </div>
+
+  <section id="features" aria-labelledby="features-title">
+    <div class="wrap">
+      <div class="center reveal">
+        <p class="kicker">What it does</p>
+        <h2 id="features-title">Everything in its place.</h2>
+        <p class="sub">Tabs, panes and sessions that remember where you were, and a room of their own for the agents that write code beside you.</p>
+      </div>
+
+      <div class="feature" style="margin-top:4rem">
+        <div class="copy reveal">
+          <h3>Panes that know where they are</h3>
+          <p class="sub">Split as far as you like. Bash, zsh, fish, nushell, PowerShell and cmd tell Beacon their directory, so a new pane opens right where you are working.</p>
+          <ul class="points">
+            <li><svg viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><path d="M16.7 5.3a1 1 0 010 1.4l-8 8a1 1 0 01-1.4 0l-4-4a1 1 0 111.4-1.4L8 12.6l7.3-7.3a1 1 0 011.4 0z"/></svg><span><strong>Prompt to prompt.</strong> Jump through long output one command at a time.</span></li>
+            <li><svg viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><path d="M16.7 5.3a1 1 0 010 1.4l-8 8a1 1 0 01-1.4 0l-4-4a1 1 0 111.4-1.4L8 12.6l7.3-7.3a1 1 0 011.4 0z"/></svg><span><strong>Find that stays open</strong> while you keep typing in the shell.</span></li>
+            <li><svg viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><path d="M16.7 5.3a1 1 0 010 1.4l-8 8a1 1 0 01-1.4 0l-4-4a1 1 0 111.4-1.4L8 12.6l7.3-7.3a1 1 0 011.4 0z"/></svg><span><strong>Links</strong> opened with Ctrl+click.</span></li>
+          </ul>
+        </div>
+        <div class="window reveal zoom" style="--d:.1s">
+          <img src="img/splits.webp" width="1200" height="720" loading="lazy" alt="Beacon split into three panes: a git log graph, a calendar, and a development server log.">
+        </div>
+      </div>
+
+      <div class="feature flip">
+        <div class="copy reveal">
+          <h3>A workspace for agents</h3>
+          <p class="sub">Start a coding agent in a git worktree and a branch of its own. Watch what each one is doing, read what it changed, then merge its branch or let it go.</p>
+          <ul class="points">
+            <li><svg viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><path d="M16.7 5.3a1 1 0 010 1.4l-8 8a1 1 0 01-1.4 0l-4-4a1 1 0 111.4-1.4L8 12.6l7.3-7.3a1 1 0 011.4 0z"/></svg><span><strong>See who is waiting for you</strong>, who is working and who is done.</span></li>
+            <li><svg viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><path d="M16.7 5.3a1 1 0 010 1.4l-8 8a1 1 0 01-1.4 0l-4-4a1 1 0 111.4-1.4L8 12.6l7.3-7.3a1 1 0 011.4 0z"/></svg><span><strong>Review and merge</strong> an agent's work without leaving the terminal.</span></li>
+            <li><svg viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><path d="M16.7 5.3a1 1 0 010 1.4l-8 8a1 1 0 01-1.4 0l-4-4a1 1 0 111.4-1.4L8 12.6l7.3-7.3a1 1 0 011.4 0z"/></svg><span><strong>An MCP server</strong> lets agents list sessions and open panes.</span></li>
+          </ul>
+        </div>
+        <div class="window reveal zoom" style="--d:.1s">
+          <img src="img/agents.webp" width="1200" height="720" loading="lazy" alt="Beacon with an agents sidebar listing three agents, one waiting for input, one working and one idle, beside the waiting agent's conversation.">
+        </div>
+      </div>
+
+      <div class="feature">
+        <div class="copy reveal">
+          <h3>Sessions that outlive the window</h3>
+          <p class="sub">Turn on &ldquo;Keep shells running&rdquo; and a small daemon holds your shells when the window closes. The next window brings them back, scrollback and all.</p>
+          <ul class="points">
+            <li><svg viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><path d="M16.7 5.3a1 1 0 010 1.4l-8 8a1 1 0 01-1.4 0l-4-4a1 1 0 111.4-1.4L8 12.6l7.3-7.3a1 1 0 011.4 0z"/></svg><span><strong>Named sessions</strong>, listed and switched by key.</span></li>
+            <li><svg viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><path d="M16.7 5.3a1 1 0 010 1.4l-8 8a1 1 0 01-1.4 0l-4-4a1 1 0 111.4-1.4L8 12.6l7.3-7.3a1 1 0 011.4 0z"/></svg><span><strong>Layouts</strong> that start a session with its tabs, directories and commands.</span></li>
+            <li><svg viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><path d="M16.7 5.3a1 1 0 010 1.4l-8 8a1 1 0 01-1.4 0l-4-4a1 1 0 111.4-1.4L8 12.6l7.3-7.3a1 1 0 011.4 0z"/></svg><span><strong>A command palette</strong> for everything, a keystroke away.</span></li>
+          </ul>
+        </div>
+        <div class="window reveal zoom" style="--d:.1s">
+          <img src="img/palette.webp" width="1200" height="720" loading="lazy" alt="Beacon in the Ember theme with the command palette open, filtered to the split commands.">
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="effects" aria-labelledby="effects-title">
+    <div class="wrap">
+      <div class="center reveal">
+        <p class="kicker">Look</p>
+        <h2 id="effects-title">Thirty effects. Eight themes. Your call.</h2>
+        <p class="sub">Every effect is a small GLSL file in the format Ghostty and Shadertoy use. Stack up to three, or write your own and drop it beside your settings.</p>
+      </div>
+      <div class="gallery">
+        <figure class="tile reveal"><img src="img/synthwave.webp" width="1200" height="720" loading="lazy" alt="A glowing pink sun and grid running to the horizon behind terminal text."><figcaption><code>synthwave</code></figcaption></figure>
+        <figure class="tile reveal" style="--d:.1s"><img src="img/matrix.webp" width="1200" height="720" loading="lazy" alt="Green streaks of digital rain falling behind a server log."><figcaption><code>matrix</code></figcaption></figure>
+        <figure class="tile reveal"><img src="img/hero.webp" width="1200" height="720" loading="lazy" alt="Bands of green aurora light behind terminal text."><figcaption><code>aurora</code></figcaption></figure>
+        <figure class="tile reveal" style="--d:.1s"><img src="img/paper.webp" width="1200" height="720" loading="lazy" alt="Beacon in the light Paper theme showing git status output."><figcaption>Paper theme</figcaption></figure>
+      </div>
+      <ul class="names reveal" aria-label="Some of the built-in effects">
+        <li>amber</li><li>breathe</li><li>cursor glow</li><li>cursor ripple</li><li>cursor trail</li><li>embers</li><li>fireflies</li><li>glitch</li><li>film grain</li><li>heat haze</li><li>hologram</li><li>night light</li><li>old LCD</li><li>plasma</li><li>rain</li><li>reading line</li><li>scanlines</li><li>snowfall</li><li>spotlight</li><li>starfield</li><li>underwater</li><li>VHS</li><li>vignette</li>
+      </ul>
+
+      <div class="feature flip" style="margin-top:clamp(5rem,10vw,8rem)">
+        <div class="copy reveal">
+          <h3>Settings you can see, in a file you can keep</h3>
+          <p class="sub">The settings window writes a plain TOML file as you go and keeps your comments. Save whole sets as profiles, and bring over the look and shortcuts of Windows Terminal, Alacritty, Ghostty or kitty.</p>
+        </div>
+        <div class="window reveal zoom" style="--d:.1s">
+          <img src="img/settings.webp" width="1200" height="720" loading="lazy" alt="The Beacon settings window on its Appearance page, with eight theme previews and window options such as opacity and padding.">
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section aria-labelledby="why-title">
+    <div class="wrap">
+      <div class="center reveal">
+        <p class="kicker">Under the hood</p>
+        <h2 id="why-title">Small parts, chosen with care.</h2>
+      </div>
+      <div class="cards">
+        <article class="card reveal">
+          <div class="icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 17l6-6-6-6M12 19h8"/></svg></div>
+          <h3>libghostty inside</h3>
+          <p>The terminal itself is Ghostty's: fast and correct, with modern escape sequences.</p>
+        </article>
+        <article class="card reveal" style="--d:.08s">
+          <div class="icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M8 21h8M12 18v3"/></svg></div>
+          <h3>Drawn on the GPU</h3>
+          <p>Its own interface on winit and wgpu: tabs, palette and settings, translucent with Mica or acrylic on Windows 11.</p>
+        </article>
+        <article class="card reveal" style="--d:.16s">
+          <div class="icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l8 4v5c0 5-3.5 8-8 9-4.5-1-8-4-8-9V7z"/></svg></div>
+          <h3>Open and permissive</h3>
+          <p>MIT licensed, and every dependency is under a permissive licence too, checked on every change.</p>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <section id="build" aria-labelledby="build-title">
+    <div class="wrap build">
+      <div class="reveal">
+        <p class="kicker">Get it</p>
+        <h2 id="build-title">Build it in a minute or two.</h2>
+        <p class="sub">There are no packaged releases yet. Beacon is in development: Windows is used and tested most, Linux builds and runs, and macOS is still to come.</p>
+        <ul class="needs">
+          <li><b>Rust</b> 1.96 or later</li>
+          <li><b>Zig</b> 0.17, which builds libghostty-vt</li>
+        </ul>
+      </div>
+      <div class="term reveal zoom" style="--d:.1s">
+        <div class="bar"><span class="lights" aria-hidden="true"><i></i><i></i><i></i></span><span>shell</span><button class="copy-btn" type="button" data-copy="build-cmds">Copy</button></div>
+<pre id="build-cmds"><span class="p">$ </span>git clone https://github.com/ulaas/beacon
+<span class="p">$ </span>cd beacon/vendor/libghostty-vt
+<span class="p">$ </span>tar -xzf libghostty-vt-1.0.2.tar.gz
+<span class="p">$ </span>tar -xzf libghostty-vt-1.0.2-deps.tar.gz
+<span class="p">$ </span>cd ../..
+<span class="p">$ </span>cargo run --release   <span class="c"># build and start Beacon</span></pre>
+      </div>
+    </div>
+  </section>
+
+  <section aria-labelledby="made-title" style="padding-top:0">
+    <div class="wrap">
+      <div class="made reveal zoom">
+        <p class="kicker">How it was made</p>
+        <h2 id="made-title">Built fully with AI, with a hint of human taste.</h2>
+        <p class="sub">Every line of Beacon was written by AI. A person chose what it should be, how it should feel and what was good enough.</p>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap row">
+    <a class="brand" href="#main"><img src="img/icon.png" alt="" width="24" height="24" style="width:24px;height:24px">Beacon</a>
+    <p style="margin:0">MIT licence. The terminal inside is <a href="https://github.com/ghostty-org/ghostty">libghostty</a>.</p>
+    <a href="https://github.com/ulaas/beacon">Source on GitHub</a>
+  </div>
+</footer>
+
+<script>
+(function () {
+  var root = document.documentElement;
+  root.classList.add("js");
+  var still = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+  // Reveal sections as they come into view.
+  var items = document.querySelectorAll(".reveal");
+  if (still || !("IntersectionObserver" in window)) {
+    items.forEach(function (el) { el.classList.add("in"); });
+  } else {
+    var io = new IntersectionObserver(function (entries) {
+      entries.forEach(function (e) {
+        if (e.isIntersecting) { e.target.classList.add("in"); io.unobserve(e.target); }
+      });
+    }, { rootMargin: "0px 0px -8% 0px", threshold: 0.12 });
+    items.forEach(function (el) { io.observe(el); });
+  }
+
+  // The header gains a rule once the page has moved; the hero window
+  // straightens up as it scrolls into view.
+  var header = document.getElementById("top");
+  var hero = document.getElementById("hero-window");
+  var ticking = false;
+  function frame() {
+    ticking = false;
+    header.classList.toggle("scrolled", window.scrollY > 8);
+    if (still || !hero) return;
+    var t = Math.min(1, Math.max(0, window.scrollY / (window.innerHeight * 0.55)));
+    hero.style.setProperty("--tilt", (14 * (1 - t)).toFixed(2) + "deg");
+    hero.style.setProperty("--grow", (0.94 + 0.06 * t).toFixed(3));
+  }
+  window.addEventListener("scroll", function () { if (!ticking) { ticking = true; requestAnimationFrame(frame); } }, { passive: true });
+  frame();
+
+  // Copy the build commands, without the prompts and comments.
+  document.querySelectorAll("[data-copy]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      var text = document.getElementById(btn.dataset.copy).innerText
+        .split("\n").map(function (l) { return l.replace(/^\$ /, "").replace(/\s+#.*$/, ""); }).join("\n");
+      navigator.clipboard.writeText(text).then(function () {
+        btn.textContent = "Copied";
+        setTimeout(function () { btn.textContent = "Copy"; }, 1600);
+      });
+    });
+  });
+})();
+</script>
+</body>
+</html>
