@@ -1,7 +1,7 @@
 //! Shell integration: have the common shells tell the terminal which
 //! directory they are in (OSC 7) each time they show a prompt, so Beacon
-//! can start things where the user is; and have bash, zsh and fish mark
-//! their prompts (OSC 133), so the view can go from one to the next.
+//! can start things where the user is; and have them mark their prompts
+//! (OSC 133), so the view can go from one to the next.
 //!
 //! No profile is touched. PowerShell, cmd and fish get a few words more
 //! on their command line. Bash and zsh have no such words, so each is
@@ -12,13 +12,16 @@
 use std::path::{Path, PathBuf};
 
 /// What PowerShell runs once it has loaded the user's profile: wrap the
-/// prompt, whatever the profile made it, to report the directory first.
+/// prompt, whatever the profile made it, to mark where it starts (OSC
+/// 133; PowerShell does not draw a prompt again when the terminal is
+/// resized, and says so) and to report the directory first.
 /// Written without double quotes, so it can sit inside a pair of them,
 /// and with `[char]27` since Windows PowerShell knows no escape for it.
-const POWERSHELL: &str = "$global:__beacon_prompt=$function:prompt;function global:prompt{$l=$executionContext.SessionState.Path.CurrentLocation;if($l.Provider.Name -eq 'FileSystem'){[Console]::Write([char]27+']7;file://localhost/'+$l.ProviderPath+[char]7)};& $global:__beacon_prompt}";
+const POWERSHELL: &str = "$global:__beacon_prompt=$function:prompt;function global:prompt{[Console]::Write([char]27+']133;A;redraw=0'+[char]7);$l=$executionContext.SessionState.Path.CurrentLocation;if($l.Provider.Name -eq 'FileSystem'){[Console]::Write([char]27+']7;file://localhost/'+$l.ProviderPath+[char]7)};& $global:__beacon_prompt}";
 
-/// The prompt for cmd.exe: the report, then the prompt it has by default.
-const CMD: &str = "$E]7;file://localhost/$P$E\\$P$G";
+/// The prompt for cmd.exe: the mark of where it starts, the report, the
+/// prompt it has by default, and the mark of where it ends.
+const CMD: &str = "$E]133;A;redraw=0$E\\$E]7;file://localhost/$P$E\\$P$G$E]133;B$E\\";
 
 /// What bash reads in place of `~/.bashrc`: that file, and then the
 /// report, before each prompt. Each byte of the directory that an address
@@ -237,8 +240,9 @@ mod tests {
         assert!(integrate("pwsh.exe -NoLogo").starts_with("pwsh.exe -NoLogo -NoExit -Command \""));
         assert!(integrate(r#""C:\Program Files\PowerShell\7\pwsh.exe" -NoLogo"#).contains("pwsh.exe\" -NoLogo -NoExit -Command"));
         assert!(integrate("PowerShell").ends_with('"'));
-        assert_eq!(integrate("cmd.exe"), "cmd.exe /k prompt $E]7;file://localhost/$P$E\\$P$G");
-        assert_eq!(integrate(r"C:\Windows\System32\cmd.exe /d"), r"C:\Windows\System32\cmd.exe /d /k prompt $E]7;file://localhost/$P$E\$P$G");
+        assert_eq!(integrate("cmd.exe"), "cmd.exe /k prompt $E]133;A;redraw=0$E\\$E]7;file://localhost/$P$E\\$P$G$E]133;B$E\\");
+        assert_eq!(integrate(r"C:\Windows\System32\cmd.exe /d"), r"C:\Windows\System32\cmd.exe /d /k prompt $E]133;A;redraw=0$E\$E]7;file://localhost/$P$E\$P$G$E]133;B$E\");
+        assert!(POWERSHELL.contains("]133;A"), "it marks its prompts");
         assert!(!POWERSHELL.contains('"'), "it sits inside double quotes");
     }
 

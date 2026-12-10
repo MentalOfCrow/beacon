@@ -13,10 +13,19 @@ float ink(vec4 term, vec4 back) {
 float lit(vec4 back) {
     return dot(back.rgb, vec3(0.3333)) > 0.5 * max(back.a, 0.001) ? -1.0 : 1.0;
 }
-// Put `fx` behind the text: added on a dark background, taken away on a light one.
+// Put `fx` behind the text. A dark background has it added, as light. A
+// light one is stained with its colour, as ink, and what of it has no
+// colour darkens.
 vec4 behind(vec4 term, vec3 fx) {
     vec4 back = backdrop();
-    return vec4(clamp(term.rgb + lit(back) * fx * (1.0 - ink(term, back)) * term.a, 0.0, 1.0), term.a);
+    float keep = (1.0 - ink(term, back)) * term.a;
+    if (lit(back) > 0.0) {
+        return vec4(clamp(term.rgb + fx * keep, 0.0, 1.0), term.a);
+    }
+    float most = max(max(fx.r, fx.g), max(fx.b, 0.0001));
+    float least = min(fx.r, min(fx.g, fx.b));
+    vec3 stain = fx / most * (1.0 - 0.5 * least / most);
+    return vec4(term.rgb * mix(vec3(1.0), stain, clamp(most * 1.5, 0.0, 1.0) * keep), term.a);
 }
 void mainImage(out vec4 fragColor, in vec2 fragCoord) {
     vec2 uv = fragCoord / iResolution.xy;

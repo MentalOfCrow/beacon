@@ -34,6 +34,38 @@ pub struct Edit {
 /// is "save", "load" or "delete". No key of the file can look like it.
 const PROFILE: &str = "\u{0}profile";
 
+/// The only key of an [`Edit`] that puts a whole list of layouts in the
+/// file's place for them. Its value is the list, as JSON.
+const LAYOUTS: &str = "\u{0}layouts";
+
+fn layouts_edit(layouts: &[crate::config::LayoutConfig]) -> Edit {
+    Edit { path: vec![LAYOUTS.into()], value: Some(Val::Text(serde_json::to_string(layouts).unwrap_or_default())) }
+}
+
+/// The `[[layout]]` tables of a config file, for these layouts.
+fn layout_tables(layouts: &[crate::config::LayoutConfig]) -> toml_edit::ArrayOfTables {
+    let mut all = toml_edit::ArrayOfTables::new();
+    for layout in layouts {
+        let mut table = toml_edit::Table::new();
+        table.insert("name", toml_edit::value(layout.name.as_str()));
+        let mut tabs = toml_edit::Array::new();
+        for tab in &layout.tabs {
+            let mut one = toml_edit::InlineTable::new();
+            if let Some(dir) = &tab.dir {
+                // Slashes, so that the file needs no doubled backslashes.
+                one.insert("dir", dir.to_string_lossy().replace('\\', "/").into());
+            }
+            if let Some(command) = &tab.command {
+                one.insert("command", command.as_str().into());
+            }
+            tabs.push(one);
+        }
+        table.insert("tabs", toml_edit::value(tabs));
+        all.push(table);
+    }
+    all
+}
+
 fn profile_edit(what: &str, name: &str) -> Edit {
     Edit { path: vec![PROFILE.into(), what.into(), name.into()], value: None }
 }
@@ -106,6 +138,17 @@ fn unset(path: &[&str]) -> Edit {
 pub fn apply(text: &str, edits: &[Edit]) -> Result<String, String> {
     let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("the file has a mistake, fix it first: {e}"))?;
     for edit in edits {
+        // The layouts are put in whole: tables in a list, not a value at a key.
+        if let ([only], Some(Val::Text(json))) = (edit.path.as_slice(), &edit.value)
+            && only == LAYOUTS
+        {
+            let layouts: Vec<crate::config::LayoutConfig> = serde_json::from_str(json).map_err(|e| format!("the layouts could not be written: {e}"))?;
+            doc.remove("layout");
+            if !layouts.is_empty() {
+                doc.insert("layout", toml_edit::Item::ArrayOfTables(layout_tables(&layouts)));
+            }
+            continue;
+        }
         let Some((key, tables)) = edit.path.split_last() else { continue };
         let mut table = doc.as_table_mut() as &mut dyn toml_edit::TableLike;
         let mut missing = false;
@@ -148,17 +191,19 @@ pub enum Page {
     Colors,
     Text,
     Terminal,
+    Sessions,
     Agents,
     Profiles,
     Keys,
 }
 
 /// Pages in sidebar order: name, icon (Segoe Fluent Icons), and what is on them.
-const PAGES: [(Page, &str, &str, &str); 7] = [
+const PAGES: [(Page, &str, &str, &str); 8] = [
     (Page::Appearance, "Appearance", "\u{E771}", "Theme, window and effects"),
     (Page::Colors, "Colours", "\u{E790}", "Text colours for folders, links and errors, and the colours of the window"),
     (Page::Text, "Text", "\u{E8D2}", "Fonts and sizes"),
-    (Page::Terminal, "Terminal", "\u{E756}", "The shell and how long it lives"),
+    (Page::Terminal, "Terminal", "\u{E756}", "The shell, the cursor and the bell"),
+    (Page::Sessions, "Sessions", "\u{E7C4}", "Shells that outlive the window, and layouts they start from"),
     (Page::Agents, "Agents", "\u{E99A}", "Coding agents in worktrees of their own"),
     (Page::Profiles, "Profiles", "\u{E8F1}", "Whole sets of settings, saved under a name"),
     (Page::Keys, "Shortcuts", "\u{E765}", "Keys for every action"),
@@ -264,6 +309,11 @@ enum Field {
     /// The name to save a profile under.
     Profile,
     Color(usize),
+    /// The name of layout number n.
+    LayoutName(usize),
+    /// The directory and the command of tab number m of layout number n.
+    TabDir(usize, usize),
+    TabCommand(usize, usize),
 }
 
 /// A setting with a handful of values, shown side by side.
@@ -598,6 +648,14 @@ enum Ctl {
     ProfileLoad(usize),
     ProfileUpdate(usize),
     ProfileDelete(usize),
+    /// Bring over the look of the terminal at this place in the list.
+    Import(usize),
+    /// A new layout; layout number n gone; a tab more for layout number
+    /// n; its tab number m gone.
+    LayoutAdd,
+    LayoutDelete(usize),
+    LayoutTabAdd(usize),
+    LayoutTabRemove(usize, usize),
     /// Show the config file in the file manager.
     ShowFile,
     ClearSearch,
@@ -629,6 +687,8 @@ pub struct Cx<'a> {
     pub shaders: &'a [String],
     /// The profiles saved beside the settings file.
     pub profiles: &'a [crate::profiles::Profile],
+    /// Other terminals whose settings were found: name and file.
+    pub imports: &'a [(String, String)],
     /// Where the settings are saved.
     pub file: &'a str,
 }
@@ -690,6 +750,9 @@ pub struct Settings {
     profile_problem: Option<&'static str>,
     /// The profile whose Delete was clicked once.
     profile_ask: Option<usize>,
+    /// The layouts as the dialog has them: the file's, with what was
+    /// typed since.
+    layouts: Vec<crate::config::LayoutConfig>,
     /// The row holding the open picker or list, and whether it was just
     /// opened and should be scrolled into view.
     popup_row: Option<usize>,
@@ -716,6 +779,7 @@ impl Settings {
             order: Vec::new(),
             mark: 0,
             focus: None,
+            layouts: Vec::new(),
             drag: None,
             color_open: None,
             hsv: [0.0; 3],
@@ -772,7 +836,7 @@ impl Settings {
                 Page::Agents => list(&mut st, Drop::Agent),
                 Page::Appearance => list(&mut st, Drop::Shader(0)),
                 Page::Keys => st.recording = Some(1),
-                Page::Profiles => {}
+                Page::Profiles | Page::Sessions => {}
             }
         }
         st
@@ -826,6 +890,9 @@ impl Settings {
             Field::AgentRepo => cx.config.agent.repo.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
             Field::Profile => self.profile_name.clone(),
             Field::Color(i) => format!("#{:06x}", color_now(i, cx.theme)),
+            Field::LayoutName(n) => self.layouts.get(n).map(|l| l.name.clone()).unwrap_or_default(),
+            Field::TabDir(n, m) => self.layouts.get(n).and_then(|l| l.tabs.get(m)).and_then(|t| t.dir.as_ref()).map(|d| d.display().to_string()).unwrap_or_default(),
+            Field::TabCommand(n, m) => self.layouts.get(n).and_then(|l| l.tabs.get(m)).and_then(|t| t.command.clone()).unwrap_or_default(),
         }
     }
 
@@ -849,6 +916,27 @@ impl Settings {
                 Vec::new()
             }
             Field::Search | Field::Filter => Vec::new(),
+            // A layout needs a name no other has; one that will not do
+            // leaves the name as it was.
+            Field::LayoutName(n) => {
+                let taken = self.layouts.iter().enumerate().any(|(other, l)| other != n && l.name == text);
+                match self.layouts.get_mut(n) {
+                    Some(layout) if !text.is_empty() && !text.starts_with('+') && !taken && layout.name != text => {
+                        layout.name = text.to_string();
+                        vec![layouts_edit(&self.layouts)]
+                    }
+                    _ => Vec::new(),
+                }
+            }
+            Field::TabDir(n, m) | Field::TabCommand(n, m) => {
+                let Some(tab) = self.layouts.get_mut(n).and_then(|l| l.tabs.get_mut(m)) else { return Vec::new() };
+                let typed = (!text.is_empty()).then(|| text.to_string());
+                let changed = match field {
+                    Field::TabDir(..) => std::mem::replace(&mut tab.dir, typed.clone().map(std::path::PathBuf::from)) != typed.map(std::path::PathBuf::from),
+                    _ => std::mem::replace(&mut tab.command, typed.clone()) != typed,
+                };
+                if changed { vec![layouts_edit(&self.layouts)] } else { Vec::new() }
+            }
         }
     }
 
@@ -1020,6 +1108,30 @@ impl Settings {
                 if self.profile_problem.is_none() {
                     edits.push(profile_edit("save", self.profile_name.trim()));
                     self.profile_name.clear();
+                }
+            }
+            Ctl::LayoutAdd => {
+                // A name no layout has yet.
+                let name = (1..).map(|n| if n == 1 { "work".to_string() } else { format!("work {n}") }).find(|name| !self.layouts.iter().any(|l| l.name == *name)).unwrap_or_default();
+                self.layouts.push(crate::config::LayoutConfig { name, tabs: vec![Default::default()] });
+                edits.push(layouts_edit(&self.layouts));
+            }
+            Ctl::LayoutDelete(n) if n < self.layouts.len() => {
+                self.layouts.remove(n);
+                edits.push(layouts_edit(&self.layouts));
+            }
+            Ctl::LayoutTabAdd(n) if n < self.layouts.len() => {
+                self.layouts[n].tabs.push(Default::default());
+                edits.push(layouts_edit(&self.layouts));
+            }
+            Ctl::LayoutTabRemove(n, m) if self.layouts.get(n).is_some_and(|l| m < l.tabs.len()) => {
+                self.layouts[n].tabs.remove(m);
+                edits.push(layouts_edit(&self.layouts));
+            }
+            Ctl::LayoutDelete(_) | Ctl::LayoutTabAdd(_) | Ctl::LayoutTabRemove(..) => {}
+            Ctl::Import(n) => {
+                if let Some((_, file)) = cx.imports.get(n) {
+                    edits.push(profile_edit("import", file));
                 }
             }
             Ctl::ProfileLoad(n) | Ctl::ProfileUpdate(n) => {
@@ -1670,7 +1782,7 @@ impl Settings {
         let mut rows = vec![Self::heading("Shell", cx)];
         self.choice(Drop::Shell, "Shell", "What each new tab and pane starts. Pick one, or type a command", &mut rows, cx);
         let control = self.toggle(Toggle::Integration, cx);
-        rows.push(self.item("Follow the shell's directory", "Shells tell Beacon where they are, so new panes and agents start there, and bash, zsh and fish mark their prompts to jump between. For new shells", control, Some(Slot::Toggle(Toggle::Integration)), cx));
+        rows.push(self.item("Follow the shell's directory", "Shells tell Beacon where they are, so new panes and agents start there, and mark their prompts to jump between. For new shells", control, Some(Slot::Toggle(Toggle::Integration)), cx));
         rows.push(Self::heading("Cursor", cx));
         let control = self.choices_of(Choice::Cursor, cx);
         rows.push(self.item("Shape", "How the cursor looks until a program asks for another shape", control, Some(Slot::Choice(Choice::Cursor)), cx));
@@ -1682,10 +1794,34 @@ impl Settings {
         rows.push(Self::heading("Attention", cx));
         let control = self.choices_of(Choice::Bell, cx);
         rows.push(self.item("Bell", "When a program rings the bell, or an agent starts waiting for you", control, Some(Slot::Choice(Choice::Bell)), cx));
-        rows.push(Self::heading("Sessions", cx));
+        rows
+    }
+
+    fn sessions(&mut self, cx: &Cx<'_>) -> Vec<Row> {
+        let s = cx.s;
+        // The file's layouts, unless one of them is being typed into.
+        if !matches!(self.focus, Some((Field::LayoutName(_) | Field::TabDir(..) | Field::TabCommand(..), _))) {
+            self.layouts = cx.config.layout.clone();
+        }
+        let mut rows = vec![Self::heading("Sessions", cx)];
         let control = self.toggle(Toggle::Persist, cx);
         rows.push(self.item("Keep shells running", "Closing the window leaves shells running; the next window brings them back", control, Some(Slot::Toggle(Toggle::Persist)), cx));
         rows.push(Self::note("Applies to shells started from now on. Closing a tab or pane still ends its shell.", cx));
+        rows.push(Self::heading("Layouts", cx));
+        rows.push(Self::note("A new session of a layout\u{2019}s name opens with its tabs: from the list of sessions, or beacon --session <name>.", cx));
+        for n in 0..self.layouts.len() {
+            let tabs = self.layouts[n].tabs.len();
+            let name = ui::row().gap(8.0 * s).child(self.field(Field::LayoutName(n), 200.0 * s, "a name, such as api", None, cx)).child(self.button(Ctl::LayoutTabAdd(n), "Add a tab", cx)).child(self.button(Ctl::LayoutDelete(n), "Delete", cx));
+            let about = if tabs == 1 { "A session of this name starts with 1 tab".to_string() } else { format!("A session of this name starts with {tabs} tabs") };
+            rows.push(self.item("Layout", &about, name, None, cx));
+            for m in 0..tabs {
+                let tab = ui::row().gap(8.0 * s).child(self.field(Field::TabDir(n, m), 210.0 * s, "where: a folder, ~ for home", None, cx)).child(self.field(Field::TabCommand(n, m), 170.0 * s, "runs: the shell", None, cx)).child(self.icon_button(Ctl::LayoutTabRemove(n, m), "\u{E711}", cx));
+                rows.push(self.item(&format!("Tab {}", m + 1), "", tab, None, cx));
+            }
+        }
+        let h = 44.0 * s;
+        let add = self.button(Ctl::LayoutAdd, "Add a layout", cx);
+        rows.push(Row { h, el: ui::row().h(h).pad(2.0 * s, 0.0).child(add), words: "layout add session tabs".into(), heading: false, ids: self.ids() });
         rows
     }
 
@@ -1728,6 +1864,12 @@ impl Settings {
             rows.push(self.item(&profile.name, about, buttons, None, cx));
         }
         rows.push(Self::note("Loading a profile keeps what the settings were as \u{201c}Last settings\u{201d}.", cx));
+        rows.push(Self::heading("From another terminal", cx));
+        for (n, (name, file)) in cx.imports.iter().enumerate() {
+            let control = self.button(Ctl::Import(n), "Import", cx);
+            rows.push(self.item(&format!("Import from {name}"), file, control, None, cx));
+        }
+        rows.push(Self::note(if cx.imports.is_empty() { "No settings of Windows Terminal, Alacritty, Ghostty or kitty were found on this computer." } else { "Brings over the colours, the font and its size, the opacity and the padding. What the settings were is kept as \u{201c}Last settings\u{201d}." }, cx));
         rows.push(Self::note("beacon --profile Work opens a window on a profile without changing the settings.", cx));
         rows
     }
@@ -1764,6 +1906,7 @@ impl Settings {
             Page::Colors => self.colors(cx),
             Page::Text => self.text(cx),
             Page::Terminal => self.terminal(cx),
+            Page::Sessions => self.sessions(cx),
             Page::Agents => self.agents(cx),
             Page::Profiles => self.profiles(cx),
             Page::Keys => self.keys(cx),
@@ -1864,7 +2007,7 @@ impl Settings {
             order.push(Ctl::ClearSearch);
         }
         for ctl in rows.iter().flat_map(|r| &self.hits[r.ids.0..r.ids.1]) {
-            let stop = matches!(ctl, Ctl::Theme(_) | Ctl::Toggle(_) | Ctl::Slider(_) | Ctl::Backdrop(_) | Ctl::Choice(..) | Ctl::Field(Field::AgentRepo | Field::Profile | Field::Color(_)) | Ctl::ProfileSave | Ctl::ProfileLoad(_) | Ctl::ProfileUpdate(_) | Ctl::ProfileDelete(_) | Ctl::Swatch(_) | Ctl::Reset(_) | Ctl::DropOpen(_) | Ctl::KeyAdd(_) | Ctl::KeyRemove(_) | Ctl::KeysReset);
+            let stop = matches!(ctl, Ctl::Theme(_) | Ctl::Toggle(_) | Ctl::Slider(_) | Ctl::Backdrop(_) | Ctl::Choice(..) | Ctl::Field(Field::AgentRepo | Field::Profile | Field::Color(_) | Field::LayoutName(_) | Field::TabDir(..) | Field::TabCommand(..)) | Ctl::LayoutAdd | Ctl::LayoutDelete(_) | Ctl::LayoutTabAdd(_) | Ctl::LayoutTabRemove(..) | Ctl::Import(_) | Ctl::ProfileSave | Ctl::ProfileLoad(_) | Ctl::ProfileUpdate(_) | Ctl::ProfileDelete(_) | Ctl::Swatch(_) | Ctl::Reset(_) | Ctl::DropOpen(_) | Ctl::KeyAdd(_) | Ctl::KeyRemove(_) | Ctl::KeysReset);
             if stop && !order.contains(ctl) {
                 order.push(*ctl);
             }
@@ -1931,6 +2074,7 @@ mod tests {
         shells: Vec<(String, String)>,
         shaders: Vec<String>,
         profiles: Vec<crate::profiles::Profile>,
+        imports: Vec<(String, String)>,
         fonts: Fonts,
         glyphs: beacon_render::Glyphs,
         frame: Frame,
@@ -1938,7 +2082,7 @@ mod tests {
 
     macro_rules! cx {
         ($r:ident) => {
-            Cx { s: 1.0, theme: &$r.theme, config: &$r.config, window: (940.0, 680.0), bindings: &$r.bindings, mono_fonts: &$r.mono, all_fonts: &$r.all, fonts: &$r.fonts, shells: &$r.shells, shaders: &$r.shaders, profiles: &$r.profiles, file: "config.toml" }
+            Cx { s: 1.0, theme: &$r.theme, config: &$r.config, window: (940.0, 680.0), bindings: &$r.bindings, mono_fonts: &$r.mono, all_fonts: &$r.all, fonts: &$r.fonts, shells: &$r.shells, shaders: &$r.shaders, profiles: &$r.profiles, imports: &$r.imports, file: "config.toml" }
         };
     }
 
@@ -1958,6 +2102,7 @@ mod tests {
                 shells: vec![("PowerShell 7".into(), "pwsh.exe".into()), ("Command Prompt".into(), "cmd.exe".into())],
                 shaders: names(&["shaders/glow.glsl"]),
                 profiles: Vec::new(),
+                imports: vec![("Windows Terminal".to_string(), r"C:\Users\me\settings.json".to_string())],
                 fonts: Fonts::platform_default(),
                 glyphs: beacon_render::Glyphs::new(16.0, Fonts::platform_default()),
                 frame: Frame::default(),
@@ -2543,6 +2688,71 @@ mod tests {
         assert_eq!(ops(rig.click(Ctl::ProfileDelete(0))), ["delete Play"]);
         // None of this is a change to the file.
         assert_eq!(apply("", &[profile_edit("save", "Work")]).unwrap(), "");
+    }
+
+    #[test]
+    fn layouts_are_made_named_and_given_tabs_on_the_sessions_page() {
+        use crate::config::{LayoutConfig, LayoutTab};
+        let mut rig = Rig::new();
+        rig.click(Ctl::Page(Page::Sessions));
+        assert!(rig.shown(Ctl::Toggle(Toggle::Persist)), "keeping shells is set here");
+        // What the file would hold after these edits, read back as the config.
+        let mut file = String::from("shell = \"pwsh.exe\"  # mine\n");
+        let mut write = |rig: &mut Rig, edits: Vec<Edit>| {
+            file = apply(&file, &edits).unwrap();
+            rig.config = Config::parse(&file).unwrap();
+            rig.layout();
+            file.clone()
+        };
+        let edits = rig.click(Ctl::LayoutAdd);
+        write(&mut rig, edits);
+        assert_eq!(rig.config.layout, [LayoutConfig { name: "work".into(), tabs: vec![LayoutTab::default()] }]);
+        // Its name, and where its first tab starts and what it runs.
+        rig.click(Ctl::Field(Field::LayoutName(0)));
+        for _ in 0..4 {
+            rig.press_key(EditKey::Backspace);
+        }
+        rig.type_text("api");
+        let edits = rig.press_key(EditKey::Enter);
+        write(&mut rig, edits);
+        rig.click(Ctl::Field(Field::TabDir(0, 0)));
+        rig.type_text(r"C:\work\api");
+        let edits = rig.press_key(EditKey::Enter);
+        write(&mut rig, edits);
+        rig.click(Ctl::Field(Field::TabCommand(0, 0)));
+        rig.type_text("nvim");
+        let edits = rig.press_key(EditKey::Enter);
+        write(&mut rig, edits);
+        let edits = rig.click(Ctl::LayoutTabAdd(0));
+        let text = write(&mut rig, edits);
+        assert_eq!(rig.config.layout, [LayoutConfig { name: "api".into(), tabs: vec![LayoutTab { dir: Some("C:/work/api".into()), command: Some("nvim".into()) }, LayoutTab::default()] }]);
+        assert!(text.starts_with("shell = \"pwsh.exe\"  # mine\n") && text.contains("[[layout]]\nname = \"api\"\ntabs = [{ dir = \"C:/work/api\", command = \"nvim\" }, {}]"), "{text}");
+        // A second layout cannot take the first's name.
+        let edits = rig.click(Ctl::LayoutAdd);
+        write(&mut rig, edits);
+        rig.click(Ctl::Field(Field::LayoutName(1)));
+        for _ in 0..4 {
+            rig.press_key(EditKey::Backspace);
+        }
+        rig.type_text("api");
+        assert!(rig.press_key(EditKey::Enter).is_empty());
+        assert_eq!(rig.config.layout[1].name, "work");
+        // Tabs and layouts go; the last one takes the tables out of the file.
+        let edits = rig.click(Ctl::LayoutTabRemove(0, 0));
+        write(&mut rig, edits);
+        assert_eq!(rig.config.layout[0].tabs, [LayoutTab::default()]);
+        let edits = rig.click(Ctl::LayoutDelete(1));
+        write(&mut rig, edits);
+        let edits = rig.click(Ctl::LayoutDelete(0));
+        assert_eq!(write(&mut rig, edits), "shell = \"pwsh.exe\"  # mine\n");
+    }
+
+    #[test]
+    fn another_terminals_look_is_imported_from_the_profiles_page() {
+        let mut rig = Rig::new();
+        rig.click(Ctl::Page(Page::Profiles));
+        let edits = rig.click(Ctl::Import(0));
+        assert_eq!(edits.iter().map(|e| e.profile()).collect::<Vec<_>>(), [Some(("import", r"C:\Users\me\settings.json"))]);
     }
 
     #[test]

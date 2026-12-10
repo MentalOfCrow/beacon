@@ -41,6 +41,7 @@ mod keys;
 mod mcp;
 mod panes;
 mod profiles;
+mod import;
 mod review;
 mod settings;
 mod shell;
@@ -605,6 +606,10 @@ impl App {
     /// Save the settings as a profile, load one or delete one.
     fn profile(&mut self, what: &str, name: &str) {
         let Some(path) = self.config_path() else { return self.report("There is nowhere to save settings on this system.", true) };
+        // The look of another terminal, from its settings file `name`.
+        if what == "import" {
+            return self.import(&path, name);
+        }
         let result = match what {
             "save" => profiles::save(&path, name).map(|_| format!("Saved the profile {name}.")),
             "delete" => profiles::delete(&path, name).map(|_| format!("Deleted the profile {name}.")),
@@ -618,6 +623,28 @@ impl App {
             Ok(done) => self.report(&done, false),
             Err(e) => self.report(&e, true),
         }
+        if let Some(g) = &mut self.gfx {
+            g.shell.refresh_profiles();
+        }
+    }
+
+    /// Bring over the look of the terminal whose settings file is
+    /// `file`. What the settings were is kept as the last settings.
+    fn import(&mut self, config: &std::path::Path, file: &str) {
+        let Some(source) = import::sources().into_iter().find(|s| s.path == std::path::Path::new(file)) else { return self.report(&format!("{file} is no longer there."), true) };
+        let found = match import::read(&source) {
+            Ok(found) => found,
+            Err(e) => return self.report(&e, true),
+        };
+        let notes = found.notes.join("\n");
+        if found.is_empty() {
+            return self.report(format!("Nothing in the settings of {} is something Beacon has a setting for.\n{notes}", source.kind.name()).trim_end(), true);
+        }
+        if let Err(e) = profiles::save(config, profiles::LAST) {
+            return self.report(&e, true);
+        }
+        self.apply_edits(found.edits());
+        self.report(format!("Brought over from {}: {}.\n{notes}", source.kind.name(), found.summary()).trim_end(), false);
         if let Some(g) = &mut self.gfx {
             g.shell.refresh_profiles();
         }

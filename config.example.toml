@@ -83,8 +83,8 @@ cursor-blink = false
 # Beacon's data directory that reads your own startup files first. A shell
 # command that already says what to run is left alone, and so is a login
 # bash (`bash -l`). Beacon uses it to start new panes and agents where you
-# are. Bash, zsh and fish also mark their prompts, which previous-prompt
-# and next-prompt go between.
+# are. They also mark their prompts, which previous-prompt and
+# next-prompt go between.
 shell-integration = true
 # When a program rings the bell, or an agent starts waiting for you:
 # "none", "sound", "flash" (the taskbar button, while the window is in the
@@ -115,7 +115,8 @@ persist = false
 
 # A session can start with tabs of its own. A new session of this name,
 # from the list of sessions or `beacon --session api`, opens these tabs;
-# once it runs it is a session like any other.
+# once it runs it is a session like any other. Settings, Sessions makes
+# and changes these too.
 # [[layout]]
 # name = "api"
 # tabs = [

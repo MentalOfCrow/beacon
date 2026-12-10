@@ -20,5 +20,9 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
     float reach = iCurrentCursor.w * 3.0;
     float pulse = 0.75 + 0.25 * sin(iTime * 2.5);
     float halo = pow(clamp(1.0 - d / reach, 0.0, 1.0), 2.0) * 0.45 * pulse;
-    fragColor = vec4(clamp(term.rgb + iCurrentCursorColor.rgb * halo * term.a, 0.0, 1.0), term.a);
+    // A light cursor is added as light; a dark one, on a light background, as a shade.
+    vec3 c = iCurrentCursorColor.rgb;
+    vec3 lit = term.rgb + c * halo * term.a;
+    vec3 shaded = mix(term.rgb, c * term.a, halo * 0.6);
+    fragColor = vec4(clamp(dot(c, vec3(0.3333)) > 0.5 ? lit : shaded, 0.0, 1.0), term.a);
 }

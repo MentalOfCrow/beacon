@@ -219,6 +219,9 @@ pub struct Review {
     /// The directory of the agent a merge or removal was last asked
     /// about, so that the answer is never applied to another.
     asked: String,
+    /// What each agent was doing when last looked at: one that stops
+    /// working has its changes read again.
+    statuses: Vec<Status>,
     /// What is known of each agent's directory, and which are being read.
     reports: std::collections::HashMap<String, crate::review::Report>,
     pending: std::collections::HashSet<String>,
@@ -229,7 +232,7 @@ pub struct Review {
 /// What the settings dialog needs to know, from the shell's own fields.
 macro_rules! settings_cx {
     ($s:ident) => {
-        settings::Cx { s: $s.scale, theme: &$s.theme, config: &$s.config, window: if $s.settings_apart { ($s.settings_size.0 as f32, $s.settings_size.1 as f32) } else { ($s.size.0 as f32, $s.size.1 as f32) }, bindings: &$s.bindings, mono_fonts: &$s.font_lists.0, all_fonts: &$s.font_lists.1, fonts: &$s.fonts, shells: &$s.shells, shaders: &$s.shaders, profiles: &$s.profiles, file: &$s.config_file }
+        settings::Cx { s: $s.scale, theme: &$s.theme, config: &$s.config, window: if $s.settings_apart { ($s.settings_size.0 as f32, $s.settings_size.1 as f32) } else { ($s.size.0 as f32, $s.size.1 as f32) }, bindings: &$s.bindings, mono_fonts: &$s.font_lists.0, all_fonts: &$s.font_lists.1, fonts: &$s.fonts, shells: &$s.shells, shaders: &$s.shaders, profiles: &$s.profiles, imports: &$s.imports, file: &$s.config_file }
     };
 }
 
@@ -654,6 +657,8 @@ pub struct Shell {
     shaders: Vec<String>,
     /// The profiles saved beside the settings file.
     pub profiles: Vec<crate::profiles::Profile>,
+    /// Other terminals whose settings were found: name and file.
+    imports: Vec<(String, String)>,
     /// Whether new shells are started in the session daemon.
     keep_shells: bool,
     /// Whether the window has the keyboard; set by the application.
@@ -767,6 +772,7 @@ impl Shell {
             shells: Vec::new(),
             shaders: Vec::new(),
             profiles: Vec::new(),
+            imports: Vec::new(),
             keep_shells: false,
             window_focused: true,
             rings: 0,
@@ -1063,7 +1069,7 @@ impl Shell {
                 false
             }
             None => {
-                self.notify("Sessions need shells that keep running when the window closes.\nTurn that on under Settings, Terminal.", false);
+                self.notify("Sessions need shells that keep running when the window closes.\nTurn that on under Settings, Sessions.", false);
                 false
             }
         }
@@ -2114,6 +2120,7 @@ impl Shell {
         }
         self.shells = settings::detect_shells();
         self.shaders = settings::list_shaders(self.config.dir.as_deref());
+        self.imports = crate::import::sources().into_iter().map(|s| (s.kind.name().to_string(), s.path.display().to_string())).collect();
         self.refresh_profiles();
         if !self.settings_apart {
             self.palette = None;
@@ -2210,7 +2217,7 @@ impl Shell {
         let Some(dir) = self.config.agent.repo.clone().or_else(|| self.pane_dir()).or_else(|| std::env::current_dir().ok()) else { return self.notify("There is no directory to start the agent in.", true) };
         let (place, made) = match agent::prepare(&dir, name, None) {
             Ok(prepared) => prepared,
-            Err(e) => return self.notify(&format!("Could not start the agent: {e}\nSet the repository under Settings, Terminal, Agents."), true),
+            Err(e) => return self.notify(&format!("Could not start the agent: {e}\nSet the repository under Settings, Agents."), true),
         };
         let command = self.config.agent.command.clone();
         let Some((id, pane)) = self.spawn_pane_in(Some(&command), Some(&place.path), name) else { return };
@@ -2286,7 +2293,8 @@ impl Shell {
         let shown = self.tabs.get(self.active).map(|tab| (self.active, tab.focus));
         let selected = self.agents().iter().position(|a| Some((a.0, a.1)) == shown).unwrap_or(0);
         let (tx, rx) = std::sync::mpsc::channel();
-        self.review = Some(Review { selected, scroll: 0, asked: String::new(), reports: Default::default(), pending: Default::default(), tx, rx });
+        let statuses = self.agents().iter().map(|a| a.3).collect();
+        self.review = Some(Review { selected, scroll: 0, asked: String::new(), statuses, reports: Default::default(), pending: Default::default(), tx, rx });
         self.review_load();
     }
 
@@ -2326,6 +2334,22 @@ impl Shell {
 
     /// Take in what the threads have read. Returns whether anything came.
     fn review_pump(&mut self) -> bool {
+        if self.review.is_none() {
+            return false;
+        }
+        // An agent that has stopped working, to rest or to ask, has
+        // likely changed something; so has one that came or went.
+        let now: Vec<Status> = self.agents().iter().map(|a| a.3).collect();
+        let before = self.review.as_ref().map(|r| r.statuses.clone()).unwrap_or_default();
+        if now != before {
+            let stopped = now.len() != before.len() || now.iter().zip(&before).any(|(now, before)| now != before && *now != Status::Busy);
+            if let Some(r) = self.review.as_mut() {
+                r.statuses = now;
+            }
+            if stopped {
+                self.review_load();
+            }
+        }
         let Some(r) = self.review.as_mut() else { return false };
         let mut changed = false;
         while let Ok((dir, report)) = r.rx.try_recv() {
@@ -3355,28 +3379,27 @@ mod tests {
         wait(&mut shell);
     }
 
-    /// Bash marks its prompts, so the view can go back to the one a long
-    /// command was typed at, and on to the live screen again.
-    #[test]
-    #[cfg(unix)]
-    fn the_view_goes_to_the_prompts_bash_marks() {
+    /// A shell that marks its prompts lets the view go back to the one a
+    /// long command was typed at, and on to the live screen again.
+    /// `long` prints more lines than the pane has rows, and then `end-42`
+    /// without having it in what is typed.
+    fn goes_to_prompts(program: &str, long: &str) {
         use std::time::{Duration, Instant};
-        let config = crate::config::Config { shell: "bash".into(), ..Default::default() };
+        let config = crate::config::Config { shell: program.into(), ..Default::default() };
         let mut shell = super::Shell::new(&config, 1.0, std::sync::Arc::new(|| {}));
         shell.new_tab(None);
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + Duration::from_secs(40);
         let wait = |shell: &mut super::Shell, what: &str, done: &dyn Fn(&mut super::Shell) -> bool| {
             while !done(shell) {
                 let screen = shell.active_session().and_then(|s| s.term.plain_text().ok()).unwrap_or_default();
-                assert!(Instant::now() < deadline, "bash never {what}; screen:\n{screen}");
+                assert!(Instant::now() < deadline, "{program} never {what}; screen:\n{screen}");
                 std::thread::sleep(Duration::from_millis(50));
                 shell.pump();
             }
         };
         let live = |shell: &mut super::Shell| shell.active_session().unwrap().term.scrollbar().is_some_and(|bar| bar.at_bottom());
         wait(&mut shell, "said where it is", &|shell| shell.pane_dir().is_some());
-        // More lines than the pane has rows, so the prompt it is typed at scrolls away.
-        shell.active_session().unwrap().text("seq 200; echo end-$((40 + 2))\r");
+        shell.active_session().unwrap().text(&format!("{long}\r"));
         wait(&mut shell, "ran the command", &|shell| shell.active_session().unwrap().term.plain_text().is_ok_and(|text| text.contains("end-42")));
         wait(&mut shell, "marked the prompt", &|shell| {
             shell.scroll_prompts(-1);
@@ -3387,6 +3410,24 @@ mod tests {
             shell.scroll_prompts(1);
             live(shell)
         });
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn the_view_goes_to_the_prompts_bash_marks() {
+        goes_to_prompts("bash", "seq 200; echo end-$((40 + 2))");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn the_view_goes_to_the_prompts_cmd_marks() {
+        goes_to_prompts("cmd.exe", "(for /l %i in (1,1,200) do @echo %i) & set /a n=40+2 >nul & call echo end-%n%");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn the_view_goes_to_the_prompts_powershell_marks() {
+        goes_to_prompts("powershell.exe -NoLogo -NoProfile", "1..200; 'end-' + (40 + 2)");
     }
 
     /// Zsh and fish are tried where they are installed.
@@ -3456,6 +3497,33 @@ mod tests {
         // Escape asks for the view to be put away.
         shell.toggle_review();
         assert_eq!(shell.review_key(EditKey::Escape), Some(Action::Review));
+    }
+
+    #[test]
+    fn the_agents_view_reads_again_when_an_agent_stops_working() {
+        let config = crate::config::Config { shell: crate::testing::SHELL.into(), ..Default::default() };
+        let mut shell = super::Shell::new(&config, 1.0, std::sync::Arc::new(|| {}));
+        shell.size = (1200, 600);
+        shell.new_tab(None);
+        shell.label_tab(0, "one", beacon_vt::Status::Busy);
+        shell.tabs[0].session_mut().unwrap().cwd = std::env::temp_dir().join("beacon-no-such-repo").display().to_string();
+        shell.show_review();
+        let reading = |shell: &super::Shell| !shell.review.as_ref().unwrap().pending.is_empty();
+        assert!(!reading(&shell));
+        // Still working, or starting to: nothing is read.
+        shell.review_pump();
+        shell.label_tab(0, "one", beacon_vt::Status::Idle);
+        shell.review.as_mut().unwrap().statuses = vec![beacon_vt::Status::Idle];
+        shell.label_tab(0, "one", beacon_vt::Status::Busy);
+        shell.review_pump();
+        assert!(!reading(&shell), "an agent starting to work has changed nothing yet");
+        // Done, or asking: its changes are read again.
+        for stopped in [beacon_vt::Status::Idle, beacon_vt::Status::Busy, beacon_vt::Status::Waiting] {
+            shell.label_tab(0, "one", stopped);
+            shell.review_pump();
+            assert_eq!(reading(&shell), stopped != beacon_vt::Status::Busy, "{stopped:?}");
+            shell.show_review();
+        }
     }
 
     #[test]

@@ -57,14 +57,14 @@ pub struct FontConfig {
 }
 
 /// The tabs a session of this name starts with, when it is new.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, serde::Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct LayoutConfig {
     pub name: String,
     pub tabs: Vec<LayoutTab>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, serde::Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct LayoutTab {
     /// Where the tab's shell starts; `~` is the home directory.

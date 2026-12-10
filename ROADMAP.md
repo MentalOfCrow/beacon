@@ -19,8 +19,8 @@ Version 0.4.0, December 2026.
   links and plain web and mail addresses).
 - Bash, zsh, fish, PowerShell and cmd report their directory, so Beacon
   knows where a pane is.
-- Bash, zsh and fish mark their prompts, and the view goes from one
-  prompt to the next (Ctrl+Shift+PageUp and PageDown).
+- Bash, zsh, fish, PowerShell and cmd mark their prompts, and the view
+  goes from one prompt to the next (Ctrl+Shift+PageUp and PageDown).
 - Bell as a flash or a sound, cursor blink, padding.
 
 ### Sessions
@@ -41,7 +41,8 @@ Version 0.4.0, December 2026.
 - A shell that starts waiting in a session no window shows is announced
   in the windows that are open, with a mark on the session button.
 - Layouts in the config file (`[[layout]]`): a session that starts with
-  tabs of its own, each in its directory with its command.
+  tabs of its own, each in its directory with its command. Settings has
+  a Sessions page where they are made and changed.
 - After an upgrade, a window says when an earlier version's daemon still
   holds shells, and the palette or `beacon --end-sessions` ends them.
 
@@ -63,12 +64,20 @@ Version 0.4.0, December 2026.
 ### Settings
 - Settings in a window of its own, which keeps its size whatever the
   terminal window's, and writes the config file as you go: Appearance,
-  Colours, Text, Terminal, Agents, Profiles, Shortcuts, with search.
+  Colours, Text, Terminal, Sessions, Agents, Profiles, Shortcuts, with
+  search.
   `beacon --settings <page>` opens it with the window.
 - The config file is reloaded when it changes.
 - Profiles: whole sets of settings saved under a name, loaded, saved over
   and deleted; `beacon --profile <name>`; "Load profile" in the palette.
 - Options set by a command-line flag are marked as such.
+- The look of another terminal brought over from its settings file, on
+  the Profiles page: colours, font and size, opacity and padding, from
+  Windows Terminal, Alacritty, Ghostty and kitty. What the settings
+  were is kept as "Last settings". A colour scheme that terminal keeps
+  outside its settings file is not read.
+- The effects suit light themes: one drawn behind the text stains a
+  light background with its colour where it lights a dark one.
 - Shortcuts recorded in the dialog; a command palette.
 - Ctrl+C copies what is selected and interrupts otherwise; Ctrl+V pastes.
 
@@ -90,6 +99,8 @@ Version 0.4.0, December 2026.
   branch (Delete). Each asks first and says what would be lost. A merge
   is refused while the main checkout has uncommitted changes, and one
   with conflicts is undone, leaving the main checkout as it was.
+- That view reads again by itself when an agent stops working, and when
+  agents come and go.
 
 ## Next
 
@@ -99,7 +110,6 @@ Version 0.4.0, December 2026.
   profile, and with zsh and fish inside Beacon; going between prompts,
   and resizing a window whose shell marks them; the settings window,
   above all on Windows, where it has not been run at all.
-- The effects that draw behind the text, checked on light themes.
 
 ## Later
 
@@ -109,16 +119,15 @@ Version 0.4.0, December 2026.
   from a font built in: native text (FreeType with HarfBuzz) and
   sub-pixel text, blur behind a translucent window, and the
   attention sound.
-- Shell integration for nushell and for a login bash, and prompt marks
-  from PowerShell and cmd.
+- Shell integration for nushell and for a login bash.
 - Find options (match case, whole words), once libghostty's search
   offers them: it matches letters in either case and has no other way.
 - Images in the terminal (Kitty graphics), once libghostty offers them to
   embedders.
 - More of the agent workspace: settling a merge's conflicts in Beacon
-  (today the agent is asked to merge the main branch into its own), and
-  the view reading again by itself as agents work.
-- Importing themes and settings from other terminals.
+  (today the agent is asked to merge the main branch into its own).
+- Importing more from other terminals: their shortcuts, and the colour
+  schemes they keep outside their settings file.
 - Licensing and the commercial release.
 
 ## Known limits
