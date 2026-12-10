@@ -95,7 +95,7 @@ bell = "flash"
 # Keep shells running in a background process when the window closes, and
 # bring them back, with their screens, tabs and splits, in the next window.
 # Closing a tab or pane still ends its shell. `beacon --end-sessions` ends
-# them all.
+# them all, and any that an earlier version of Beacon left running.
 #
 # Each window then shows a session: a named set of tabs. A window opened
 # while others are open gets a new session; one opened when none is comes

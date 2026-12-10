@@ -25,6 +25,8 @@ struct Session {
     /// Counts up each time a window leaves a session: the largest is
     /// the session most recently left.
     left: u64,
+    /// When the last window left it, or when it began.
+    since: std::time::Instant,
 }
 
 struct Pane {
@@ -86,7 +88,7 @@ impl Daemon {
         };
         let id = self.next_session;
         self.next_session += 1;
-        self.sessions.push(Session { id, name, layout: Vec::new(), left: 0 });
+        self.sessions.push(Session { id, name, layout: Vec::new(), left: 0, since: std::time::Instant::now() });
         id
     }
 
@@ -123,7 +125,17 @@ impl Daemon {
             .iter()
             .map(|s| {
                 let panes = self.panes.values().filter(|p| p.session == s.id);
-                SessionInfo { name: s.name.clone(), panes: panes.clone().count() as u32, windows: self.windows.values().filter(|w| **w == s.id).count() as u32, status: panes.map(|p| p.status).max_by_key(|status| *status as u8).unwrap_or(Status::Idle) }
+                let mut oldest: Vec<(&PaneId, &Pane)> = self.panes.iter().filter(|(_, p)| p.session == s.id).collect();
+                oldest.sort_by_key(|(id, _)| **id);
+                let said = oldest.iter().map(|(_, p)| running(&p.label, &p.term.title().unwrap_or_default(), &p.term.pwd().and_then(|pwd| beacon_vt::directory_of(&pwd)).unwrap_or_else(|| p.cwd.clone())));
+                SessionInfo {
+                    name: s.name.clone(),
+                    panes: panes.clone().count() as u32,
+                    windows: self.windows.values().filter(|w| **w == s.id).count() as u32,
+                    status: panes.map(|p| p.status).max_by_key(|status| *status as u8).unwrap_or(Status::Idle),
+                    about: about(said),
+                    idle: s.since.elapsed().as_secs().min(u32::MAX as u64) as u32,
+                }
             })
             .collect()
     }
@@ -324,12 +336,46 @@ impl Daemon {
                     self.leaves += 1;
                     if let Some(s) = self.sessions.iter_mut().find(|s| s.id == session) {
                         s.left = self.leaves;
+                        s.since = std::time::Instant::now();
                     }
                 }
                 self.prune();
             }
         }
     }
+}
+
+/// What a shell is running and where, in a few words: an agent's name
+/// or else the program's title, and the last part of its directory.
+fn running(label: &str, title: &str, dir: &str) -> String {
+    let last = |path: &str| path.trim_end_matches(['\\', '/']).rsplit(['\\', '/']).next().unwrap_or_default().to_string();
+    // Titles such as C:\WINDOWS\system32\cmd.exe, and ones that are the directory itself.
+    let what = if !label.is_empty() { label.to_string() } else { last(title) };
+    let place = last(dir);
+    match (what.is_empty() || what == place, place.is_empty()) {
+        (true, true) => String::new(),
+        (true, false) => place,
+        (false, true) => what,
+        (false, false) => format!("{what} in {place}"),
+    }
+}
+
+/// A session's shells in a line: the first three that differ, and how
+/// many more there are.
+fn about(shells: impl Iterator<Item = String>) -> String {
+    let mut all: Vec<String> = Vec::new();
+    for shell in shells.filter(|s| !s.is_empty()) {
+        if !all.contains(&shell) {
+            all.push(shell);
+        }
+    }
+    let more = all.len().saturating_sub(3);
+    all.truncate(3);
+    let mut line = all.join(", ");
+    if more > 0 {
+        line.push_str(&format!(" and {more} more"));
+    }
+    line
 }
 
 /// Serve clients on the pipe `pipe` until there is nothing left to
@@ -399,4 +445,22 @@ pub async fn serve(pipe: &str) -> io::Result<()> {
 /// Run the daemon on this thread until it has nothing left to serve.
 pub fn run(pipe: &str) -> io::Result<()> {
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(serve(pipe))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{about, running};
+
+    #[test]
+    fn a_session_says_what_its_shells_run_and_where() {
+        assert_eq!(running("", r"C:\WINDOWS\system32\cmd.exe", r"C:\work\app"), "cmd.exe in app");
+        assert_eq!(running("fix-login", "claude", "/work/app.worktrees/fix-login/"), "fix-login", "said once");
+        assert_eq!(running("", "nvim", ""), "nvim");
+        assert_eq!(running("", "", "/home/me/notes"), "notes");
+        assert_eq!(running("", "/home/me/notes", "/home/me/notes"), "notes", "a title that is the directory");
+        assert_eq!(running("", "", ""), "");
+        let shells = ["a in x", "", "a in x", "b", "c", "d", "e"].map(String::from);
+        assert_eq!(about(shells.into_iter()), "a in x, b, c and 2 more");
+        assert_eq!(about(std::iter::empty()), "");
+    }
 }

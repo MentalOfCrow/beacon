@@ -773,6 +773,9 @@ impl App {
             Action::ConfirmMergeAgent(n) => g.shell.merge_agent(n),
             Action::RemoveAgent(n) => g.shell.prompt_agent_job(n, true),
             Action::ConfirmRemoveAgent(n, lose) => g.shell.remove_agent(n, lose),
+            Action::RenameListed(n) => g.shell.prompt_rename_listed(n),
+            Action::EndOlder => g.shell.prompt_older(),
+            Action::ConfirmEndOlder => g.shell.end_older(),
         }
         if g.shell.tabs.is_empty() {
             el.exit();
@@ -1112,6 +1115,8 @@ impl App {
                     let mut action = None;
                     if let Some(key) = key {
                         action = g.shell.palette_key(key);
+                    } else if event.logical_key == Key::Named(NamedKey::F2) {
+                        action = g.shell.palette_rename();
                     } else if let Some(text) = event.text.as_deref().filter(|t| t.chars().all(|c| !c.is_control())) {
                         g.shell.text(text);
                     }
@@ -1456,21 +1461,39 @@ fn main() {
         std::process::exit(mcp::run(&args[1..], &config.shell, &config.agent.command));
     }
     // End every shell the session daemon holds; the daemon then ends too.
+    // So do daemons of earlier versions, which hold shells this one cannot show.
     if args.iter().any(|a| a == "--end-sessions") {
-        let pipe = flag(&args, "--pipe").unwrap_or_else(beacon_mux::default_pipe);
+        let named = flag(&args, "--pipe");
+        let pipe = named.clone().unwrap_or_else(beacon_mux::default_pipe);
+        let other = |pipe: &str, which: &str| match beacon_mux::end_daemon(pipe) {
+            Ok(()) => println!("ended the session daemon of {which} version, and its shells"),
+            Err(e) => eprintln!("beacon: the session daemon of {which} version: {e}"),
+        };
         match beacon_mux::Client::connect(&pipe, None, Arc::new(|| {})) {
             Ok(client) => {
                 for pane in &client.panes {
                     client.kill(pane.id);
                 }
-                let mut left = client.panes.len();
-                while left > 0 && matches!(client.wait(Duration::from_secs(5)), Some(beacon_mux::Event::Exited { .. })) {
-                    left -= 1;
+                // Other news comes in between the shells ending.
+                let (mut left, deadline) = (client.panes.len(), Instant::now() + Duration::from_secs(5));
+                while left > 0 && Instant::now() < deadline {
+                    match client.wait(deadline.saturating_duration_since(Instant::now())) {
+                        Some(beacon_mux::Event::Exited { .. }) => left -= 1,
+                        Some(beacon_mux::Event::Disconnected) | None => break,
+                        Some(_) => {}
+                    }
                 }
                 println!("ended {} shell(s)", client.panes.len() - left);
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => println!("no session daemon is running"),
+            // One that speaks another version cannot be asked: its process is ended.
+            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => other(&pipe, "another"),
             Err(e) => eprintln!("beacon: session daemon: {e}"),
+        }
+        if named.is_none() {
+            for pipe in beacon_mux::older_daemons() {
+                other(&pipe, "an earlier");
+            }
         }
         return;
     }

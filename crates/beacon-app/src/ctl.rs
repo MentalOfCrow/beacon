@@ -9,7 +9,7 @@
 //!   beacon ctl spawn [command] [--session name]
 //!                                       start a shell; prints its pane id. Without a
 //!                                       session it joins the newest window's
-//!   beacon ctl sessions [--json]        the sessions: name, shells, windows, status
+//!   beacon ctl sessions [--json]        the sessions: name, shells, windows, status, seconds since left, what runs
 //!   beacon ctl rename-session <name> <new name>
 //!   beacon ctl end-session <name> [--yes]
 //!                                       end a session's shells, and so the session. It
@@ -127,11 +127,11 @@ pub fn run(args: &[String], shell: &str) -> i32 {
             ("sessions", _) => {
                 let sessions = client.sessions()?;
                 if has("--json") {
-                    let items: Vec<serde_json::Value> = sessions.iter().map(|s| serde_json::json!({ "name": s.name, "panes": s.panes, "windows": s.windows, "status": s.status.name() })).collect();
+                    let items: Vec<serde_json::Value> = sessions.iter().map(|s| serde_json::json!({ "name": s.name, "panes": s.panes, "windows": s.windows, "status": s.status.name(), "about": s.about, "idle": s.idle })).collect();
                     println!("{}", serde_json::Value::Array(items));
                 } else {
                     for s in sessions {
-                        println!("{}\t{}\t{}\t{}", s.name, s.panes, s.windows, s.status.name());
+                        println!("{}\t{}\t{}\t{}\t{}\t{}", s.name, s.panes, s.windows, s.status.name(), s.idle, s.about);
                     }
                 }
             }

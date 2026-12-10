@@ -53,6 +53,8 @@ const ID_TAB: Id = 1_000;
 const ID_TAB_CLOSE: Id = 2_000_000;
 const ID_PALETTE_ITEM: Id = 3_000_000;
 const ID_NOTICE: Id = 4_000_000;
+const ID_SESSION_RENAME: Id = 8_000_000;
+const ID_SESSION_END: Id = 9_000_000;
 
 /// A message shown in a corner of the window for a while.
 struct Notice {
@@ -175,6 +177,11 @@ pub enum Action {
     RemoveAgent(usize),
     /// Remove it; true when work that is not merged goes with it.
     ConfirmRemoveAgent(usize, bool),
+    /// Ask for a new name for the session at this place in the list.
+    RenameListed(usize),
+    /// Ask whether to end the shells a daemon of an earlier version holds.
+    EndOlder,
+    ConfirmEndOlder,
 }
 
 /// What a thread working on an agent's repository says when it is done.
@@ -552,6 +559,8 @@ enum Mode {
     Merge(usize),
     /// Whether to remove the agent at this place.
     Remove(usize),
+    /// Whether to end the shells of an earlier version's daemon.
+    Older,
 }
 
 struct Entry {
@@ -561,6 +570,22 @@ struct Entry {
     /// The shortcut bound to the action, if any.
     hint: String,
     action: Action,
+    /// A second line under the label, in a smaller hand.
+    detail: String,
+    /// The session the row is, by its place in the list: such a row
+    /// has its own buttons to rename and end it.
+    session: Option<usize>,
+}
+
+/// How long ago a session was left, in words.
+fn left_ago(secs: u32) -> String {
+    let some = |n: u32, one: &str, many: &str| if n == 1 { format!("left 1 {one} ago") } else { format!("left {n} {many} ago") };
+    match secs {
+        0..60 => "left just now".into(),
+        60..3600 => format!("left {} min ago", secs / 60),
+        3600..86_400 => some(secs / 3600, "hour", "hours"),
+        _ => some(secs / 86_400, "day", "days"),
+    }
 }
 
 /// Every word of the query appears somewhere in the label, ignoring case.
@@ -635,6 +660,10 @@ pub struct Shell {
     session_name: String,
     /// The sessions there were when the list was last opened.
     sessions: Vec<beacon_mux::SessionInfo>,
+    /// The session a new name is being asked for; empty for this window's.
+    renaming: String,
+    /// Daemons of earlier versions that still run, by their pipes.
+    older: Vec<String>,
     /// The layout last given to the daemon.
     saved_layout: Vec<u8>,
     /// Shortcut text shown beside palette commands, by action.
@@ -722,6 +751,8 @@ impl Shell {
             attach: beacon_mux::ATTACH_AUTO.into(),
             session_name: String::new(),
             sessions: Vec::new(),
+            renaming: String::new(),
+            older: Vec::new(),
             saved_layout: Vec::new(),
             hints: Default::default(),
             chrome: Vec::new(),
@@ -875,6 +906,14 @@ impl Shell {
                 self.session_name = client.session.clone();
                 self.mux = Some(client);
                 self.keep_shells = true;
+                // Shells an earlier version left running are not this
+                // daemon's to show; say that they are there.
+                if pipe == beacon_mux::default_pipe() {
+                    self.older = beacon_mux::older_daemons();
+                    if !self.older.is_empty() {
+                        self.notify("An earlier version of Beacon still has shells running, which this version cannot show.\nTo end them, choose \u{201c}End the earlier version\u{2019}s shells\u{201d} in the command palette.", false);
+                    }
+                }
             }
             Err(e) => {
                 eprintln!("beacon: session daemon: {e}");
@@ -992,17 +1031,52 @@ impl Shell {
     pub fn prompt_rename(&mut self) {
         if self.refresh_sessions() {
             self.close_settings_inside();
+            self.renaming.clear();
             self.palette = Some(Palette { mode: Mode::Rename, ..Palette::default() });
         }
     }
 
+    /// Ask for a new name for the session at `index` of the list.
+    pub fn prompt_rename_listed(&mut self, index: usize) {
+        if let Some(name) = self.sessions.get(index).map(|s| s.name.clone()) {
+            self.renaming = name;
+            self.palette = Some(Palette { mode: Mode::Rename, ..Palette::default() });
+        }
+    }
+
+    /// The session a new name is being asked for.
+    fn renamed(&self) -> &str {
+        if self.renaming.is_empty() { &self.session_name } else { &self.renaming }
+    }
+
+    /// Give the session asked about (this window's, unless another was
+    /// picked from the list) the name `to`.
     pub fn rename_session(&mut self, to: &str) {
-        let (from, to) = (self.session_name.clone(), to.trim().to_string());
+        let (from, to) = (self.renamed().to_string(), to.trim().to_string());
+        self.renaming.clear();
         match self.mux.as_mut().map(|mux| mux.rename_session(&from, &to)) {
-            Some(Ok(_)) => self.session_name = to,
+            Some(Ok(_)) if from == self.session_name => self.session_name = to,
+            Some(Ok(_)) => {}
             Some(Err(e)) => self.notify(&format!("Could not rename the session: {e}"), true),
             None => {}
         }
+    }
+
+    /// Ask whether to end the shells of an earlier version's daemon.
+    pub fn prompt_older(&mut self) {
+        if !self.older.is_empty() {
+            self.palette = Some(Palette { mode: Mode::Older, ..Palette::default() });
+        }
+    }
+
+    /// End the daemons of earlier versions, and their shells with them.
+    pub fn end_older(&mut self) {
+        self.palette = None;
+        let pipes = std::mem::take(&mut self.older);
+        self.job(move || {
+            let failed: Vec<String> = pipes.iter().filter_map(|pipe| beacon_mux::end_daemon(pipe).err().map(|e| e.to_string())).collect();
+            if failed.is_empty() { Job::Done("The earlier version\u{2019}s shells have ended.".into(), false) } else { Job::Done(format!("Could not end the earlier version\u{2019}s shells: {}", failed.join("; ")), true) }
+        });
     }
 
     /// Show another session in this window: one by name, or one of the
@@ -1052,8 +1126,8 @@ impl Shell {
         let shells = if session.panes == 1 { "its shell".to_string() } else { format!("its {} shells", session.panes) };
         let closes = if session.name == self.session_name { ", and close this window" } else { "" };
         vec![
-            Entry { dot: None, label: format!("Keep session {} running", session.name), hint: String::new(), action: Action::TogglePalette },
-            Entry { dot: Some(session.status), label: format!("End session {} and {shells}{closes}", session.name), hint: String::new(), action: Action::ConfirmEndSession(index) },
+            Entry { detail: String::new(), session: None, dot: None, label: format!("Keep session {} running", session.name), hint: String::new(), action: Action::TogglePalette },
+            Entry { detail: String::new(), session: None, dot: Some(session.status), label: format!("End session {} and {shells}{closes}", session.name), hint: String::new(), action: Action::ConfirmEndSession(index) },
         ]
     }
 
@@ -1068,29 +1142,24 @@ impl Shell {
     /// The entries of the session list matching `query`.
     fn session_entries(&self, query: &str) -> Vec<Entry> {
         let shells = |n: u32| if n == 1 { "1 shell".to_string() } else { format!("{n} shells") };
-        let entry = |label: String, hint: &str, action| Entry { dot: None, label, hint: hint.into(), action };
         let mut all: Vec<Entry> = Vec::new();
         for (i, s) in self.sessions.iter().enumerate() {
             let hint = if s.name == self.session_name {
-                "this window"
+                "this window".to_string()
             } else if s.windows > 0 {
-                "open in another window"
+                "open in another window".to_string()
             } else {
-                ""
+                left_ago(s.idle)
             };
-            all.push(Entry { dot: Some(s.status), ..entry(format!("{}  \u{2014}  {}", s.name, shells(s.panes)), hint, Action::AttachSession(i)) });
+            let detail = if s.about.is_empty() { shells(s.panes) } else { format!("{}  \u{b7}  {}", shells(s.panes), s.about) };
+            all.push(Entry { dot: Some(s.status), label: s.name.clone(), hint, action: Action::AttachSession(i), detail, session: Some(i) });
         }
-        all.push(entry("New session".into(), "", Action::NewSession));
-        all.push(entry(format!("Rename session {}\u{2026}", self.session_name), "", Action::RenameSession));
-        for (i, s) in self.sessions.iter().enumerate() {
-            let label = if s.name == self.session_name { format!("End session {} and close this window", s.name) } else { format!("End session {} ({})", s.name, shells(s.panes)) };
-            all.push(entry(label, "", Action::EndSession(i)));
-        }
-        all.retain(|e| matches(query, &e.label));
+        all.push(Entry { detail: String::new(), session: None, dot: None, label: "New session".into(), hint: String::new(), action: Action::NewSession });
+        all.retain(|e| matches(query, &e.label) || matches(query, &e.detail));
         // A name that no session has starts one.
         let name = query.trim();
         if !name.is_empty() && !name.starts_with('+') && !self.sessions.iter().any(|s| s.name == name) {
-            all.push(entry(format!("New session \u{201c}{name}\u{201d}"), "", Action::NewNamedSession));
+            all.push(Entry { detail: String::new(), session: None, dot: None, label: format!("New session \u{201c}{name}\u{201d}"), hint: String::new(), action: Action::NewNamedSession });
         }
         all
     }
@@ -2192,7 +2261,7 @@ impl Shell {
         let Some(p) = self.review.as_ref().and_then(|r| r.reports.get(&dir)) else { return Vec::new() };
         let commits = agent::count(p.counts.commits, "commit", "commits");
         let files = agent::count(p.uncommitted, "uncommitted change", "uncommitted changes");
-        let entry = |label: String, action| Entry { dot: None, label, hint: String::new(), action };
+        let entry = |label: String, action| Entry { detail: String::new(), session: None, dot: None, label, hint: String::new(), action };
         if remove {
             let label = match (p.counts.commits > 0, p.uncommitted > 0) {
                 (false, false) => format!("Remove {name}: its pane, its worktree and its branch"),
@@ -2413,10 +2482,14 @@ impl Shell {
     fn entries(&self, query: &str) -> Vec<Entry> {
         // The prompts for a name: one thing to do with it.
         let name = query.trim();
-        let one = |label: String, action| if name.is_empty() { Vec::new() } else { vec![Entry { dot: None, label, hint: "Enter".into(), action }] };
+        let one = |label: String, action| if name.is_empty() { Vec::new() } else { vec![Entry { detail: String::new(), session: None, dot: None, label, hint: "Enter".into(), action }] };
         match self.palette.as_ref().map(|p| p.mode).unwrap_or_default() {
             Mode::Agent => return one(format!("Start agent \u{201c}{name}\u{201d} in its own worktree"), Action::StartAgent),
-            Mode::Rename => return one(format!("Rename session {} to \u{201c}{name}\u{201d}", self.session_name), Action::ApplyRename),
+            Mode::Rename => return one(format!("Rename session {} to \u{201c}{name}\u{201d}", self.renamed()), Action::ApplyRename),
+            Mode::Older => {
+                let entry = |label: &str, action| Entry { detail: String::new(), session: None, dot: None, label: label.into(), hint: String::new(), action };
+                return vec![entry("Leave them running", Action::TogglePalette), entry("End them; windows of the earlier version lose their shells", Action::ConfirmEndOlder)];
+            }
             Mode::Sessions => return self.session_entries(query),
             Mode::End(index) => return self.end_entries(index),
             Mode::Merge(n) => return self.job_entries(n, false),
@@ -2452,9 +2525,12 @@ impl Shell {
             (if self.sidebar { "Hide agents" } else { "Show agents" }, Action::ToggleSidebar),
             ("Quit Beacon", Action::CloseWindow),
         ];
-        let mut all: Vec<Entry> = fixed.into_iter().map(|(label, action)| Entry { dot: None, label: label.into(), hint: self.hints.get(&action).cloned().unwrap_or_default(), action }).collect();
-        all.extend(self.tabs.iter().enumerate().map(|(i, tab)| Entry { dot: None, label: format!("Go to tab {}: {}", i + 1, tab.title()), hint: String::new(), action: Action::SelectTab(i) }));
-        all.extend(self.profiles.iter().enumerate().filter(|(_, p)| !p.in_use).map(|(i, p)| Entry { dot: None, label: format!("Load profile: {}", p.name), hint: String::new(), action: Action::LoadProfile(i) }));
+        let mut all: Vec<Entry> = fixed.into_iter().map(|(label, action)| Entry { detail: String::new(), session: None, dot: None, label: label.into(), hint: self.hints.get(&action).cloned().unwrap_or_default(), action }).collect();
+        all.extend(self.tabs.iter().enumerate().map(|(i, tab)| Entry { detail: String::new(), session: None, dot: None, label: format!("Go to tab {}: {}", i + 1, tab.title()), hint: String::new(), action: Action::SelectTab(i) }));
+        all.extend(self.profiles.iter().enumerate().filter(|(_, p)| !p.in_use).map(|(i, p)| Entry { detail: String::new(), session: None, dot: None, label: format!("Load profile: {}", p.name), hint: String::new(), action: Action::LoadProfile(i) }));
+        if !self.older.is_empty() {
+            all.push(Entry { detail: String::new(), session: None, dot: None, label: "End the earlier version\u{2019}s shells\u{2026}".into(), hint: String::new(), action: Action::EndOlder });
+        }
         all.retain(|e| matches(query, &e.label));
         all
     }
@@ -2509,12 +2585,20 @@ impl Shell {
                 p.input.backspace();
                 p.selected = 0;
             }
+            // On a session, with nothing typed, Delete asks to end it.
+            EditKey::Delete if p.mode == Mode::Sessions && p.input.text().is_empty() => return entries.get(p.selected).and_then(|e| e.session).map(Action::EndSession),
             EditKey::Delete => {
                 p.input.delete();
                 p.selected = 0;
             }
         }
         None
+    }
+
+    /// F2 in the list of sessions: a new name for the one marked.
+    pub fn palette_rename(&self) -> Option<Action> {
+        let p = self.palette.as_ref().filter(|p| p.mode == Mode::Sessions)?;
+        self.entries(p.input.text()).get(p.selected).and_then(|e| e.session).map(Action::RenameListed)
     }
 
     /// The action under a point, from the last rendered frame. While the
@@ -2526,6 +2610,8 @@ impl Shell {
         if let Some(p) = &self.palette {
             return match self.overlay_frame.hit(x, y)? {
                 ID_SCRIM => Some(Action::TogglePalette),
+                id if id >= ID_SESSION_END => Some(Action::EndSession((id - ID_SESSION_END) as usize)),
+                id if id >= ID_SESSION_RENAME => Some(Action::RenameListed((id - ID_SESSION_RENAME) as usize)),
                 id if id >= ID_PALETTE_ITEM => self.entries(p.input.text()).get((id - ID_PALETTE_ITEM) as usize).map(|e| e.action),
                 _ => None,
             };
@@ -2703,6 +2789,7 @@ impl Shell {
                     Mode::End(_) => "End the session? What its shells are running is lost",
                     Mode::Merge(_) => "Merge the agent\u{2019}s branch into the main checkout?",
                     Mode::Remove(_) => "Remove the agent? Its pane closes; its worktree and branch are deleted",
+                    Mode::Older => "End the shells an earlier version of Beacon left running?",
                     Mode::Commands => "Type a command",
                 },
                 14.0 * s,
@@ -2713,10 +2800,29 @@ impl Shell {
         }
 
         // As many rows as the window has room for; keep the selected one in view.
-        let room = ((self.size.1 as f32 - 150.0 * s) / (36.0 * s)).floor().max(1.0) as usize;
+        let pitch = if entries.iter().any(|e| e.session.is_some()) { 54.0 } else { 36.0 };
+        let room = ((self.size.1 as f32 - 180.0 * s) / (pitch * s)).floor().max(1.0) as usize;
         let shown = PALETTE_ROWS.min(room);
         let first = (p.selected + 1).saturating_sub(shown);
         let rows = entries.iter().enumerate().skip(first).take(shown).map(|(i, e)| {
+            // A session: its name and where it stands, what it runs
+            // under that, and its own two buttons.
+            if let Some(n) = e.session {
+                let dot = El::default().w(7.0 * s).h(7.0 * s).radius(3.5 * s).bg(match e.dot.unwrap_or_default() {
+                    Status::Waiting => t.waiting,
+                    Status::Busy => t.accent,
+                    Status::Idle => [t.text_dim[0], t.text_dim[1], t.text_dim[2], 0.6],
+                });
+                let button = |id: Id, label: &str| ui::row().id(id).h(24.0 * s).pad(8.0 * s, 0.0).center().radius(6.0 * s).hover_bg(t.hover_strong).hover_fg(t.text).child(ui::text(label, 11.0 * s, t.text_dim));
+                let words_w = (width - 12.0 * s - 24.0 * s - 19.0 * s - 132.0 * s).max(60.0 * s);
+                let top = ui::row().w(words_w).gap(10.0 * s).child(ui::text(e.label.as_str(), 13.0 * s, t.text).bold().truncate()).child(ui::spacer()).child(ui::text(e.hint.as_str(), 11.0 * s, t.text_dim));
+                let words = ui::col().w(words_w).gap(4.0 * s).child(top).child(ui::text(e.detail.as_str(), 11.5 * s, t.text_dim).truncate());
+                let mut row = ui::row().id(ID_PALETTE_ITEM + i as Id).h(52.0 * s).pad(12.0 * s, 0.0).gap(12.0 * s).radius(6.0 * s).hover_bg(t.hover).child(dot).child(words).child(ui::spacer()).child(button(ID_SESSION_RENAME + n as Id, "Rename")).child(button(ID_SESSION_END + n as Id, "End"));
+                if i == p.selected {
+                    row = row.bg(t.selected);
+                }
+                return row;
+            }
             let mut row = ui::row().id(ID_PALETTE_ITEM + i as Id).h(34.0 * s).pad(12.0 * s, 0.0).gap(12.0 * s).radius(6.0 * s).hover_bg(t.hover);
             if let Some(status) = e.dot {
                 row = row.child(El::default().w(7.0 * s).h(7.0 * s).radius(3.5 * s).bg(match status {
@@ -2740,14 +2846,19 @@ impl Shell {
                 match p.mode {
                     Mode::Agent => "The agent gets a branch and a worktree of that name",
                     Mode::Rename => "Shells and tabs stay as they are",
-                    Mode::Sessions | Mode::Commands | Mode::End(_) | Mode::Merge(_) | Mode::Remove(_) => "Nothing matches",
+                    Mode::Sessions | Mode::Commands | Mode::End(_) | Mode::Merge(_) | Mode::Remove(_) | Mode::Older => "Nothing matches",
                 },
                 13.0 * s,
                 t.text_dim,
             )));
         }
 
-        let panel = ui::col().id(ID_PALETTE).w(width).bg(t.panel).radius(10.0 * s).border(1.0, t.panel_border).child(field).child(El::default().h(1.0).bg(t.panel_border)).child(list);
+        let mut panel = ui::col().id(ID_PALETTE).w(width).bg(t.panel).radius(10.0 * s).border(1.0, t.panel_border).child(field).child(El::default().h(1.0).bg(t.panel_border)).child(list);
+        if p.mode == Mode::Sessions {
+            // What the keys do to the session marked.
+            let key = |keys: &str, does: &str| ui::row().gap(6.0 * s).child(ui::text(keys, 11.0 * s, t.text)).child(ui::text(does, 11.0 * s, t.text_dim));
+            panel = panel.child(El::default().h(1.0).bg(t.panel_border)).child(ui::row().h(32.0 * s).pad(18.0 * s, 0.0).gap(18.0 * s).child(key("Enter", "go to it")).child(key("F2", "rename")).child(key("Del", "end")));
+        }
         ui::col().id(ID_SCRIM).align_center().bg(t.scrim).child(El::default().h(72.0 * s)).child(panel)
     }
 
@@ -3252,10 +3363,22 @@ mod tests {
         // The list tells them apart, and offers the rest.
         second.prompt_sessions();
         let labels = |shell: &super::Shell, query: &str| shell.entries(query).iter().map(|e| (e.label.clone(), e.hint.clone())).collect::<Vec<_>>();
+        let left_ago_words = || [59, 300, 3600, 3 * 86_400].map(super::left_ago);
         let listed = labels(&second, "");
-        assert_eq!(listed[0], ("1  \u{2014}  1 shell".to_string(), "open in another window".to_string()));
-        assert_eq!(listed[1], ("2  \u{2014}  1 shell".to_string(), "this window".to_string()));
-        assert_eq!(listed.iter().map(|l| l.0.as_str()).skip(2).collect::<Vec<_>>(), ["New session", "Rename session 2\u{2026}", "End session 1 (1 shell)", "End session 2 and close this window"]);
+        assert_eq!(left_ago_words(), ["left just now", "left 5 min ago", "left 1 hour ago", "left 3 days ago"]);
+        assert_eq!(listed[0], ("1".to_string(), "open in another window".to_string()));
+        assert_eq!(listed[1], ("2".to_string(), "this window".to_string()));
+        assert_eq!(listed.iter().map(|l| l.0.as_str()).skip(2).collect::<Vec<_>>(), ["New session"]);
+        // Each says how many shells it has, and each row is its session's.
+        let rows = second.entries("");
+        assert!(rows[0].detail.starts_with("1 shell"), "{}", rows[0].detail);
+        assert_eq!((rows[0].session, rows[1].session, rows[2].session), (Some(0), Some(1), None));
+        // Delete asks to end the one marked, and F2 to rename it; neither once something is typed.
+        assert_eq!(second.palette_key(super::EditKey::Delete), Some(super::Action::EndSession(0)));
+        assert_eq!(second.palette_rename(), Some(super::Action::RenameListed(0)));
+        second.text("1");
+        assert_eq!(second.palette_key(super::EditKey::Delete), None);
+        second.palette_key(super::EditKey::Backspace);
         assert_eq!(labels(&second, "work").iter().map(|l| l.0.as_str()).collect::<Vec<_>>(), ["New session \u{201c}work\u{201d}"], "a name no session has starts one");
         // Ending asks first, and keeping is the answer under the hand.
         second.prompt_end(0);
@@ -3283,17 +3406,27 @@ mod tests {
         second.rename_session(" notes ");
         assert_eq!(second.session_name(), Some("notes"));
         settled(&[("1", 1, 1), ("notes", 2, 1), ("work", 1, 0)]);
+        // Another session, picked from the list, is renamed without this window changing its own.
+        second.prompt_sessions();
+        second.prompt_rename_listed(2);
+        assert_eq!(second.entries("spare")[0].label, "Rename session work to \u{201c}spare\u{201d}");
+        second.rename_session("spare");
+        second.palette = None;
+        assert_eq!(second.session_name(), Some("notes"));
+        settled(&[("1", 1, 1), ("notes", 2, 1), ("spare", 1, 0)]);
+        second.rename_session("notes");
+        assert_eq!(second.notices.len(), 1, "its own name again is no change");
 
         // Closing a window leaves its session; the next window takes the
         // one left last, not one that a window is showing.
         drop(first);
-        settled(&[("1", 1, 0), ("notes", 2, 1), ("work", 1, 0)]);
+        settled(&[("1", 1, 0), ("notes", 2, 1), ("spare", 1, 0)]);
         let third = window(&pipe, beacon_mux::ATTACH_AUTO);
         assert_eq!((third.session_name(), third.tabs.len()), (Some("1"), 1));
 
         // Ending everything ends the daemon.
         drop((second, third));
-        for name in ["1", "notes", "work"] {
+        for name in ["1", "notes", "spare"] {
             script.end_session(name);
         }
         let deadline = Instant::now() + Duration::from_secs(10);

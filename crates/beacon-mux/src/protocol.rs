@@ -10,7 +10,7 @@ use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Bumped whenever the messages change incompatibly.
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 
 /// Largest payload either side accepts.
 const MAX_FRAME: usize = 64 << 20;
@@ -44,6 +44,11 @@ pub struct SessionInfo {
     pub windows: u32,
     /// The most pressing status among its panes.
     pub status: Status,
+    /// What its shells are running and where, for a person to read.
+    pub about: String,
+    /// Seconds since the last window left it, or since it began if none
+    /// has shown it.
+    pub idle: u32,
 }
 
 /// For [`ClientMsg::Hello`]: attach to the session most recently left
@@ -151,7 +156,7 @@ impl<'a> Reader<'a> {
     fn sessions(&mut self) -> io::Result<Vec<SessionInfo>> {
         let mut sessions = Vec::new();
         while !self.0.is_empty() {
-            sessions.push(SessionInfo { name: self.string()?, panes: self.u32()?, windows: self.u32()?, status: Status::from_u8(self.take(1)?[0]) });
+            sessions.push(SessionInfo { name: self.string()?, panes: self.u32()?, windows: self.u32()?, status: Status::from_u8(self.take(1)?[0]), about: self.string()?, idle: self.u32()? });
         }
         Ok(sessions)
     }
@@ -286,6 +291,8 @@ impl ServerMsg {
                     p.extend(session.panes.to_le_bytes());
                     p.extend(session.windows.to_le_bytes());
                     p.push(session.status as u8);
+                    put_string(&mut p, &session.about);
+                    p.extend(session.idle.to_le_bytes());
                 }
                 30
             }
@@ -427,7 +434,7 @@ mod tests {
         let server = [
             ServerMsg::Hello { version: VERSION, session: "1".into(), layout: vec![1, 2, 3], panes: vec![PaneInfo { id: 1, cols: 80, rows: 24, title: "pwsh".into(), status: Status::Busy, label: "fix-login".into(), cwd: r"C:\work".into(), session: "1".into() }, PaneInfo { id: 9, cols: 200, rows: 60, title: String::new(), status: Status::Idle, label: String::new(), cwd: String::new(), session: "work".into() }] },
             ServerMsg::Hello { version: VERSION, session: String::new(), layout: vec![], panes: vec![] },
-            ServerMsg::Sessions { req: 11, sessions: vec![SessionInfo { name: "1".into(), panes: 3, windows: 1, status: Status::Waiting }, SessionInfo { name: "work".into(), panes: 0, windows: 0, status: Status::Idle }] },
+            ServerMsg::Sessions { req: 11, sessions: vec![SessionInfo { name: "1".into(), panes: 3, windows: 1, status: Status::Waiting, about: "nvim in notes".into(), idle: 0 }, SessionInfo { name: "work".into(), panes: 0, windows: 0, status: Status::Idle, about: String::new(), idle: 4000 }] },
             ServerMsg::Sessions { req: 12, sessions: vec![] },
             ServerMsg::Renamed { name: "work".into() },
             ServerMsg::Spawned { req: 7, pane: 4 },

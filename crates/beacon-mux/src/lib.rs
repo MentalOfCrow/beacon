@@ -21,4 +21,18 @@ use windows as os;
 
 pub use client::{Client, Event, Launch, PaneHandle};
 pub use os::default_pipe;
+
+/// The pipes of daemons of earlier versions of this program that still
+/// run. Their shells cannot be shown by this version: the two do not
+/// speak the same language.
+pub fn older_daemons() -> Vec<String> {
+    (1..protocol::VERSION).map(os::pipe_of).filter(|pipe| os::listening(pipe)).collect()
+}
+
+/// End the daemon listening on `pipe`, whatever version it speaks, by
+/// ending its process; its shells end with it. Only a process whose
+/// program is called beacon is ended.
+pub fn end_daemon(pipe: &str) -> std::io::Result<()> {
+    os::end_daemon(pipe)
+}
 pub use protocol::{ATTACH_AUTO, ATTACH_NEW, PaneId, PaneInfo, SessionInfo};

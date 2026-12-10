@@ -16,7 +16,55 @@ pub type ClientStream = UnixStream;
 /// The socket the current user's daemon listens on. It is called a
 /// pipe everywhere, after the Windows transport.
 pub fn default_pipe() -> String {
-    let name = |user: &str| format!("beacon-mux-v{}{user}.sock", crate::protocol::VERSION);
+    pipe_of(crate::protocol::VERSION)
+}
+
+/// Whether a daemon listens on `pipe`.
+pub fn listening(pipe: &str) -> bool {
+    std::os::unix::net::UnixStream::connect(pipe).is_ok()
+}
+
+/// End the process serving `pipe`, if its program is called beacon,
+/// and wait for it to be gone.
+#[cfg(target_os = "linux")]
+pub fn end_daemon(pipe: &str) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let ours = std::os::unix::net::UnixStream::connect(pipe)?;
+    // SAFETY: the structure and its length are ours and outlive the call.
+    let pid = unsafe {
+        let mut peer: libc::ucred = std::mem::zeroed();
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        if libc::getsockopt(ours.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&mut peer as *mut libc::ucred).cast(), &mut len) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        peer.pid
+    };
+    let program = std::fs::read_link(format!("/proc/{pid}/exe"))?;
+    if !program.file_name().is_some_and(|name| name.to_string_lossy().starts_with("beacon")) {
+        return Err(io::Error::other(format!("the socket is served by {}, which is not Beacon; it was left alone", program.display())));
+    }
+    // SAFETY: a plain system call.
+    if unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    drop(ours);
+    for _ in 0..200 {
+        if !listening(pipe) {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    Err(io::Error::new(io::ErrorKind::TimedOut, "the daemon did not end"))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn end_daemon(_pipe: &str) -> io::Result<()> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "ending a daemon of another version is not supported here"))
+}
+
+/// The socket of the current user's daemon of protocol version `version`.
+pub fn pipe_of(version: u32) -> String {
+    let name = |user: &str| format!("beacon-mux-v{version}{user}.sock");
     let path = match std::env::var_os("XDG_RUNTIME_DIR").filter(|dir| !dir.is_empty()) {
         Some(dir) => PathBuf::from(dir).join(name("")),
         // SAFETY: a plain system call that cannot fail.

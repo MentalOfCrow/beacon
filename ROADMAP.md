@@ -24,12 +24,16 @@ Version 0.4.0, December 2026.
 - Bell as a flash or a sound, cursor blink, padding.
 
 ### Sessions
-- A daemon keeps shells alive when a window closes (protocol version 6).
+- A daemon keeps shells alive when a window closes (protocol version 7).
 - Each window is on a session of its own; sessions are listed, switched,
   renamed and ended from the title bar or the palette, with a question
-  before one is ended.
+  before one is ended. The list says of each what its shells run and
+  where, and when it was left; any of them is renamed (F2) or ended
+  (Delete) from its own row.
 - `beacon --session <name>`, and `beacon ctl` to list, spawn, rename and
   end, with a question before a session is ended (`--yes` answers it).
+- After an upgrade, a window says when an earlier version's daemon still
+  holds shells, and the palette or `beacon --end-sessions` ends them.
 
 ### Look
 - Window opacity and Windows backdrops (Mica, Acrylic, Tabbed), changed
@@ -110,4 +114,5 @@ Version 0.4.0, December 2026.
 - A login bash (`bash -l`) does not report its directory.
 - Bash writes the terminal's size back as it gets a prompt ready, so a
   resize in that instant is lost on it until the next one.
-- A daemon of an older protocol version is left running after an upgrade.
+- Shells held by an earlier version's daemon cannot be carried over to a
+  new version: they can only be ended.

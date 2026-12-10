@@ -11,8 +11,75 @@ pub type ClientStream = NamedPipeClient;
 
 /// The pipe the current user's daemon listens on.
 pub fn default_pipe() -> String {
+    pipe_of(crate::protocol::VERSION)
+}
+
+/// The pipe of the current user's daemon of protocol version `version`.
+pub fn pipe_of(version: u32) -> String {
     let user: String = std::env::var("USERNAME").unwrap_or_default().chars().filter(|c| c.is_alphanumeric()).collect();
-    format!(r"\\.\pipe\beacon-mux-v{}-{user}", crate::protocol::VERSION)
+    format!(r"\\.\pipe\beacon-mux-v{version}-{user}")
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}
+
+/// Whether a daemon listens on `pipe`. Does not connect to it.
+pub fn listening(pipe: &str) -> bool {
+    use windows_sys::Win32::Foundation::{ERROR_SEM_TIMEOUT, GetLastError};
+    use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
+    // SAFETY: the name is a nul-terminated buffer that outlives the call.
+    // A pipe that is there but busy times out; one that is not is not found.
+    unsafe { WaitNamedPipeW(wide(pipe).as_ptr(), 1) != 0 || GetLastError() == ERROR_SEM_TIMEOUT }
+}
+
+/// End the process serving `pipe`, if its program is called beacon,
+/// and wait for it to be gone.
+pub fn end_daemon(pipe: &str) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject};
+    // Every instance of the pipe may be taken for a moment.
+    let mut tries = 0;
+    let ours = loop {
+        match std::fs::OpenOptions::new().read(true).write(true).open(pipe) {
+            Ok(file) => break file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound || tries >= 40 => return Err(e),
+            Err(_) => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+        }
+    };
+    // SAFETY: the handles are open across the calls that use them, the
+    // buffers outlive theirs, and the process handle is closed once.
+    unsafe {
+        let mut pid = 0u32;
+        if GetNamedPipeServerProcessId(ours.as_raw_handle() as _, &mut pid) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let process = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid);
+        if process.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let mut name = [0u16; 1024];
+        let mut len = name.len() as u32;
+        let known = QueryFullProcessImageNameW(process, 0, name.as_mut_ptr(), &mut len) != 0;
+        let program = String::from_utf16_lossy(&name[..len as usize]);
+        let file = program.rsplit(['\\', '/']).next().unwrap_or_default().to_lowercase();
+        let done = if !known || !file.starts_with("beacon") {
+            Err(io::Error::other(format!("the pipe is served by {program}, which is not Beacon; it was left alone")))
+        } else if TerminateProcess(process, 0) == 0 {
+            Err(io::Error::last_os_error())
+        } else if WaitForSingleObject(process, 5000) != WAIT_OBJECT_0 {
+            Err(io::Error::new(io::ErrorKind::TimedOut, "the daemon did not end"))
+        } else {
+            Ok(())
+        };
+        CloseHandle(process);
+        done
+    }
 }
 
 /// Where the daemon takes connections.

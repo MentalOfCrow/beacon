@@ -146,7 +146,7 @@ impl Client {
                     };
                     match greeting {
                         ServerMsg::Hello { version, session, layout, panes } if version == VERSION => Ok((r, w, panes, layout, session, started)),
-                        ServerMsg::Hello { version, .. } => Err(io::Error::other(format!("the running session daemon speaks version {version}, this program version {VERSION}; close all Beacon windows and shells to restart it"))),
+                        ServerMsg::Hello { version, .. } => Err(io::Error::new(io::ErrorKind::Unsupported, format!("the running session daemon speaks version {version}, this program version {VERSION}; `beacon --end-sessions` ends it and its shells"))),
                         _ => Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected answer from the session daemon")),
                     }
                 };
