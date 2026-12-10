@@ -156,9 +156,9 @@ fn plain_json(text: &str) -> String {
     out
 }
 
-/// The colours Windows Terminal has when its settings name no scheme,
-/// or name this one, which it does not write to the file.
-const CAMPBELL: (u32, u32, [u32; 16]) = (0x0c0c0c, 0xcccccc, [0x0c0c0c, 0xc50f1f, 0x13a10e, 0xc19c00, 0x0037da, 0x881798, 0x3a96dd, 0xcccccc, 0x767676, 0xe74856, 0x16c60c, 0xf9f1a5, 0x3b78ff, 0xb4009e, 0x61d6d6, 0xf2f2f2]);
+/// The colour schemes Windows Terminal comes with, which it does not
+/// write to its settings file, in the form it writes its own.
+const STOCK: &str = include_str!("wt-schemes.json");
 
 fn windows_terminal(text: &str) -> Result<Found, String> {
     use serde_json::Value;
@@ -188,8 +188,10 @@ fn windows_terminal(text: &str) -> Result<Found, String> {
         _ => None,
     });
     let name = scheme.unwrap_or_else(|| "Campbell".to_string());
-    let written = root.get("schemes").and_then(Value::as_array).and_then(|all| all.iter().find(|s| s.get("name").and_then(Value::as_str) == Some(&name)));
-    match written {
+    // One in the file comes before one of the same name that it ships with.
+    let stock: Value = serde_json::from_str(STOCK).unwrap_or(Value::Null);
+    let named = |all: &Value| all.as_array().and_then(|all| all.iter().find(|s| s.get("name").and_then(Value::as_str) == Some(&name))).cloned();
+    match root.get("schemes").and_then(named).or_else(|| named(&stock)) {
         Some(scheme) => {
             let at = |key: &str| scheme.get(key).and_then(Value::as_str).and_then(color);
             (found.background, found.foreground, found.cursor, found.selection) = (at("background"), at("foreground"), at("cursorColor"), at("selectionBackground"));
@@ -198,11 +200,7 @@ fn windows_terminal(text: &str) -> Result<Found, String> {
                 *slot = at(key);
             }
         }
-        None if name == "Campbell" => {
-            (found.background, found.foreground) = (Some(CAMPBELL.0), Some(CAMPBELL.1));
-            found.palette = CAMPBELL.2.map(Some);
-        }
-        None => found.notes.push(format!("Its colour scheme \u{201c}{name}\u{201d} comes with Windows Terminal and is not in the file, so the colours were left as they are.")),
+        None => found.notes.push(format!("Its colour scheme \u{201c}{name}\u{201d} is not in the file and is not one Windows Terminal comes with, so the colours were left as they are.")),
     }
     Ok(found)
 }
@@ -349,7 +347,10 @@ impl Found {
                 Some(blue) => edits.push(set(&["theme", "accent"], hex(blue).into())),
                 None => edits.push(unset(&["theme", "accent"])),
             }
-            for (key, value) in [("cursor", self.cursor), ("selection", self.selection)] {
+            // Beacon keeps the text's colour where it is selected: a
+            // selection colour that text could not be read on is left out.
+            let selection = self.selection.filter(|&rgb| light(rgb) != light(fg));
+            for (key, value) in [("cursor", self.cursor), ("selection", selection)] {
                 match value {
                     Some(rgb) => edits.push(set(&["theme", key], hex(rgb).into())),
                     None => edits.push(unset(&["theme", key])),
@@ -405,6 +406,7 @@ impl Found {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
 
     #[test]
     fn colours_are_read_in_every_way_they_are_written() {
@@ -446,10 +448,25 @@ mod tests {
         // No scheme named: the one Windows Terminal starts with.
         let plain = parse(Kind::WindowsTerminal, r#"{ "profiles": { "list": [ { "name": "cmd" } ] } }"#).unwrap();
         assert_eq!((plain.background, plain.palette[4]), (Some(0x0c0c0c), Some(0x0037da)));
-        // One that is not in the file is said to be missing.
-        let other = parse(Kind::WindowsTerminal, r#"{ "profiles": { "defaults": { "colorScheme": { "dark": "One Half Dark", "light": "One Half Light" } }, "list": [] } }"#).unwrap();
+        // One it comes with is known without being in the file.
+        let stock = parse(Kind::WindowsTerminal, r#"{ "profiles": { "defaults": { "colorScheme": { "dark": "One Half Dark", "light": "One Half Light" } }, "list": [] } }"#).unwrap();
+        assert_eq!((stock.background, stock.foreground, stock.palette[4], stock.palette[8]), (Some(0x282c34), Some(0xdcdfe4), Some(0x61afef), Some(0x5a6374)));
+        let stock = parse(Kind::WindowsTerminal, r#"{ "profiles": { "defaults": { "colorScheme": "Dark+" } } }"#).unwrap();
+        assert_eq!((stock.background, stock.selection), (Some(0x1e1e1e), Some(0xffffff)));
+        let text = crate::settings::apply("", &stock.edits()).unwrap();
+        assert!(!text.contains("selection"), "light text could not be read on a white selection: {text}");
+        // Every one of them is whole.
+        let all: Value = serde_json::from_str(STOCK).unwrap();
+        assert!(all.as_array().unwrap().len() >= 14);
+        for scheme in all.as_array().unwrap() {
+            let text = format!(r#"{{ "profiles": {{ "defaults": {{ "colorScheme": {} }} }} }}"#, scheme["name"]);
+            let found = parse(Kind::WindowsTerminal, &text).unwrap();
+            assert!(found.background.is_some() && found.foreground.is_some() && found.palette.iter().all(Option::is_some) && found.notes.is_empty(), "{}", scheme["name"]);
+        }
+        // One nobody knows is said to be missing.
+        let other = parse(Kind::WindowsTerminal, r#"{ "profiles": { "defaults": { "colorScheme": "Mine Alone" } } }"#).unwrap();
         assert_eq!(other.background, None);
-        assert!(other.notes[0].contains("One Half Dark") && other.is_empty());
+        assert!(other.notes[0].contains("Mine Alone") && other.is_empty());
         assert!(parse(Kind::WindowsTerminal, "not json").is_err());
     }
 

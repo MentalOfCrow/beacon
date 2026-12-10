@@ -145,6 +145,8 @@ pub enum Action {
     FindClose,
     /// Make the profile at this place in the list the settings.
     LoadProfile(usize),
+    /// Bring over the look of the terminal at this place in the list.
+    Import(usize),
     /// List the sessions, to go to one, start one or end one.
     Sessions,
     /// Show a new session in this window, leaving the one it shows running.
@@ -658,7 +660,7 @@ pub struct Shell {
     /// The profiles saved beside the settings file.
     pub profiles: Vec<crate::profiles::Profile>,
     /// Other terminals whose settings were found: name and file.
-    imports: Vec<(String, String)>,
+    pub imports: Vec<(String, String)>,
     /// Whether new shells are started in the session daemon.
     keep_shells: bool,
     /// Whether the window has the keyboard; set by the application.
@@ -2054,6 +2056,7 @@ impl Shell {
 
     pub fn toggle_palette(&mut self) {
         self.refresh_profiles();
+        self.refresh_imports();
         self.review = None;
         self.palette = if self.palette.is_some() { None } else { Some(Palette::default()) };
     }
@@ -2113,6 +2116,11 @@ impl Shell {
     }
 
     /// Look again at which profiles there are and which is in use.
+    /// Look again for other terminals' settings files.
+    pub fn refresh_imports(&mut self) {
+        self.imports = crate::import::sources().into_iter().map(|s| (s.kind.name().to_string(), s.path.display().to_string())).collect();
+    }
+
     pub fn refresh_profiles(&mut self) {
         self.profiles = if self.config_file.is_empty() { Vec::new() } else { crate::profiles::list(std::path::Path::new(&self.config_file)) };
     }
@@ -2123,7 +2131,7 @@ impl Shell {
         }
         self.shells = settings::detect_shells();
         self.shaders = settings::list_shaders(self.config.dir.as_deref());
-        self.imports = crate::import::sources().into_iter().map(|s| (s.kind.name().to_string(), s.path.display().to_string())).collect();
+        self.refresh_imports();
         self.refresh_profiles();
         if !self.settings_apart {
             self.palette = None;
@@ -2750,6 +2758,7 @@ impl Shell {
         let mut all: Vec<Entry> = fixed.into_iter().map(|(label, action)| Entry { detail: String::new(), session: None, dot: None, label: label.into(), hint: self.hints.get(&action).cloned().unwrap_or_default(), action }).collect();
         all.extend(self.tabs.iter().enumerate().map(|(i, tab)| Entry { detail: String::new(), session: None, dot: None, label: format!("Go to tab {}: {}", i + 1, tab.title()), hint: String::new(), action: Action::SelectTab(i) }));
         all.extend(self.profiles.iter().enumerate().filter(|(_, p)| !p.in_use).map(|(i, p)| Entry { detail: String::new(), session: None, dot: None, label: format!("Load profile: {}", p.name), hint: String::new(), action: Action::LoadProfile(i) }));
+        all.extend(self.imports.iter().enumerate().map(|(i, (name, _))| Entry { detail: String::new(), session: None, dot: None, label: format!("Import the look of {name}"), hint: String::new(), action: Action::Import(i) }));
         let mut more: Vec<(String, Action)> = Vec::new();
         if self.persistent() {
             more.push((format!("Detach: close this window, session {} keeps running", self.session_name), Action::Detach));

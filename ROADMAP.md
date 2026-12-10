@@ -74,8 +74,9 @@ Version 0.4.0, December 2026.
 - The look of another terminal brought over from its settings file, on
   the Profiles page: colours, font and size, opacity and padding, from
   Windows Terminal, Alacritty, Ghostty and kitty. What the settings
-  were is kept as "Last settings". A colour scheme that terminal keeps
-  outside its settings file is not read.
+  were is kept as "Last settings". The colour schemes Windows Terminal
+  comes with are known; a Ghostty theme kept in a file of its own is
+  not read. The palette offers it too ("Import the look of ...").
 - Minimum contrast (`[theme] minimum-contrast`, and Settings, Colours):
   text too close in colour to its background is made darker or lighter
   until it reads, whatever colours a program picked.
@@ -129,8 +130,8 @@ Version 0.4.0, December 2026.
   embedders.
 - More of the agent workspace: settling a merge's conflicts in Beacon
   (today the agent is asked to merge the main branch into its own).
-- Importing more from other terminals: their shortcuts, and the colour
-  schemes they keep outside their settings file.
+- Importing more from other terminals: their shortcuts, and the themes
+  Ghostty keeps outside its settings file.
 - Licensing and the commercial release.
 
 ## Known limits

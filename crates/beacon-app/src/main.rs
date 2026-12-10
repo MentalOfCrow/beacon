@@ -776,6 +776,12 @@ impl App {
                     return;
                 }
             }
+            Action::Import(n) => {
+                if let Some((_, file)) = g.shell.imports.get(n).cloned() {
+                    self.profile("import", &file);
+                    return;
+                }
+            }
             Action::Sessions => g.shell.prompt_sessions(),
             Action::NewSession => g.shell.switch_session(beacon_mux::ATTACH_NEW),
             Action::NewNamedSession => {
